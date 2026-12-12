@@ -1,0 +1,71 @@
+{
+  "roots": {
+    "bookmark_bar": {
+      "children": [
+        {
+          "date_added": "13344473615000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000031",
+          "id": "31",
+          "name": "Example Domain（Edge 里的同一网址）",
+          "type": "url",
+          "url": "https://example.com/"
+        },
+        {
+          "children": [
+            {
+              "date_added": "13344473617000000",
+              "date_last_used": "0",
+              "guid": "00000000-0000-4000-8000-000000000033",
+              "id": "33",
+              "name": "Example 图片",
+              "type": "url",
+              "url": "https://pics.example.org/list?sort=desc"
+            }
+          ],
+          "date_added": "13344473616000000",
+          "date_modified": "13344473617000000",
+          "guid": "00000000-0000-4000-8000-000000000032",
+          "id": "32",
+          "name": "收藏夹",
+          "type": "folder"
+        },
+        {
+          "children": [
+            {
+              "date_added": "13344473619000000",
+              "date_last_used": "0",
+              "guid": "00000000-0000-4000-8000-000000000035",
+              "id": "35",
+              "name": "Example 开发者",
+              "type": "url",
+              "url": "https://developer.example.com/"
+            }
+          ],
+          "date_added": "13344473618000000",
+          "date_modified": "13344473619000000",
+          "guid": "00000000-0000-4000-8000-000000000034",
+          "id": "34",
+          "name": "开发",
+          "type": "folder"
+        }
+      ],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473619000000",
+      "guid": "00000000-0000-4000-8000-000000000030",
+      "id": "30",
+      "name": "收藏夹栏",
+      "type": "folder"
+    },
+    "other": {
+      "children": [],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473590000000",
+      "guid": "00000000-0000-4000-8000-000000000036",
+      "id": "36",
+      "name": "其他收藏夹",
+      "type": "folder"
+    }
+  },
+  "version": 1
+}

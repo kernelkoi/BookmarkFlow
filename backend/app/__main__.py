@@ -1,0 +1,63 @@
+"""``python -m app``: check that the database can be opened, then serve the application."""
+
+import argparse
+import sqlite3
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+
+import uvicorn
+
+from app.db import Database
+from app.errors import ApiError
+from app.main import app
+
+APP_DIR = Path(__file__).resolve().parent
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    """Command line of ``python -m app``; ``--host`` and ``--port`` override the environment."""
+    settings = app.state.settings
+    parser = argparse.ArgumentParser(
+        prog="python -m app", description="启动 BookmarkFlow 后端：REST 接口、MCP 接口和前端页面。"
+    )
+    parser.add_argument("--host", default=settings.host, help="监听地址，默认 %(default)s")
+    parser.add_argument(
+        "--port", type=int, default=settings.port, help="监听端口，默认 %(default)s"
+    )
+    parser.add_argument("--reload", action="store_true", help="代码改动后自动重启（开发时使用）")
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    db: Database = app.state.db
+    try:
+        db.init_schema()
+    except (ApiError, sqlite3.DatabaseError) as exc:
+        print(startup_failure(db, exc), file=sys.stderr)
+        return 1
+    uvicorn.run(
+        "app.main:app",
+        host=args.host,
+        port=args.port,
+        reload=args.reload,
+        reload_dirs=[str(APP_DIR)],
+    )
+    return 0
+
+
+def startup_failure(db: Database, exc: Exception) -> str:
+    """What to print when the database cannot be opened: the cause, the file and a way out."""
+    reason = exc.message if isinstance(exc, ApiError) else str(exc)
+    return (
+        "BookmarkFlow 启动失败：数据库无法打开。\n"
+        f"原因：{reason}\n"
+        f"数据库文件：{db.path}\n"
+        "处理办法：把它移到别处后重新启动（会新建一个空库）；"
+        f"要找回数据，用 {db.backups_dir} 目录里的备份文件替换它。"
+    )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

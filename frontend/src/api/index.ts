@@ -1,0 +1,129 @@
+import { http } from './client'
+import type {
+  AddItemIn,
+  BackupInfo,
+  CopyIn,
+  CopyResult,
+  CopySourceIn,
+  CreateFolderIn,
+  CreateResourceIn,
+  DeleteFolderOut,
+  DeleteResult,
+  DeleteSourceOut,
+  DiscoverOut,
+  ExportIn,
+  FolderNode,
+  Health,
+  HistoryOut,
+  ImportReport,
+  ItemRow,
+  MoveIn,
+  MoveResult,
+  Page,
+  RemoveIn,
+  RemoveResult,
+  ReportsOut,
+  ResourceDetail,
+  ResourceRow,
+  ResourcesParams,
+  ScanIn,
+  SourceInfo,
+  SourceItemsParams,
+  StatsOut,
+  UndoResult,
+  UpdateFolderIn,
+  UpdateResourceIn,
+  WsFolder,
+  WsFolderNode,
+  WsItemRow,
+  WorkspaceItemsParams,
+} from './types'
+
+/** File name from `Content-Disposition`: RFC 5987 `filename*=UTF-8''...` first, then plain `filename="..."`. */
+function fileNameFromDisposition(header: unknown): string | null {
+  if (typeof header !== 'string') return null
+  const extended = /filename\*\s*=\s*[^']*''([^;]*)/i.exec(header)
+  if (extended) {
+    try {
+      return decodeURIComponent(extended[1].trim())
+    } catch {
+      // not valid percent-encoding; fall through to the plain form
+    }
+  }
+  const plain = /filename\s*=\s*"?([^";]+)"?/i.exec(header)
+  return plain ? plain[1].trim() : null
+}
+
+/** Request functions grouped by the sections of design §6. */
+export const api = {
+  // §6.1 系统
+  system: {
+    health: (): Promise<Health> => http.get<Health>('/api/health').then((r) => r.data),
+    stats: (): Promise<StatsOut> => http.get<StatsOut>('/api/stats').then((r) => r.data),
+    backups: (): Promise<BackupInfo[]> => http.get<BackupInfo[]>('/api/backups').then((r) => r.data),
+    history: (limit = 50): Promise<HistoryOut> =>
+      http.get<HistoryOut>('/api/history', { params: { limit } }).then((r) => r.data),
+    undo: (auditId: number): Promise<UndoResult> =>
+      http.post<UndoResult>(`/api/history/${auditId}/undo`).then((r) => r.data),
+  },
+
+  // §6.2 来源
+  sources: {
+    list: (): Promise<SourceInfo[]> => http.get<SourceInfo[]>('/api/sources').then((r) => r.data),
+    discover: (): Promise<DiscoverOut> => http.get<DiscoverOut>('/api/sources/discover').then((r) => r.data),
+    importHtml: (files: File[]): Promise<ImportReport[]> => {
+      const form = new FormData()
+      for (const file of files) form.append('files', file, file.name)
+      return http.post<ReportsOut>('/api/sources/import-html', form).then((r) => r.data.reports)
+    },
+    scan: (targets: ScanIn['targets']): Promise<ImportReport[]> =>
+      http.post<ReportsOut>('/api/sources/scan', { targets } satisfies ScanIn).then((r) => r.data.reports),
+    tree: (sourceId: number): Promise<FolderNode[]> =>
+      http.get<FolderNode[]>(`/api/sources/${sourceId}/tree`).then((r) => r.data),
+    items: (sourceId: number, params: SourceItemsParams): Promise<Page<ItemRow>> =>
+      http.get<Page<ItemRow>>(`/api/sources/${sourceId}/items`, { params }).then((r) => r.data),
+    remove: (sourceId: number): Promise<DeleteSourceOut> =>
+      http.delete<DeleteSourceOut>(`/api/sources/${sourceId}`).then((r) => r.data),
+  },
+
+  // §6.3 工作区
+  workspace: {
+    tree: (): Promise<WsFolderNode[]> => http.get<WsFolderNode[]>('/api/workspace/tree').then((r) => r.data),
+    createFolder: (body: CreateFolderIn): Promise<WsFolder> =>
+      http.post<WsFolder>('/api/workspace/folders', body).then((r) => r.data),
+    updateFolder: (folderId: number, body: UpdateFolderIn): Promise<WsFolder> =>
+      http.patch<WsFolder>(`/api/workspace/folders/${folderId}`, body).then((r) => r.data),
+    deleteFolder: (folderId: number): Promise<DeleteFolderOut> =>
+      http.delete<DeleteFolderOut>(`/api/workspace/folders/${folderId}`).then((r) => r.data),
+    items: (params: WorkspaceItemsParams): Promise<Page<WsItemRow>> =>
+      http.get<Page<WsItemRow>>('/api/workspace/items', { params }).then((r) => r.data),
+    addItem: (body: AddItemIn): Promise<WsItemRow> =>
+      http.post<WsItemRow>('/api/workspace/items', body).then((r) => r.data),
+    copy: (body: CopyIn): Promise<CopyResult> =>
+      http.post<CopyResult>('/api/workspace/items/copy', body).then((r) => r.data),
+    copySource: (body: CopySourceIn): Promise<CopyResult> =>
+      http.post<CopyResult>('/api/workspace/items/copy-source', body).then((r) => r.data),
+    move: (body: MoveIn): Promise<MoveResult> =>
+      http.post<MoveResult>('/api/workspace/items/move', body).then((r) => r.data),
+    remove: (body: RemoveIn): Promise<RemoveResult> =>
+      http.post<RemoveResult>('/api/workspace/items/remove', body).then((r) => r.data),
+  },
+
+  // §6.4 资源、导出
+  resources: {
+    list: (params: ResourcesParams): Promise<Page<ResourceRow>> =>
+      http.get<Page<ResourceRow>>('/api/resources', { params }).then((r) => r.data),
+    create: (body: CreateResourceIn): Promise<ResourceDetail> =>
+      http.post<ResourceDetail>('/api/resources', body).then((r) => r.data),
+    get: (resourceId: number): Promise<ResourceDetail> =>
+      http.get<ResourceDetail>(`/api/resources/${resourceId}`).then((r) => r.data),
+    update: (resourceId: number, body: UpdateResourceIn): Promise<ResourceDetail> =>
+      http.patch<ResourceDetail>(`/api/resources/${resourceId}`, body).then((r) => r.data),
+    remove: (resourceId: number): Promise<DeleteResult> =>
+      http.delete<DeleteResult>(`/api/resources/${resourceId}`).then((r) => r.data),
+    exportHtml: async (body: ExportIn): Promise<{ blob: Blob; filename: string | null }> => {
+      const res = await http.post<Blob>('/api/export/html', body, { responseType: 'blob' })
+      return { blob: res.data, filename: fileNameFromDisposition(res.headers['content-disposition']) }
+    },
+  },
+}

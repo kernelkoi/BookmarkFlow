@@ -1,20 +1,38 @@
 [project]
-name = "bookmarkflow-backend"
-version = "0.1.0"
-description = "BookmarkFlow backend (D1 skeleton) - FastAPI + SQLite"
+name = "bookmarkflow"
+version = "0.2.0"
+description = "BookmarkFlow 后端：面向 AI Agent 的个人互联网资源管理与智能感知系统"
 requires-python = ">=3.12"
 dependencies = [
     "fastapi>=0.115",
     "uvicorn[standard]>=0.30",
     "httpx>=0.27",
-    "beautifulsoup4>=4.12",
-    "lxml>=5.0",
     "python-multipart>=0.0.10",
+    "mcp>=1.26,<2",
 ]
 
-[build-system]
-requires = ["hatchling"]
-build-backend = "hatchling.build"
+# 按阶段注入的重依赖（技术选型 §1.4）：用到时 `uv sync --extra <name>`
+[project.optional-dependencies]
+search = ["sqlite-vec>=0.1.6"]
+content = ["trafilatura>=1.12", "beautifulsoup4>=4.12", "lxml>=5.0"]
+ai = ["openai>=1.50"]
+schedule = ["apscheduler>=3.10"]
+browser = ["playwright>=1.45"]
 
-[tool.hatch.build.targets.wheel]
-packages = ["app"]
+[dependency-groups]
+dev = ["pytest>=8.0", "ruff>=0.6"]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]

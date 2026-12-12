@@ -1,0 +1,35 @@
+"""Request dependencies: the objects a route takes from the application that serves the request."""
+
+from fastapi import Request
+
+from app.db import Database
+from app.errors import ApiError
+from app.settings import Settings
+
+MB = 1024 * 1024
+
+
+def get_db(request: Request) -> Database:
+    """The database the application was created with (``app.state.db``)."""
+    db: Database = request.app.state.db
+    return db
+
+
+def get_settings(request: Request) -> Settings:
+    """The settings the application was created with (``app.state.settings``)."""
+    settings: Settings = request.app.state.settings
+    return settings
+
+
+def max_upload_bytes(settings: Settings) -> int:
+    """``max_upload_mb`` in bytes; a negative setting allows nothing, the same as 0."""
+    return max(0, settings.max_upload_mb) * MB
+
+
+def payload_too_large(settings: Settings, actual_bytes: int) -> ApiError:
+    """The 413 error for a request body of ``actual_bytes`` bytes, with both sizes in MB."""
+    return ApiError(
+        413,
+        "payload_too_large",
+        f"内容共 {actual_bytes / MB:.1f} MB，超过单次上传上限 {settings.max_upload_mb} MB",
+    )

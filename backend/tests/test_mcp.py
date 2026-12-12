@@ -1,133 +1,296 @@
-"""MCP Streamable HTTP end-to-end test for BookmarkFlow.
+"""The MCP server, reached over a real HTTP server the way an Agent's client reaches it."""
 
-Run: python tests/test_mcp.py  (backend must be running on 127.0.0.1:8000)
-"""
-
+import asyncio
 import json
-import sys
+import logging
+import re
+import socket
+import threading
+import time
+from collections.abc import Awaitable, Callable, Iterator
+from pathlib import Path
+from typing import Any
 
 import httpx
+import pytest
+import uvicorn
+from anyio import BrokenResourceError, ClosedResourceError
+from mcp import ClientSession, types
+from mcp.client.streamable_http import streamable_http_client
 
-BASE = "http://127.0.0.1:8000/agent/mcp"
-HEADERS = {
-    "Accept": "application/json, text/event-stream",
-    "Content-Type": "application/json",
-}
+from app.mcp.server import STREAM_LOG, StreamCloseFilter
+from tests.app_helpers import build_test_app
 
-
-def send(client: httpx.Client, headers: dict, payload: dict):
-    """Send a JSON-RPC message; return (parsed_json_or_None, response)."""
-    resp = client.post(BASE, headers=headers, json=payload)
-    resp.raise_for_status()
-    text = resp.text
-    for line in text.splitlines():
-        if line.startswith("data:"):
-            data = line[5:].strip()
-            if data and data != "[DONE]":
-                return json.loads(data), resp
-    try:
-        return resp.json(), resp
-    except Exception:
-        return None, resp
+TOOL_NAMES = {"list_sources", "list_folders", "search_bookmarks", "get_bookmark"}
+SOURCE_KEYS = {"id", "kind", "name", "item_count", "imported_at"}
+FOLDER_KEYS = {"id", "name", "path", "bookmark_count", "source_id", "source_name"}
+BOOKMARK_KEYS = {"id", "title", "url", "sources", "folders", "in_workspace", "added_at"}
+CHROME_DEFAULT = "chrome_default.json"
+CHROME_EXPORT = "chrome_export.html"
+FIREFOX_EXPORT = "firefox_export.html"
+LOCAL_STATE = "local_state.json"
+ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 
 
-def tool_result(r: dict):
-    """Extract tool result payload from a tools/call response."""
-    if not r:
-        return None
-    result = r.get("result", {})
-    # Prefer structuredContent (MCP >= 1.25), fall back to content[0].text
-    sc = result.get("structuredContent")
-    if sc is not None:
-        inner = sc.get("result", sc)
-        if isinstance(inner, str):
-            try:
-                return json.loads(inner)
-            except json.JSONDecodeError:
-                return inner
-        return inner
-    content = result.get("content", [])
-    if content and isinstance(content[0], dict):
-        text = content[0].get("text", "")
-        try:
-            return json.loads(text)
-        except json.JSONDecodeError:
-            return text
-    return None
+@pytest.fixture
+def origin(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> Iterator[str]:
+    """Where a server over a database in ``tmp_path`` listens, in a thread of this process.
+
+    When the server has stopped, no session's end may be left in the log as an error.
+    """
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.bind(("127.0.0.1", 0))
+    host, port = sock.getsockname()
+    server = uvicorn.Server(uvicorn.Config(build_test_app(tmp_path), log_level="warning"))
+    thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+    thread.start()
+    deadline = time.monotonic() + 10
+    while not server.started and thread.is_alive() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert server.started, "the server did not start"
+    with caplog.at_level(logging.WARNING, logger="mcp"):
+        yield f"http://{host}:{port}"
+    server.should_exit = True
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    assert "standalone SSE writer" not in caplog.text
 
 
-def main() -> None:
-    client = httpx.Client(timeout=10)
-    headers = dict(HEADERS)
+def in_session[T](
+    origin: str, steps: Callable[[types.InitializeResult, ClientSession], Awaitable[T]]
+) -> T:
+    """Run ``steps`` in one MCP session with the server at ``origin``, after the handshake."""
 
-    # 1. initialize
-    r, init_resp = send(client, headers, {
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "protocolVersion": "2025-03-26",
-            "capabilities": {},
-            "clientInfo": {"name": "test", "version": "0.1"},
-        },
-    })
-    init = client.post(BASE, headers=headers, json={
-        "jsonrpc": "2.0",
-        "method": "notifications/initialized",
-    })
-    sid = init_resp.headers.get("mcp-session-id") or None
-    if sid:
-        headers["mcp-session-id"] = sid
-    print("[initialize] server:", r.get("result", {}).get("serverInfo", {}).get("name"),
-          "| session:", sid)
+    async def main() -> T:
+        async with streamable_http_client(f"{origin}/agent/mcp") as (read, write, _):
+            async with ClientSession(read, write) as session:
+                return await steps(await session.initialize(), session)
 
-    # 2. tools/list
-    r, _ = send(client, headers, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
-    tools = [t["name"] for t in r.get("result", {}).get("tools", [])]
-    print("[tools/list]", tools)
-    assert set(tools) >= {"search_bookmark", "get_bookmark", "list_folders"}, tools
-
-    # 3. search_bookmark (keyword that exists in DB)
-    r, _ = send(client, headers, {
-        "jsonrpc": "2.0", "id": 3, "method": "tools/call",
-        "params": {"name": "search_bookmark", "arguments": {"query": "example.com"}},
-    })
-    data = tool_result(r)
-    if not isinstance(data, list):
-        print("[search_bookmark] RAW RESPONSE:", json.dumps(r, ensure_ascii=False)[:400])
-    assert isinstance(data, list), f"search result must be a list, got {type(data)}"
-    print("[search_bookmark example.com]", f"{len(data)} hits:",
-          [d.get("title") for d in data][:5])
-    assert any("example" in d.get("url", "") for d in data), "search should hit example.com"
-
-    # 4. get_bookmark (found)
-    r, _ = send(client, headers, {
-        "jsonrpc": "2.0", "id": 4, "method": "tools/call",
-        "params": {"name": "get_bookmark", "arguments": {"url": "https://a.example.com"}},
-    })
-    got = tool_result(r)
-    print("[get_bookmark found]", got.get("title"), "| folder:", got.get("folder"),
-          "| error" if got.get("error") else "")
-    assert got.get("title") == "Site A", got
-
-    # 5. get_bookmark (not found)
-    r, _ = send(client, headers, {
-        "jsonrpc": "2.0", "id": 5, "method": "tools/call",
-        "params": {"name": "get_bookmark", "arguments": {"url": "https://no.such.site"}},
-    })
-    got = tool_result(r)
-    print("[get_bookmark missing]", got.get("error"))
-    assert got.get("error") == "not found", got
-
-    # 6. list_folders
-    r, _ = send(client, headers, {"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-                                  "params": {"name": "list_folders"}})
-    folders = tool_result(r)
-    assert isinstance(folders, list), f"folders must be a list, got {type(folders)}"
-    print("[list_folders]", [(f.get("path"), f.get("bookmark_count")) for f in folders])
-
-    print("MCP E2E: ALL CHECKS DONE")
+    return asyncio.run(main())
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+def import_html(origin: str, fixture_bytes: Callable[[str], bytes], *names: str) -> None:
+    files = [("files", (name, fixture_bytes(name), "text/html")) for name in names]
+    httpx.post(f"{origin}/api/sources/import-html", files=files).raise_for_status()
+
+
+def import_chrome(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    """A Chrome profile whose folders go three levels deep."""
+    make_browser(
+        tmp_path / "browsers",
+        "chrome",
+        {"Default": fixture_bytes(CHROME_DEFAULT)},
+        json.loads(fixture_bytes(LOCAL_STATE)),
+    )
+    targets = [{"kind": "chrome", "profile": "Default"}]
+    httpx.post(f"{origin}/api/sources/scan", json={"targets": targets}).raise_for_status()
+
+
+def folders(origin: str, source_id: int | None) -> list[dict[str, Any]]:
+    """What ``list_folders`` answers for ``source_id``, as the tool's structured result."""
+    result = in_session(
+        origin,
+        lambda _, session: session.call_tool("list_folders", {"source_id": source_id}),
+    )
+    assert result.isError is False, result
+    rows: list[dict[str, Any]] = result.structuredContent["result"]
+    assert all(set(row) == FOLDER_KEYS for row in rows)
+    return rows
+
+
+def texts_of(result: types.CallToolResult) -> list[Any]:
+    """What a client reads that ignores the structured result: one JSON text per row."""
+    assert all(isinstance(block, types.TextContent) for block in result.content)
+    return [json.loads(block.text) for block in result.content]
+
+
+def test_a_client_initializes_and_sees_the_four_read_only_tools(origin: str) -> None:
+    async def steps(
+        initialized: types.InitializeResult, session: ClientSession
+    ) -> tuple[types.InitializeResult, list[types.Tool]]:
+        return initialized, (await session.list_tools()).tools
+
+    initialized, tools = in_session(origin, steps)
+    assert initialized.serverInfo.name == "BookmarkFlow"
+    assert "list_sources" in (initialized.instructions or "")
+    assert {tool.name for tool in tools} == TOOL_NAMES
+    for tool in tools:
+        assert tool.description, tool.name
+        assert tool.outputSchema, tool.name  # structured output, not only text
+        # Sent as it is written: a paragraph must not begin with the code's own indentation.
+        assert not any(part.startswith(" ") for part in tool.description.split("\n\n")), tool.name
+
+
+def test_without_imports_both_tools_answer_empty_lists(origin: str) -> None:
+    result = in_session(origin, lambda _, session: session.call_tool("list_sources", {}))
+    assert result.isError is False
+    assert result.structuredContent == {"result": []}
+    assert folders(origin, None) == []
+    found = in_session(
+        origin, lambda _, session: session.call_tool("search_bookmarks", {"query": "x"})
+    )
+    assert found.structuredContent == {"result": []}
+    missing = in_session(
+        origin, lambda _, session: session.call_tool("get_bookmark", {"url_or_id": "nope"})
+    )
+    assert missing.structuredContent == {"error": "not found"}
+
+
+def test_search_finds_bookmarks_and_get_returns_one_in_full(
+    origin: str, fixture_bytes: Callable[[str], bytes]
+) -> None:
+    import_html(origin, fixture_bytes, CHROME_EXPORT, FIREFOX_EXPORT)
+
+    async def steps(
+        _initialized: types.InitializeResult, session: ClientSession
+    ) -> tuple[types.CallToolResult, types.CallToolResult, types.CallToolResult]:
+        found = await session.call_tool("search_bookmarks", {"query": "example"})
+        one = await session.call_tool("get_bookmark", {"url_or_id": "https://example.com/"})
+        by_id = await session.call_tool(
+            "get_bookmark", {"url_or_id": str(one.structuredContent["id"])}
+        )
+        return found, one, by_id
+
+    found, one, by_id = in_session(origin, steps)
+    assert found.isError is False
+    rows: list[dict[str, Any]] = found.structuredContent["result"]
+    assert rows and all(set(row) == BOOKMARK_KEYS for row in rows)
+    assert len(rows) <= 10
+    # example.com is in both exports, so it lists both source names.
+    shared = [row for row in rows if row["url"] == "https://example.com/"]
+    assert shared and shared[0]["sources"] == ["chrome_export.html", "firefox_export.html"]
+    assert one.structuredContent == by_id.structuredContent
+    assert set(one.structuredContent) == BOOKMARK_KEYS
+    assert one.structuredContent["title"] == "Example Domain"
+    assert ISO_TIME.match(one.structuredContent["added_at"])
+
+
+def test_search_respects_its_limit_and_an_unknown_address_is_not_an_error(origin: str) -> None:
+    result = in_session(
+        origin,
+        lambda _, session: session.call_tool("search_bookmarks", {"query": "example", "limit": 1}),
+    )
+    assert len(result.structuredContent["result"]) <= 1
+    missing = in_session(
+        origin,
+        lambda _, session: session.call_tool("get_bookmark", {"url_or_id": "https://nope.example/"}),
+    )
+    assert missing.isError is False
+    assert missing.structuredContent == {"error": "not found"}
+
+
+def test_list_sources_returns_the_imported_sources(
+    origin: str,
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    import_html(origin, fixture_bytes, CHROME_EXPORT, FIREFOX_EXPORT)
+    result = in_session(origin, lambda _, session: session.call_tool("list_sources", {}))
+    assert result.isError is False
+    rows: list[dict[str, Any]] = result.structuredContent["result"]
+    assert [set(row) for row in rows] == [SOURCE_KEYS, SOURCE_KEYS]
+    assert [(row["id"], row["kind"], row["name"], row["item_count"]) for row in rows] == [
+        (1, "html_file", "chrome_export.html", 4),
+        (2, "html_file", "firefox_export.html", 4),
+    ]
+    assert all(ISO_TIME.match(row["imported_at"]) for row in rows)
+    assert texts_of(result) == rows
+
+
+def test_list_folders_gives_paths_and_counts_of_one_source(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    import_chrome(tmp_path, origin, make_browser, fixture_bytes)
+    rows = folders(origin, 1)
+    assert [(row["name"], row["path"], row["bookmark_count"]) for row in rows] == [
+        ("书签栏", "书签栏", 5),
+        ("开发", "书签栏 / 开发", 3),
+        ("参考", "书签栏 / 开发 / 参考", 1),
+        ("其他书签", "其他书签", 2),
+        ("开发", "其他书签 / 开发", 1),
+        ("空目录", "其他书签 / 空目录", 0),
+    ]
+    assert {row["source_id"] for row in rows} == {1}
+    assert {row["source_name"] for row in rows} == {"Chrome · 个人资料 1"}
+
+
+def test_list_folders_without_a_source_lists_every_source_in_its_order(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    import_chrome(tmp_path, origin, make_browser, fixture_bytes)
+    import_html(origin, fixture_bytes, CHROME_EXPORT)
+    rows = folders(origin, None)
+    assert [row["source_id"] for row in rows] == [1] * 6 + [2] * 3
+    assert [row["source_name"] for row in rows[-3:]] == ["chrome_export.html"] * 3
+
+
+def test_an_unknown_source_is_a_tool_error_and_the_session_goes_on(origin: str) -> None:
+    async def steps(
+        initialized: types.InitializeResult, session: ClientSession
+    ) -> tuple[types.CallToolResult, types.CallToolResult]:
+        failed = await session.call_tool("list_folders", {"source_id": 999})
+        return failed, await session.call_tool("list_sources", {})
+
+    failed, followed = in_session(origin, steps)
+    assert failed.isError is True
+    [message] = failed.content
+    assert isinstance(message, types.TextContent)
+    assert "来源不存在（id = 999）" in message.text
+    assert "list_sources" in message.text  # told what to do about it
+    assert followed.isError is False
+    assert followed.structuredContent == {"result": []}
+
+
+def test_an_invalid_argument_is_a_tool_error(origin: str) -> None:
+    result = in_session(
+        origin, lambda _, session: session.call_tool("list_folders", {"source_id": "abc"})
+    )
+    assert result.isError is True
+
+
+def test_the_request_guard_covers_the_agent_endpoint(origin: str) -> None:
+    refused = httpx.post(f"{origin}/agent/mcp", json={}, headers={"Origin": "http://evil.example"})
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["code"] == "invalid_origin"
+    refused = httpx.post(f"{origin}/agent/mcp", json={}, headers={"Host": "evil.example"})
+    assert refused.status_code == 403
+    assert refused.json()["detail"]["code"] == "invalid_host"
+
+
+def test_an_unknown_address_under_the_agent_prefix_is_404_json(origin: str) -> None:
+    response = httpx.get(f"{origin}/agent/nope")
+    assert response.status_code == 404
+    assert response.json()["detail"]["code"] == "not_found"
+
+
+def log_record(function: str, error: BaseException) -> logging.LogRecord:
+    """An error record as ``logger.exception`` writes it from ``function``."""
+    record = logging.LogRecord(
+        STREAM_LOG, logging.ERROR, __file__, 1, "Error in standalone SSE writer", (), None
+    )
+    record.funcName = function
+    record.exc_info = (type(error), error, None)
+    return record
+
+
+def test_only_the_error_of_a_session_ending_is_dropped_from_the_stream_log() -> None:
+    drop = [
+        log_record("standalone_sse_writer", error)
+        for error in (ClosedResourceError(), BrokenResourceError())
+    ]
+    keep = [
+        log_record("handle_request", ClosedResourceError()),  # same error, another cause
+        log_record("standalone_sse_writer", ValueError("boom")),  # same place, a real error
+    ]
+    assert not any(StreamCloseFilter().filter(record) for record in drop)
+    assert all(StreamCloseFilter().filter(record) for record in keep)

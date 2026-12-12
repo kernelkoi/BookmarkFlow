@@ -2,55 +2,114 @@
 
 **面向 AI Agent 的个人互联网资源管理与智能感知系统**
 
-以浏览器书签为切入点，把静态网络收藏转化为可检索、可理解、可调用、可持续更新的个人网络知识库。服务两类主体：人类用户通过可视化界面管理，Agent 通过 MCP 协议获取资源并辅助完成任务。
+以浏览器书签为切入点，把静态收藏转化为可检索、可整理、可被 Agent 调用的个人网络知识库。两类使用主体共用同一套业务服务层：人类用户通过可视化界面管理，Agent 通过 MCP 协议只读访问。
 
 > 本项目同时是学科竞赛（计算机系统与程序设计竞赛）参赛作品。
+> 需求基准见 [产品需求与总体设计说明书](docs/BookmarkFlow产品需求与总体设计说明书.md)（V0.1）。本 README 描述**当前已实现**的部分，未实现模块以说明书为准，不在此夸大。
 
-## 核心理念
+## 当前进度：阶段 0–1（资源底座）
 
-每一条被收藏的网站，都成为人类和 AI Agent 共同使用的信息资源。
+已落地的是 M01「多来源资源管理」的核心闭环，以及 M02 的一部分（只读 MCP 工具）。M03–M12 尚未开始。
 
-资源生命周期：资源收藏 → 内容获取 → 智能理解 → 分类整理 → 检索调用 → 持续监控 → 发现变化 → 知识更新。
+已实现：
 
-## 设计原则
+- **多来源导入**：读取 Chrome / Edge / Brave / Chromium 的书签（按配置文件发现，不改动原始书签），导入浏览器导出的 HTML 文件；同名目录不合并，同一网址只建一个资源，保留每处来源的目录路径。
+- **工作区整理**：目录增删改移（拖拽、排序）、把资源复制 / 移动 / 移出工作区、从来源目录整体复制；一处资源可同时存在于多个来源与多个工作区目录。
+- **导出**：把整个工作区、单个目录或选定条目导出为浏览器可导入的 HTML。
+- **撤销与备份**：每个写操作记入审计日志，可按后进先出撤销最近一步；删除前自动备份数据库。
+- **REST + MCP 共用服务层**：`app/api/` 与 `app/mcp/` 都只做薄封装，所有 SQL 与业务规则集中在 `app/services/`。
 
-- **Agent Native** — MCP 是一等公民，资源天然可被 Agent 调用
-- **Local First** — 数据与索引本地存储，隐私可控
-- **非破坏性操作** — 不改动浏览器原始书签，只读取与监控
-- **人机协同** — 人负责收藏决策，Agent 负责检索与分析
+## 技术栈
 
-## 功能模块（M01–M12）
-
-| 模块 | 职责 |
-| --- | --- |
-| M01 多来源资源管理 | 书签读取、导入、整理及导出 |
-| M02 MCP 服务中心 | 向 Agent 提供资源和工具接口 |
-| M03 智能检索中心 | 关键词、语义及混合检索 |
-| M04 网页访问引擎 | 公开、动态及授权网页读取 |
-| M05 智能内容分析 | 摘要、分类、标签和联合分析 |
-| M06 资源健康中心 | 失效检测、重复识别和整理 |
-| M07 网站持续监控 | 定时获取信息并识别变化 |
-| M08 知识存储中心 | 缓存、网页快照和版本历史 |
-| M09 资源集合与工作空间 | 按主题和任务组织资源 |
-| M10 权限与安全中心 | 用户授权、访问控制和安全隔离 |
-| M11 专题知识生成 | 生成资料包和 Agent 上下文 |
-| M12 系统管理与可视化 | 工作台、日志、配置和统计 |
+- 后端：Python 3.12、FastAPI、MCP SDK（Streamable HTTP）、SQLite（WAL）；uv、pytest、ruff。
+- 前端：Vue 3.5 + TypeScript、Element Plus、vue-router、Vite。
+- 架构：模块化单体。Vue 3 单页应用 + FastAPI（REST、MCP 两个薄入口）+ 服务层 + SQLite。
 
 ## 目录结构
 
 ```
 BookmarkFlow/
-├── README.md                    本文件
-├── docs/                        项目资料（需求、竞赛文档）
-│   ├── BookmarkFlow产品需求与总体设计说明书.md   需求与设计总纲（V0.1）
-│   ├── 二课-计算机系统与程序设计竞赛介绍.pptx    赛制与评审要求
-│   ├── 二课-计算机系统与程序设计竞赛报名表_23级.xlsx  报名信息
-│   └── 组号-作品设计报告.docx                     竞赛作品设计报告
-├── src/                         源码（待建）
-└── 提交资料/                     后期需提交的作业（不与 docs 混放）
+├── backend/
+│   ├── app/
+│   │   ├── api/            REST 薄入口（无 SQL）
+│   │   ├── mcp/            MCP 薄入口，只读工具
+│   │   ├── services/       服务层：所有 SQL 与业务规则
+│   │   ├── main.py         应用工厂、请求防护、前端托管
+│   │   └── __main__.py     python -m app
+│   ├── tests/              合成数据测试
+│   ├── pyproject.toml
+│   └── uv.lock
+├── frontend/
+│   └── src/{api,components,composables,views,utils}
+├── scripts/{start.ps1,dev.ps1}
+├── docs/
+│   ├── BookmarkFlow产品需求与总体设计说明书.md   需求与设计总纲
+│   ├── 技术选型与开发排期.md
+│   ├── BookmarkFlow详细设计.md                 本阶段的实现契约
+│   └── plan-重构-阶段0-1.md                    执行计划与记录
+└── 提交资料/
+```
+
+运行时数据默认在 `backend/data/`：`bookmarkflow.db`（主库）、`backups/`（删除前的自动备份）。旧 demo 的数据库已改名为 `bookmarkflow.demo.bak`，不再使用。
+
+## 快速开始
+
+依赖 Python 3.12、[uv](https://docs.astral.sh/uv/)、Node.js 18+。
+
+一键启动（自动装依赖、缺前端产物时构建、起服务、打开浏览器）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\start.ps1
+```
+
+开发模式（后端热重载 + Vite，界面在 http://localhost:5173，代理 `/api` 与 `/agent`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
+```
+
+默认地址 http://127.0.0.1:8000（`start.ps1` 支持 `-Port`、`-DataDir`、`-Rebuild`、`-NoBrowser`）。
+本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。
+
+## 接口
+
+### REST（`/api`）
+
+| 分组 | 端点 |
+| --- | --- |
+| 系统 | `GET /health`、`GET /stats`、`GET /backups`、`GET /history`、`POST /history/{id}/undo` |
+| 来源 | `GET /sources`、`GET /sources/discover`、`POST /sources/import-html`、`POST /sources/scan`、`GET /sources/{id}/tree`、`GET /sources/{id}/items`、`DELETE /sources/{id}` |
+| 工作区 | `GET /workspace/tree`、`POST/PATCH/DELETE /workspace/folders`、`GET/POST /workspace/items`、`POST /workspace/items/{copy,copy-source,move,remove}` |
+| 资源 | `GET/POST /resources`、`GET/PATCH/DELETE /resources/{id}`、`POST /export/html` |
+
+完整字段与错误码见 [详细设计](docs/BookmarkFlow详细设计.md) §6。错误统一为 `{"detail": {"code", "message"}}`。
+
+### MCP（`/agent/mcp`）
+
+四个只读工具，供 Claude Desktop / Claude Code 等客户端接入：`list_sources`、`list_folders`、`search_bookmarks`、`get_bookmark`。
+
+## 安全
+
+- 只读浏览器书签，不改动原文；不联网抓取。
+- Host 只接受 localhost / 127.0.0.1 / [::1]；写请求校验 Origin；请求体超限在读之前拒绝。
+- 所有数据本地存储，删除前自动备份并可撤销。
+
+## 测试
+
+```powershell
+cd backend
+uv run python -X utf8 -m pytest        # 后端 382 条
+uv run ruff check app tests
+```
+
+```powershell
+cd frontend
+npx vue-tsc --noEmit
+npx vite build
 ```
 
 ## 文档索引
 
-背景、痛点分析与模块详细设计见
-[docs/BookmarkFlow产品需求与总体设计说明书.md](docs/BookmarkFlow产品需求与总体设计说明书.md)。
+- 需求与设计总纲：[docs/BookmarkFlow产品需求与总体设计说明书.md](docs/BookmarkFlow产品需求与总体设计说明书.md)
+- 技术选型与排期：[docs/技术选型与开发排期.md](docs/技术选型与开发排期.md)
+- 本阶段实现契约：[docs/BookmarkFlow详细设计.md](docs/BookmarkFlow详细设计.md)

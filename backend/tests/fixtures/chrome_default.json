@@ -1,0 +1,147 @@
+{
+  "checksum": "00000000000000000000000000000000",
+  "roots": {
+    "bookmark_bar": {
+      "children": [
+        {
+          "date_added": "13344473600000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000005",
+          "id": "5",
+          "meta_info": {"power_bookmark_meta": "{}"},
+          "name": "Example Domain",
+          "type": "url",
+          "url": "https://example.com/"
+        },
+        {
+          "children": [
+            {
+              "date_added": "13344473602000000",
+              "date_last_used": "0",
+              "guid": "00000000-0000-4000-8000-000000000007",
+              "id": "7",
+              "name": "Example 文档",
+              "type": "url",
+              "url": "https://example.org/docs?utm_source=bookmark&id=1"
+            },
+            {
+              "children": [
+                {
+                  "date_added": "13344473604000000",
+                  "date_last_used": "0",
+                  "guid": "00000000-0000-4000-8000-000000000009",
+                  "id": "9",
+                  "name": "",
+                  "type": "url",
+                  "url": "http://example.net:80/Reference#top"
+                },
+                {
+                  "date_added": "13344473605000000",
+                  "date_last_used": "0",
+                  "guid": "00000000-0000-4000-8000-000000000010",
+                  "id": "10",
+                  "name": "浏览器内部页面",
+                  "type": "url",
+                  "url": "edge://docs/overview"
+                }
+              ],
+              "date_added": "13344473603000000",
+              "date_modified": "13344473605000000",
+              "guid": "00000000-0000-4000-8000-000000000008",
+              "id": "8",
+              "name": "参考",
+              "type": "folder"
+            },
+            {
+              "date_added": "13344473606000000",
+              "date_last_used": "0",
+              "guid": "00000000-0000-4000-8000-000000000011",
+              "id": "11",
+              "name": "本地帮助",
+              "type": "url",
+              "url": "file:///C:/Users/synthetic/help/index.html"
+            }
+          ],
+          "date_added": "13344473601000000",
+          "date_modified": "13344473606000000",
+          "guid": "00000000-0000-4000-8000-000000000006",
+          "id": "6",
+          "name": "开发",
+          "type": "folder"
+        },
+        {
+          "date_added": "13344473607000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000012",
+          "id": "12",
+          "name": "Example 文档（同一网址的第二次出现）",
+          "type": "url",
+          "url": "https://example.org/docs?id=1"
+        }
+      ],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473607000000",
+      "guid": "00000000-0000-4000-8000-000000000001",
+      "id": "1",
+      "name": "书签栏",
+      "type": "folder"
+    },
+    "other": {
+      "children": [
+        {
+          "date_added": "13344473608000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000013",
+          "id": "13",
+          "name": "Example 社区",
+          "type": "url",
+          "url": "https://example.com/community"
+        },
+        {
+          "children": [
+            {
+              "date_added": "13344473610000000",
+              "date_last_used": "0",
+              "guid": "00000000-0000-4000-8000-000000000015",
+              "id": "15",
+              "name": "Example 工具",
+              "type": "url",
+              "url": "https://example.org/tools/"
+            }
+          ],
+          "date_added": "13344473609000000",
+          "date_modified": "13344473610000000",
+          "guid": "00000000-0000-4000-8000-000000000014",
+          "id": "14",
+          "name": "开发",
+          "type": "folder"
+        },
+        {
+          "children": [],
+          "date_added": "13344473611000000",
+          "date_modified": "13344473611000000",
+          "guid": "00000000-0000-4000-8000-000000000016",
+          "id": "16",
+          "name": "空目录",
+          "type": "folder"
+        }
+      ],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473611000000",
+      "guid": "00000000-0000-4000-8000-000000000002",
+      "id": "2",
+      "name": "其他书签",
+      "type": "folder"
+    },
+    "synced": {
+      "children": [],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473590000000",
+      "guid": "00000000-0000-4000-8000-000000000003",
+      "id": "3",
+      "name": "移动设备书签",
+      "type": "folder"
+    }
+  },
+  "version": 1
+}

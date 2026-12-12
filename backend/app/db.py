@@ -1,124 +1,148 @@
-"""SQLite connection management and schema initialization (D1)."""
+"""SQLite access: connections, transactions, schema creation and version checks."""
 
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-DB_DIR = Path(__file__).resolve().parent.parent / "data"
-DB_PATH = DB_DIR / "bookmarkflow.db"
+from app.errors import ApiError
+from app.settings import Settings
 
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS folders (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    parent_id INTEGER REFERENCES folders(id) ON DELETE CASCADE,
-    path TEXT NOT NULL DEFAULT '',
-    origin TEXT NOT NULL DEFAULT 'manual',
-    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-);
+SCHEMA_VERSION = 2
+DATABASE_FILENAME = "bookmarkflow.db"
 
-CREATE TABLE IF NOT EXISTS bookmarks (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    url TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL DEFAULT '',
-    folder_id INTEGER REFERENCES folders(id) ON DELETE SET NULL,
-    origin TEXT NOT NULL DEFAULT 'manual',
-    tags TEXT NOT NULL DEFAULT '',
-    added_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-    updated_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime')),
-    is_dead INTEGER NOT NULL DEFAULT 0,
-    summary TEXT NOT NULL DEFAULT ''
-);
-
-CREATE TABLE IF NOT EXISTS extracts (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bookmark_id INTEGER REFERENCES bookmarks(id) ON DELETE CASCADE,
-    url TEXT NOT NULL UNIQUE,
-    title TEXT NOT NULL DEFAULT '',
-    content TEXT NOT NULL DEFAULT '',
-    word_count INTEGER NOT NULL DEFAULT 0,
-    fetched_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-);
-
--- Link health + monitoring (D16-D19)
-CREATE TABLE IF NOT EXISTS link_health (
-    bookmark_id INTEGER PRIMARY KEY REFERENCES bookmarks(id) ON DELETE CASCADE,
-    status TEXT NOT NULL DEFAULT 'pending'
-        CHECK(status IN ('ok','redirect','login_required','blocked',
-                         'transient','dead','pending')),
-    final_url TEXT NOT NULL DEFAULT '',
-    http_status INTEGER,
-    checked_at TEXT
-);
-
-CREATE TABLE IF NOT EXISTS monitors (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    bookmark_id INTEGER NOT NULL REFERENCES bookmarks(id) ON DELETE CASCADE,
-    keyword TEXT NOT NULL,
-    created_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-);
-
-CREATE TABLE IF NOT EXISTS monitor_logs (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    monitor_id INTEGER NOT NULL REFERENCES monitors(id) ON DELETE CASCADE,
-    status TEXT NOT NULL
-        CHECK(status IN ('keyword_found','keyword_missing','content_changed','error')),
-    detail TEXT NOT NULL DEFAULT '',
-    checked_at TEXT NOT NULL DEFAULT (datetime('now', 'localtime'))
-);
-
-CREATE INDEX IF NOT EXISTS idx_monitor_logs_monitor ON monitor_logs(monitor_id);
-
--- Vector index (D13): sqlite-vec table mirroring bookmark embeddings.
-CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_vec USING vec0(
-    bookmark_id INTEGER PRIMARY KEY,
-    embedding FLOAT[1536]
-);
-
-CREATE INDEX IF NOT EXISTS idx_bookmarks_folder ON bookmarks(folder_id);
-CREATE INDEX IF NOT EXISTS idx_folders_parent ON folders(parent_id);
-
--- Full-text index over extracted content (D11). Standalone FTS table,
--- maintained on extract (rowid = bookmark id); LIKE fallback covers
--- rows not yet extracted.
-CREATE VIRTUAL TABLE IF NOT EXISTS bookmarks_fts USING fts5(
-    title, url, content, tokenize='unicode61'
-);
-"""
+# Same SQL as design section 3 (with IF NOT EXISTS added); change both together.
+SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS sources (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT    NOT NULL CHECK (kind IN ('chrome','edge','brave','chromium','html_file')),
+    name        TEXT    NOT NULL, -- 显示名，如 "Chrome · 个人资料 1"
+    location    TEXT    NOT NULL, -- 浏览器：User Data 绝对路径；HTML：原始文件名
+    profile     TEXT    NOT NULL DEFAULT '', -- 浏览器配置目录名，如 Default
+    imported_at TEXT    NOT NULL,
+    item_count  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (kind, location, profile)
+)""",
+    """CREATE TABLE IF NOT EXISTS folders ( -- 镜像目录
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    parent_id   INTEGER NOT NULL DEFAULT 0, -- 0 = 该来源的根
+    name        TEXT    NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    added_at    TEXT, -- 浏览器记录的添加时间
+    external_id TEXT    NOT NULL DEFAULT ''
+)""",
+    """CREATE TABLE IF NOT EXISTS resources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    url          TEXT    NOT NULL, -- 原样保存
+    url_norm     TEXT    NOT NULL UNIQUE, -- 规范化 URL，归并依据
+    title        TEXT    NOT NULL DEFAULT '', -- 显示标题；空串表示未命名
+    title_locked INTEGER NOT NULL DEFAULT 0, -- 1 = 用户改过，导入和提取不再覆盖
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS items ( -- 资源在来源中的一次出现
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id      INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    folder_id      INTEGER NOT NULL DEFAULT 0, -- 0 = 来源根；不用外键，0 是合法值
+    resource_id    INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    original_title TEXT    NOT NULL DEFAULT '',
+    added_at       TEXT,
+    position       INTEGER NOT NULL DEFAULT 0
+)""",
+    "CREATE INDEX IF NOT EXISTS items_source   ON items(source_id)",
+    "CREATE INDEX IF NOT EXISTS items_folder   ON items(folder_id)",
+    "CREATE INDEX IF NOT EXISTS items_resource ON items(resource_id)",
+    """CREATE TABLE IF NOT EXISTS ws_folders ( -- 工作区目录
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id  INTEGER NOT NULL DEFAULT 0,
+    name       TEXT    NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+)""",
+    """CREATE TABLE IF NOT EXISTS ws_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id   INTEGER NOT NULL DEFAULT 0, -- 0 = 工作区根（未整理）
+    resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    added_at    TEXT,
+    position    INTEGER NOT NULL DEFAULT 0
+)""",
+    "CREATE UNIQUE INDEX IF NOT EXISTS ws_items_unique ON ws_items(folder_id, resource_id)",
+    "CREATE INDEX IF NOT EXISTS ws_items_folder   ON ws_items(folder_id)",
+    "CREATE INDEX IF NOT EXISTS ws_items_resource ON ws_items(resource_id)",
+    """CREATE TABLE IF NOT EXISTS audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor      TEXT NOT NULL DEFAULT 'user', -- user | agent | system
+    action     TEXT NOT NULL,
+    label      TEXT NOT NULL DEFAULT '', -- 给人看的摘要
+    undo_json  TEXT, -- NULL = 不可撤销
+    undone_at  TEXT,
+    created_at TEXT NOT NULL
+)""",
+    "CREATE INDEX IF NOT EXISTS audit_log_created ON audit_log(created_at)",
+)
 
 
-def get_db() -> sqlite3.Connection:
-    """Return a connection with row factory and WAL mode enabled.
-
-    Loads the sqlite-vec extension so vec0 virtual tables work.
-    """
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-    conn = sqlite3.connect(DB_PATH)
-    try:
-        import sqlite_vec
-
-        conn.enable_load_extension(True)
-        sqlite_vec.load(conn)
-        conn.enable_load_extension(False)
-    except Exception:
-        pass  # vec features degrade gracefully
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.execute("PRAGMA foreign_keys=ON")
-    return conn
+def check_compatible(conn: sqlite3.Connection) -> None:
+    """Refuse databases this build cannot open: the demo schema or an unknown version."""
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if "bookmarks" in tables and "sources" not in tables:
+        raise ApiError(500, "legacy_database", "数据文件是旧 demo 版本的库，请把它移走后再启动")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version not in (0, SCHEMA_VERSION):
+        raise ApiError(
+            500,
+            "unsupported_schema_version",
+            f"数据文件是第 {version} 版的结构，当前程序支持第 {SCHEMA_VERSION} 版，无法打开",
+        )
 
 
-def init_db() -> None:
-    """Create data directory, tables and indices if missing."""
-    DB_DIR.mkdir(parents=True, exist_ok=True)
-    conn = get_db()
-    try:
-        conn.executescript(SCHEMA)
-        # idempotent column addition for pre-D12 databases
-        cols = {
-            r[1] for r in conn.execute("PRAGMA table_info(bookmarks)").fetchall()
-        }
-        if "summary" not in cols:
-            conn.execute("ALTER TABLE bookmarks ADD COLUMN summary TEXT NOT NULL DEFAULT ''")
-        conn.commit()
-    finally:
-        conn.close()
+class Database:
+    """One SQLite file; every call opens its own short-lived connection."""
+
+    def __init__(self, path: Path, settings: Settings | None = None) -> None:
+        self.path = Path(path)
+        self.settings = settings if settings is not None else Settings(data_dir=self.path.parent)
+
+    @property
+    def backups_dir(self) -> Path:
+        return self.settings.data_dir / "backups"
+
+    def connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON")
+        conn.execute("PRAGMA busy_timeout = 5000")
+        return conn
+
+    def init_schema(self) -> None:
+        """Create missing tables, record the schema version and switch to WAL."""
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self.connect()
+        try:
+            check_compatible(conn)
+            conn.execute("PRAGMA journal_mode = WAL")
+        finally:
+            conn.close()
+        with self.transaction() as conn:
+            for statement in SCHEMA_STATEMENTS:
+                conn.execute(statement)
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    @contextmanager
+    def transaction(self) -> Iterator[sqlite3.Connection]:
+        """Run a write operation: BEGIN IMMEDIATE, commit on success, roll back on error."""
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                yield conn
+            except BaseException:
+                conn.rollback()
+                raise
+            conn.commit()
+        finally:
+            conn.close()

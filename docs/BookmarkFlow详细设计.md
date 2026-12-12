@@ -1,0 +1,544 @@
+# BookmarkFlow 详细设计
+
+**版本** V0.2（重构） · **日期** 2026-12-12
+**依据** [产品需求与总体设计说明书](BookmarkFlow产品需求与总体设计说明书.md) V0.1（基准）、[技术选型与开发排期](技术选型与开发排期.md)
+
+本文件维护说明书第 20 章划出来的内容：接口定义、数据库结构、代码规范、部署流程。
+说明书是基准，本文件与它冲突时改本文件；代码与两者都不一致时以实测为准，并在执行计划里写明。
+
+demo 原貌保存在基线提交 `a67eef9`（分支 `main`）。重构在分支 `rebuild/stage-*` 上进行。
+本版把阶段 0–1（资源底座）写到可直接实现的粒度，阶段 2–5 只列预留（第 12 节）。
+
+## 1. 分层与代码结构
+
+模块化单体（说明书 §8.3）：REST 与 MCP 是两个薄入口，调用同一份服务层。
+
+```
+交互层   frontend/  Vue 3 + TypeScript + Element Plus
+接入层   app/api/   REST 路由      app/mcp/  MCP 工具
+                    只做参数校验、权限检查、结果封装；不出现 SQL
+服务层   app/services/            业务逻辑与 SQL，人类与 Agent 共用
+存储层   SQLite（业务表 + FTS5 + sqlite-vec）  data/bookmarkflow.db
+基础设施 app/settings.py  app/db.py  services/audit.py  services/backup.py
+```
+
+```
+backend/
+  pyproject.toml                 依赖、pytest、ruff；uv.lock 锁定
+  app/
+    __init__.py                  __version__
+    __main__.py                  python -m app 启动服务
+    main.py                      create_app()：生命周期、中间件、路由、MCP、前端静态文件
+    settings.py                  Settings：数据目录、端口、浏览器目录、备份保留数
+    db.py                        Database：连接、事务、建表、schema 版本
+    errors.py                    业务异常 → HTTP 状态
+    schemas.py                   REST 出入参的 pydantic 模型
+    api/                         system / sources / workspace / resources / history / export
+    mcp/server.py                build_mcp_server(db)
+    services/
+      library/                   M01 多来源资源管理
+        types.py  urls.py  chrome_reader.py  html_parser.py  html_exporter.py
+        sources.py  resources.py  workspace.py
+      search.py                  M03（阶段 1 仅标题/URL 关键词）
+      audit.py  backup.py  stats.py  export.py
+  tests/                         pytest；fixtures/ 下是合成数据，不放真实书签
+frontend/
+  src/api/       client.ts（axios）、types.ts（与第 6 节契约一一对应）、index.ts
+  src/stores/    basket.ts（选择篮）、history.ts（撤销）
+  src/views/     WorkspaceView / ResourcesView / SearchView
+  src/components/ ImportDialog / ResourceDrawer / FolderPicker
+```
+
+依赖的分层规则：
+
+- `api/`、`mcp/` 只能调用 `services/`。SQL 只出现在 `services/` 和 `db.py`。
+- 服务函数第一个参数是 `Database`，没有模块级可变状态。`create_app(data_dir)` 每次构造独立的库实例，测试因此可以完全隔离。
+- 写操作只能通过服务函数完成；服务函数在一个事务里同时完成数据变更和审计记录。
+
+## 2. 领域模型
+
+| 术语 | 含义 |
+| --- | --- |
+| 来源 source | 一次可重复读取的收藏集合：某个浏览器配置（Chrome/Edge 的 `Bookmarks` 文件）或一个导入的 HTML 文件 |
+| 镜像 | 来源导入后的只读副本：目录树和条目，只随重新导入变化，用户不能在镜像上编辑 |
+| 资源 resource | 一条 URL 对应的实体，按规范化 URL 全局唯一。同一网址出现在多个来源时只有一个资源 |
+| 条目 item | 资源在某个来源目录中的一次出现，带该来源记录的原始标题和添加时间 |
+| 工作区 workspace | 用户自己的目录树，条目引用任意来源的资源。整理操作只改工作区 |
+| 审计 audit | 每次写操作的一条记录，带逆操作数据时支持撤销 |
+
+这套模型直接对应说明书的三个要求：保留原始文件夹结构和来源信息（§6.1）、跨来源重复识别（§6.6）、区分原始来源与用户编辑工作区（§6.1 设计重点）。
+
+```
+sources 1─n folders（镜像目录树，parent_id 自引用）
+sources 1─n items n─1 folders
+items n─1 resources 1─n ws_items n─1 ws_folders（工作区目录树）
+```
+
+## 3. 数据库设计
+
+单文件 SQLite，WAL 模式，`foreign_keys=ON`。版本号写在 `PRAGMA user_version`，当前为 2。
+启动时发现库里只有 demo 的旧表（有 `bookmarks` 表、没有 `sources` 表）就报错退出并提示移走旧库，不做自动迁移。
+
+```sql
+CREATE TABLE sources (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind        TEXT    NOT NULL CHECK (kind IN ('chrome','edge','brave','chromium','html_file')),
+    name        TEXT    NOT NULL,                 -- 显示名，如 "Chrome · 个人资料 1"
+    location    TEXT    NOT NULL,                 -- 浏览器：User Data 绝对路径；HTML：原始文件名
+    profile     TEXT    NOT NULL DEFAULT '',      -- 浏览器配置目录名，如 Default
+    imported_at TEXT    NOT NULL,
+    item_count  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (kind, location, profile)
+);
+
+CREATE TABLE folders (                            -- 镜像目录
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    parent_id   INTEGER NOT NULL DEFAULT 0,       -- 0 = 该来源的根
+    name        TEXT    NOT NULL,
+    position    INTEGER NOT NULL DEFAULT 0,
+    added_at    TEXT,                             -- 浏览器记录的添加时间
+    external_id TEXT    NOT NULL DEFAULT ''
+);
+
+CREATE TABLE resources (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    url          TEXT    NOT NULL,                -- 原样保存
+    url_norm     TEXT    NOT NULL UNIQUE,         -- 规范化 URL，归并依据
+    title        TEXT    NOT NULL DEFAULT '',     -- 显示标题；空串表示未命名
+    title_locked INTEGER NOT NULL DEFAULT 0,      -- 1 = 用户改过，导入和提取不再覆盖
+    created_at   TEXT    NOT NULL,
+    updated_at   TEXT    NOT NULL
+);
+
+CREATE TABLE items (                              -- 资源在来源中的一次出现
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id      INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    folder_id      INTEGER NOT NULL DEFAULT 0,    -- 0 = 来源根；不用外键，0 是合法值
+    resource_id    INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    original_title TEXT    NOT NULL DEFAULT '',
+    added_at       TEXT,
+    position       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX items_source   ON items(source_id);
+CREATE INDEX items_folder   ON items(folder_id);
+CREATE INDEX items_resource ON items(resource_id);
+
+CREATE TABLE ws_folders (                         -- 工作区目录
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent_id  INTEGER NOT NULL DEFAULT 0,
+    name       TEXT    NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT    NOT NULL
+);
+
+CREATE TABLE ws_items (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id   INTEGER NOT NULL DEFAULT 0,       -- 0 = 工作区根（未整理）
+    resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    added_at    TEXT,
+    position    INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX ws_items_unique ON ws_items(folder_id, resource_id);
+CREATE INDEX ws_items_folder   ON ws_items(folder_id);
+CREATE INDEX ws_items_resource ON ws_items(resource_id);
+
+CREATE TABLE audit_log (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    actor      TEXT NOT NULL DEFAULT 'user',      -- user | agent | system
+    action     TEXT NOT NULL,
+    label      TEXT NOT NULL DEFAULT '',          -- 给人看的摘要
+    undo_json  TEXT,                              -- NULL = 不可撤销
+    undone_at  TEXT,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX audit_log_created ON audit_log(created_at);
+```
+
+约束与约定：
+
+- `folders` 不对 `(source_id, parent_id, name)` 加唯一约束：浏览器允许同级同名目录，真实数据里会出现。目录身份就是 `id`。
+- 工作区目录在服务层强制同级不重名（409）。
+- `folder_id = 0` 表示根，所以这两列不声明外键。
+- 所有表用 `AUTOINCREMENT`：撤销要按原 id 重建行，id 不能被复用。
+- 孤儿资源：既没有 `items` 也没有 `ws_items` 引用的资源。只在第 5 节列出的操作里回收，且回收行写进撤销数据。
+- 时间一律 UTC ISO 8601（`YYYY-MM-DDTHH:MM:SSZ`），库内用 `strftime('%Y-%m-%dT%H:%M:%SZ','now')`，前端负责本地化显示。
+
+## 4. URL 规范化与资源归并
+
+`services/library/urls.py`：
+
+```python
+ACCEPTED_SCHEMES = {"http", "https", "file", "ftp", "ftps", "javascript"}
+TRACKING_PARAMS = {  # 大小写不敏感
+    "utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id",
+    "utm_referrer", "utm_name", "fbclid", "gclid", "dclid", "yclid", "msclkid",
+    "twclid", "igshid", "mc_cid", "mc_eid", "_ga", "_gl",
+}
+def normalize_url(url: str) -> str
+def classify_url(url: str) -> tuple[str | None, str | None]   # (url_norm, reject_reason)，恰一个非空
+```
+
+- 接受的协议见 `ACCEPTED_SCHEMES`；`data:`、`place:`、`vbscript:` 等其余协议记入导入报告的 `skipped`。小脚本（`javascript:`）是用户合法收藏，保留，但后续阶段的网页访问引擎对非 http(s) 一律拒绝抓取。
+- http/https 的规范化：协议和主机转小写、去掉默认端口 80/443、去掉 `#片段`、去掉追踪参数、其余参数按键排序、空路径补 `/`。路径和有意义的参数原样保留：`?id=1` 与 `?id=2` 是两个资源。
+- 非 http/https：`url_norm` 等于去空白后的原串。
+
+资源标题：新建时取条目的原始标题（没有则空串）。已有资源只在标题为空且未锁定时补上；`title_locked = 1` 的标题任何自动流程都不覆盖。
+
+## 5. 服务层接口
+
+解析结果的通用类型（`services/library/types.py`），导入、复制、导出共用：
+
+```python
+@dataclass
+class ParsedItem:   url: str; title: str; added_at: str | None = None
+@dataclass
+class ParsedFolder: name: str; children: list[ParsedNode]; external_id: str = ""; added_at: str | None = None
+ParsedNode = ParsedFolder | ParsedItem
+@dataclass
+class ParsedSource: roots: list[ParsedNode]; skipped: dict[str, int]
+```
+
+### 5.1 `services/library/sources.py`
+
+```python
+def import_html_files(db, files: list[tuple[str, bytes]]) -> list[ImportReport]       # (文件名, 内容)
+def import_browser_targets(db, targets: list[BrowserTarget]) -> list[ImportReport]    # BrowserTarget(kind, profile)
+def import_parsed(db, parsed, *, kind, name, location, profile="") -> ImportReport
+def remove_source(db, source_id: int) -> str | None        # 返回备份文件名
+def list_sources(db) -> list[SourceInfo]
+def get_source_tree(db, source_id: int) -> list[FolderNode]
+def get_folder_paths(db, folder_ids: list[int]) -> dict[int, str]     # "书签栏 / 开发"
+def collect_source_nodes(db, source_id: int, folder_id: int | None = None) -> list[ParsedNode]
+```
+
+导入语义：
+
+- `(kind, location, profile)` 相同即同一来源。再次导入是替换：先备份，删掉旧镜像（目录和条目），写入新镜像，来源行保留（显示名按最新内容刷新）。工作区条目引用的是资源，不受影响。
+- 浏览器配置的发现是 `chrome_reader.discover(db)`，返回 `BrowserProfile` 列表（`kind, label, user_data_dir, profile, profile_name, bookmark_count`）。
+- 目录和条目各自按出现顺序编号；读回一个目录的内容时条目在前、子目录在后。
+- `collect_source_nodes` 的 `folder_id`：`None` 取整个来源，`0` 只取根层散落的条目，整数取该目录的内容。
+- 每个条目先 `classify_url`：拒绝的计入 `skipped[reason]`；接受的按 `url_norm` 找到或新建资源，再建条目。
+- 导入结束后回收孤儿资源。
+- 新建来源的导入可撤销（撤销 = 移除该来源）；替换和移除来源只留备份，不可撤销，并清空撤销栈（见 5.4）。
+
+### 5.2 `services/library/resources.py`
+
+```python
+def get_or_create_resource(conn, url: str, title: str = "") -> tuple[Resource, bool]   # conn 由调用方持有事务
+def gc_orphan_resources(conn) -> list[Resource]          # 返回被删的行，调用方写进撤销数据
+def create_resource(db, url, title="", folder_id: int | None = None) -> ResourceDetail
+def update_resource(db, resource_id, title=None, url=None) -> ResourceDetail
+def delete_resource(db, resource_id) -> DeleteResult     # 移出工作区；没有来源条目时连同资源删除
+def get_resource(db, resource_id) -> ResourceDetail
+def list_resources(db, q="", source_id=None, in_workspace=None, limit=50, offset=0) -> Page
+def list_source_items(db, source_id, folder_id=None, q="", limit=50, offset=0) -> Page
+def list_workspace_items(db, folder_id=None, q="", limit=50, offset=0) -> Page
+```
+
+### 5.3 `services/library/workspace.py`
+
+```python
+def get_workspace_tree(db) -> list[WsFolderNode]
+def create_folder(db, name, parent_id=0) -> WsFolder
+def rename_folder(db, folder_id, name) -> WsFolder
+def move_folder(db, folder_id, new_parent_id, position=None) -> WsFolder     # 不能移进自己的后代
+def delete_folder(db, folder_id) -> int                    # 返回被删条目数
+def add_item(db, resource_id, folder_id=0) -> WsItem       # 已存在则原样返回
+def copy_resources(db, resource_ids, target_folder_id) -> CopyResult
+def copy_source_folder(db, source_id, folder_id=None, target_folder_id=0) -> CopyResult
+def move_items(db, item_ids, target_folder_id) -> MoveResult
+def remove_items(db, item_ids) -> RemoveResult
+```
+
+- 复制：目标目录已有同一资源则跳过（计入 `skipped_existing`）。从来源目录整体复制时递归建工作区目录（同级同名则复用）。条目的 `added_at` 取来源记录的添加时间。
+- 移动：目标目录已有同一资源时，被移动的条目直接移除并计入 `merged`。
+- `move_folder` 的 `position` 是移动后它在新父目录的子目录列表里的下标（先把被移动的目录从原位置拿掉再数）；省略则排到末尾。
+- `position` 在每次增删后按目录重排为连续序号。
+
+### 5.4 `services/audit.py`
+
+```python
+def record(conn, *, action: str, label: str, actor="user", undo: dict | None = None) -> int
+def list_history(db, limit=50) -> list[AuditEntry]         # 含 undoable 标记
+def undo_top_id(db) -> int | None
+def undo(db, audit_id: int) -> UndoResult
+```
+
+撤销规则：
+
+- 只有带 `undo` 的最新一条未撤销记录可以撤销（后进先出）。对更早的记录调用撤销返回 409 `undo_not_top`。
+- 逆操作遇到冲突（目标目录已不存在、同级重名）返回 409，库保持原状。
+- `source.import`（替换）、`source.remove` 执行时把所有未撤销记录的 `undo_json` 置空，历史仍可查看。
+
+| action | undo 数据 | 逆操作 |
+| --- | --- | --- |
+| `ws_folder.create` | `{folder_id}` | 目录为空则删除，否则 409 |
+| `ws_folder.rename` | `{folder_id, prev_name}` | 改回原名 |
+| `ws_folder.move` | `{folder_id, prev_parent_id, prev_position}` | 移回原位 |
+| `ws_folder.delete` | `{folders, items, resources}` | 按原 id 重建 |
+| `ws_item.copy` / `ws_item.add` | `{item_ids}` | 删除这些工作区条目 |
+| `ws_item.move` | `{moves:[{item_id, prev_folder_id, prev_position}], merged:[条目行]}` | 复原 |
+| `ws_item.remove` | `{items, resources}` | 按原 id 重建 |
+| `resource.create` | `{resource_id}` | 资源没有来源条目则删除 |
+| `resource.update` | `{resource_id, prev_title, prev_url, prev_title_locked}` | 写回 |
+| `resource.delete` | 同 `ws_item.remove`，资源被删时另带资源行 | 按原 id 重建 |
+
+### 5.5 其余
+
+```python
+# services/backup.py
+def create_backup(db_path, backups_dir, tag, keep=20) -> Path   # data/backups/bookmarkflow-YYYYmmdd-HHMMSS-tag.db
+def list_backups(backups_dir) -> list[BackupInfo]
+# services/search.py
+def search_resources(db, q, limit=20, offset=0) -> Page        # 标题命中排在地址命中前；LIKE 通配符转义
+# services/export.py
+def export_nodes(db, *, scope, folder_id=None, item_ids=None) -> list[ParsedNode]
+# services/stats.py
+def workspace_stats(db) -> StatsOut
+```
+
+需要先备份的操作：来源替换或移除、删除工作区目录、移除工作区条目、删除资源。
+
+## 6. REST 接口契约
+
+统一前缀 `/api`，JSON。出错时 `detail` 为 `{"code": "...", "message": "..."}`；参数校验失败（422）、框架自己抛出的 404、405 和未预期的 500 也是这个结构，500 不向客户端暴露异常内容。
+状态码：400 请求不合法，404 不存在，409 冲突或当前不允许，422 参数校验失败，413 文件过大。
+
+分页统一为 `Page`：`{"total": int, "items": [...], "limit": int, "offset": int}`，`limit` 默认 50、上限 500。
+查询参数里的目录：整数 id，或 `root` 表示根。
+
+### 6.1 系统
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/health` | `{"status":"ok","version":"0.2.0","schema_version":2}`，不访问数据库 |
+| GET | `/api/stats` | `StatsOut` |
+| GET | `/api/backups` | `BackupInfo[]` |
+| GET | `/api/history?limit=` | `{"items":[AuditEntry],"undo_top_id": int\|null}` |
+| POST | `/api/history/{id}/undo` | `UndoResult` |
+
+`StatsOut`：`resources, workspace_items, workspace_folders, duplicates_cross_source, storage_bytes, sources: SourceInfo[], recent_history: AuditEntry[]`（最近 10 条）。
+`AuditEntry`：`id, action, label, actor, undoable, undone_at, created_at`。
+
+### 6.2 来源
+
+| 方法 | 路径 | 出入参 |
+| --- | --- | --- |
+| GET | `/api/sources` | `SourceInfo[]` |
+| GET | `/api/sources/discover` | `{"browsers":[{"kind","label","profiles":[{"profile","profile_name","bookmark_count"}]}]}` |
+| POST | `/api/sources/import-html` | multipart 字段 `files`，可多文件 → `{"reports":[ImportReport]}` |
+| POST | `/api/sources/scan` | `{"targets":[{"kind","profile"}]}` → `{"reports":[ImportReport]}` |
+| GET | `/api/sources/{source_id}/tree` | `FolderNode[]` |
+| GET | `/api/sources/{source_id}/items` | `?folder=&q=&limit=&offset=` → `Page[ItemRow]` |
+| DELETE | `/api/sources/{source_id}` | `{"ok":true,"backup":str\|null}` |
+
+- `scan` 只接受 `(kind, profile)`，浏览器目录由服务端按 `settings` 解析，不接受任意路径。
+- 浏览器文件被占用读不到时返回 409 `browser_busy`。
+
+### 6.3 工作区
+
+| 方法 | 路径 | 出入参 |
+| --- | --- | --- |
+| GET | `/api/workspace/tree` | `WsFolderNode[]` |
+| POST | `/api/workspace/folders` | `{name, parent_id}` → `WsFolder`，201 |
+| PATCH | `/api/workspace/folders/{id}` | `{name?，parent_id?，position?}` → `WsFolder` |
+| DELETE | `/api/workspace/folders/{id}` | `{"ok":true,"removed_items":int,"audit_id":int}` |
+| GET | `/api/workspace/items` | `?folder=&q=&limit=&offset=` → `Page[WsItemRow]` |
+| POST | `/api/workspace/items` | `{resource_id, folder_id}` → `WsItemRow`，201；已存在返回 409 `already_in_folder` |
+| POST | `/api/workspace/items/copy` | `{resource_ids, target_folder_id}` → `CopyResult` |
+| POST | `/api/workspace/items/copy-source` | `{source_id, source_folder_id: int\|null, target_folder_id}` → `CopyResult` |
+| POST | `/api/workspace/items/move` | `{item_ids, target_folder_id}` → `MoveResult` |
+| POST | `/api/workspace/items/remove` | `{item_ids}` → `RemoveResult` |
+
+`PATCH /api/workspace/folders/{id}` 的 `position` 语义同 `move_folder`。`folder_id`、`parent_id`、`target_folder_id` 为 `0` 表示工作区根。
+
+### 6.4 资源、导出
+
+| 方法 | 路径 | 出入参 |
+| --- | --- | --- |
+| GET | `/api/resources` | `?q=&source_id=&in_workspace=&limit=&offset=` → `Page[ResourceRow]` |
+| POST | `/api/resources` | `{url, title?, folder_id?}` → `ResourceDetail`，201；地址已存在返回 409 `url_exists`，`detail` 带 `id` |
+| GET | `/api/resources/{id}` | `ResourceDetail` |
+| PATCH | `/api/resources/{id}` | `{title?, url?}` → `ResourceDetail` |
+| DELETE | `/api/resources/{id}` | `DeleteResult` |
+| POST | `/api/export/html` | `{scope:"workspace"\|"folder"\|"items", folder_id?, item_ids?}` → `text/html` 正文，`Content-Disposition: attachment; filename="bookmarkflow-<scope>.html"` |
+
+`folder_id` 在 `POST /api/resources` 里省略或为 null 表示只建资源、不进工作区；`0` 表示工作区根。
+
+### 6.5 数据结构
+
+```
+SourceInfo      id, kind, name, location, profile, imported_at, item_count, folder_count
+FolderNode      id, name, position, added_at, count, total, children      # count 直属条目，total 含后代
+WsFolderNode    id, name, position, count, total, children
+WsFolder        id, parent_id, name, position
+ImportReport    source_id, kind, name, replaced, folders, items,
+                resources_new, resources_existing, skipped: {reason: n}, duration_ms
+ItemRow         item_id, folder_id, resource_id, url, title, original_title, display_title,
+                added_at, position, other_source_count, workspace_folder_count
+WsItemRow       item_id, folder_id, resource_id, url, title, display_title,
+                added_at, position, source_names: [str]
+ResourceRow     id, url, title, display_title, source_count, source_names: [str], in_workspace, created_at
+ResourceDetail  id, url, title, title_locked, created_at, updated_at, in_workspace,
+                occurrences: [{source_id, source_name, folder_path, original_title, added_at}],
+                workspace_folder_ids: [int]
+CopyResult      added: [WsItemRow], skipped_existing
+MoveResult      moved: [WsItemRow], merged
+RemoveResult    removed, audit_id
+DeleteResult    workspace_items_removed, resource_deleted, audit_id
+UndoResult      ok, undone_action, label
+BackupInfo      filename, size_bytes, created_at
+```
+
+`display_title` 等于 `title`，为空时等于 `url`。
+
+## 7. MCP 工具（阶段 1）
+
+`build_mcp_server(db)` 创建 `FastMCP("BookmarkFlow")`，`create_app` 把 `streamable_http_app()` 挂在 `/agent/mcp`，会话管理器用公开的 `mcp.session_manager().run()` 在应用生命周期里运行。传输为 Streamable HTTP，与 REST 同进程同端口。
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `list_sources` | 无 | 来源列表：`id, kind, name, item_count, imported_at` |
+| `list_folders` | `source_id?: int` | 目录列表：`id, name, path, bookmark_count, source_id, source_name`；`bookmark_count` 含子目录；省略 `source_id` 时返回全部来源 |
+| `search_bookmarks` | `query: str, limit: int = 10`（1–50） | 资源列表：`id, title, url, sources: [str], folders: [str]`（最多 3 条目录路径） |
+| `get_bookmark` | `url_or_id: str` | 单个资源：`id, title, url, sources, folders, in_workspace, added_at`；找不到返回 `{"error":"not found"}` |
+
+全部只读。调用日志、权限范围和其余工具在阶段 2 加。
+
+## 8. 前端设计
+
+路由：`/workspace` 工作台、`/resources` 资源管理、`/search` 智能检索。`/` 跳转到 `/workspace`。
+界面文字用中文。资源标题、地址等一律按纯文本渲染，不使用 `v-html`。
+
+### 8.1 资源管理页
+
+左侧面板自上而下：
+
+1. 「全部资源 (N)」：伪节点，表格列出全部资源。
+2. 「工作区」：可编辑目录树的根，直属条目即「未整理」。
+3. 「来源」：每个来源是一棵只读目录树的根。
+
+节点标签带条目数。右侧是工具栏、表格和分页。
+
+**选择篮**：表格勾选的条目累积保存在选择篮里，切换目录不清空，直到用户清空。
+「复制到」「移动到」「移除」「导出所选」都作用于选择篮，这是跨来源混合选择的实现方式。
+
+**工具栏**：导入、新建文件夹、添加书签、复制到…、移动到…、移除、导出（工作区 / 当前目录 / 所选）、已选 N 项（可清空）、当前列表筛选框。
+
+**行内操作随上下文变化**
+
+| 当前视图 | 行操作 | 语义 |
+| --- | --- | --- |
+| 来源目录 | 复制到工作区 | `copy`，资源进入镜像不动 |
+| 工作区 | 移出工作区 | `remove`，资源仍在来源和全部资源里 |
+| 全部资源 | 加入工作区、删除 | `delete`；确认框说明来源镜像里的副本会保留 |
+
+**拖拽**
+
+| 拖动对象 | 放到工作区目录或工作区根 | 放到来源节点 |
+| --- | --- | --- |
+| 表格行（拖拽手柄列），来源视图或全部资源 | 复制资源 | 拒绝 |
+| 表格行，工作区视图 | 移动条目 | 拒绝 |
+| 来源目录节点（含来源根） | 递归复制整个子树 | 拒绝 |
+| 工作区目录节点 | 移动或排序（不能放进自己的后代） | 拒绝 |
+
+目录节点之间用 `el-tree` 的 `draggable` / `allow-drag` / `allow-drop` / `node-drop`；表格行用原生 HTML5 拖放，在目录节点的内容上监听 `dragover` 和 `drop`。
+
+**快捷键**：`Ctrl+Z` 撤销，`Delete` 按当前视图移除，`Esc` 清空选择篮。
+
+### 8.2 导入对话框
+
+- 「本机浏览器」：`discover` 返回的配置列表，复选框选中要导入的；已导入过的标「已导入」，再选即重新导入。
+- 「书签 HTML 文件」：可拖入的多文件选择区。
+- 点「导入」后按来源逐条显示结果：新建或替换、目录数、条目数、新资源数、跳过及原因。
+
+### 8.3 工作台
+
+四张统计卡（资源总数、工作区条目、来源数、跨来源重复）、来源表（名称、条目数、导入时间、重新导入、移除）、最近操作（只有栈顶一条显示「撤销」）、MCP 服务卡（接入地址，可复制）。
+
+### 8.4 智能检索与资源详情
+
+阶段 1 的检索是标题和地址的关键词匹配，结果点击打开资源详情抽屉。抽屉里可以改标题和地址、查看各来源目录和所在工作区目录、加入工作区、打开网页。阶段 3 把检索页扩展为检索中心。
+
+## 9. 配置、安全与运行
+
+**配置**（`app/settings.py`，环境变量前缀 `BOOKMARKFLOW_`）
+
+| 配置 | 默认 | 说明 |
+| --- | --- | --- |
+| `DATA_DIR` | 项目根下 `data/` | 库、备份和以后的模型配置都放这里；已在 `.gitignore` |
+| `HOST` / `PORT` | `127.0.0.1` / `8000` | 只监听本机 |
+| `BROWSER_BASE_DIR` | `%LOCALAPPDATA%` | 浏览器目录的根，测试时覆盖 |
+| `MAX_UPLOAD_MB` | 50 | 单次导入总大小上限 |
+| `BACKUP_KEEP` | 20 | 备份保留个数 |
+
+密钥只放 `data/` 下的本地配置文件或环境变量，不进仓库，接口返回时打码。
+
+**请求防护**
+
+- `Host` 头不是 `localhost`、`127.0.0.1`、`[::1]` 的请求返回 403，防 DNS 重绑定。
+- `POST` / `PATCH` / `DELETE` 请求带 `Origin` 时，必须是同源或 Vite 开发源（`http://localhost:5173`、`http://127.0.0.1:5173`），否则 403。
+- MCP 端点由 MCP SDK 自带的主机校验保护。
+
+**运行**
+
+- 开发：`scripts/dev.ps1`，前端 Vite 开发服务器代理 `/api` 和 `/agent` 到后端。
+- 使用：`scripts/start.ps1`，没有构建产物时先构建前端，然后由后端托管 `frontend/dist`，浏览器打开 `http://127.0.0.1:8000`。
+- 后端对非 `/api`、`/agent` 的路径返回前端页面（单页应用回退）；这两个前缀下的未知路径返回 404 JSON。
+- `python -m app` 支持 `--reload`（开发模式，`scripts/dev.ps1` 使用）。
+- 本机私有的环境变量（虚拟环境、uv 缓存的位置）放在仓库根的 `.env.ps1`，两个脚本启动时读取；该文件已被 `.gitignore` 忽略，换机器时按需新建。
+
+## 10. 约定
+
+- Python 3.12+，全量类型标注；ruff 规则 `E F I B UP`，行宽 100。前端 `vue-tsc --noEmit` 零错误。
+- 代码标识符和注释用英文，界面文字和文档用中文。
+- 读操作每次开一个连接；写操作用 `Database.transaction()`（`BEGIN IMMEDIATE`），审计记录写在同一事务里。
+- 服务层返回 dataclass 或字典，`api/` 用 `schemas.py` 的 pydantic 模型收口出入参。
+- 不改动浏览器目录下的任何文件；浏览器书签只读。
+
+## 11. 测试策略
+
+- pytest + `fastapi.testclient.TestClient`（`base_url="http://127.0.0.1:8000"`，MCP 端点会校验 Host）。每个测试用临时数据目录建独立的 `create_app(data_dir)`。
+- 测试数据全部是合成 fixture，放在 `backend/tests/fixtures/`，不放真实书签。
+- 每个写操作至少一条测试：正常路径、冲突路径、撤销路径。
+- MCP 工具用「后台线程起真实 uvicorn 服务 + 官方客户端 SDK（`streamablehttp_client` + `ClientSession`）」测试，与 Claude Desktop、Claude Code 的用法一致；路由层另用 `TestClient` 覆盖。
+- 验收口径见 [plan-重构-阶段0-1.md](plan-重构-阶段0-1.md) 各任务的测试清单。
+
+## 12. 后续阶段的设计预留
+
+| 阶段 | 新增表 | 新增入口 |
+| --- | --- | --- |
+| 2 MCP | `mcp_calls`（调用日志）、`settings`（Agent 权限） | `read_page`、`analyze`、`check_health`、监控查询等工具；写操作需授权 |
+| 3 检索与理解 | `page_versions`（正文与版本）、`resource_analysis`（AI 结果，与用户标签分开存）、`tags`、FTS5 与向量索引 | 检索中心、分析任务、模型配置 |
+| 4 资源治理 | `link_checks`（含连续失败次数）、`duplicate_suggestions` | 健康页、整理建议 |
+| 5 持续感知 | `monitors`、`monitor_runs`、`notifications` | 调度器、监控页、通知 |
+
+## 13. 附录：demo 实测缺陷记录
+
+2026-12-12 在 demo 数据库的临时副本上实测（`a67eef9` 的代码），供后续阶段写回归测试。
+
+| 缺陷 | 实测结果 | 归属阶段 |
+| --- | --- | --- |
+| 没有服务层，REST 与 MCP 各写各的 SQL | Agent 的检索比人类界面弱 | 阶段 1 |
+| 目录用路径字符串做身份、不分来源 | 两个来源的同名目录合并；目录名含 `/` 时撞车 | 阶段 1 |
+| URL 全局唯一，导入静默跳过 | 来源丢失，浏览器添加时间丢失 | 阶段 1 |
+| 导出文件损坏 | 接口返回 JSON，前端存成 `.html` | 阶段 1 |
+| 撤销与软删除缺失 | 硬删除；提取正文覆盖用户标题；无法移回未分类 | 阶段 1 |
+| `/api/health` 被同名路由遮蔽 | 返回的是健康总览 | 阶段 1 |
+| 中文全文检索不可用 | 正文含「前端」，搜「前端」0 条（unicode61 把整句当一个词） | 阶段 3 |
+| 特殊字符查询 500 | `vue-router`、`c++`、`(vue`、`"vue` 未处理异常 | 阶段 3 |
+| 存储型 XSS | FTS 片段不转义正文，前端 `v-html` 渲染 | 阶段 3 |
+| 任意 URL 抓取 | `/api/extract` 可抓内网地址 | 阶段 3 |
+| 中文 word_count 不准 | 按空白切分 | 阶段 3 |
+| 重定向识别不到 | 301→200 判为 ok | 阶段 4 |
+| 单次失败不判死没做到 | 404 首次即判 dead；连接拒绝永远是 transient | 阶段 4 |
+| 全量健康检查同步串行 | 阻塞请求线程 | 阶段 4 |
+| 失效统计恒为 0 | `is_dead` 只读不写 | 阶段 4 |
+| 改标题、删除后索引不同步 | 旧标题仍能搜到，FTS 残留 | 阶段 3 |
+| 监控无调度器 | 只能手动触发；抓两次页面；不更新索引 | 阶段 5 |
+
+技术结论（实测，Python 3.12.16 / SQLite 3.53.1）：
+
+- FTS5 `unicode61` 对中文只能整段精确匹配；`trigram` 支持子串，但不足 3 个字符的查询（如「前端」）无能为力。阶段 3 用 trigram，查询词逐个加引号后拼 `MATCH`，不足 3 字的词回退 `LIKE`。
+- MCP SDK 1.30.0：`FastMCP.session_manager()` 是公开接口；Streamable HTTP 端点默认拒绝非本机 Host。

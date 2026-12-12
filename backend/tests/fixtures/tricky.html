@@ -1,0 +1,47 @@
+<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<!-- Synthetic stress fixture: unquoted attributes, entities, slashes in folder names,
+     empty titles, a bookmarklet, unsupported schemes and root-level bookmarks.
+     No real bookmarks. -->
+<meta http-equiv="Content-Type" content="text/html; charset=UTF-8">
+<title>Bookmarks</title>
+<H1>Bookmarks</H1>
+<DL><p>
+    <DT><A HREF=https://example.org/unquoted ADD_DATE=1700000030>Unquoted attributes</A>
+    <dt><a href='https://example.org/single' add_date='1700000031'>Single &amp; quoted</a>
+    <DT><A HREF="https://example.org/search?q=a&amp;b=c" ADD_DATE="1700000032">Search &quot;a&quot; &lt;b&gt; &#39;c&#39;</A>
+    <DT><H3 ADD_DATE="1700000033">前端/框架</H3>
+    <DL><p>
+        <DT><H3 ADD_DATE="1700000034">Vue/Router</H3>
+        <DL><p>
+            <DT><A HREF="https://example.org/vue/router" ADD_DATE="1700000035">Nested three levels</A>
+        </DL><p>
+        <DT><A HREF="https://example.org/vue" ADD_DATE="1700000036">Vue</A>
+    </DL><p>
+    <DT><H3 ADD_DATE="1700000037">Empty titles</H3>
+    <DD>A folder description; it must not detach the folder from the list below it
+    <DL><p>
+        <DT><A HREF="https://example.org/empty-title" ADD_DATE="1700000038"></A>
+        <DT><A HREF="https://example.org/blank-title" ADD_DATE="1700000039">   </A>
+    </DL><p>
+    <DT><A HREF="javascript:(function(){var%20n=1>0;if(n){alert('%3Chello%3E')}})()">Count things</A>
+    <DT><A HREF="https://example.org/zero-date" ADD_DATE="0">Zero date</A>
+    <DT><A HREF="https://example.org/bad-date" ADD_DATE="not-a-number">Bad date</A>
+    <DT><A HREF="place:sort=8">Browser query</A>
+    <DT><A HREF="data:text/html,<b>hi</b>">Data URL</A>
+    <DT><A HREF="vbscript:msgbox(1)">VBScript</A>
+    <DT><A NAME="anchor">No href</A>
+    <DT><A HREF="" ADD_DATE="1700000040">Empty href</A>
+    <DT><A HREF="http://example.org:port/" ADD_DATE="1700000041">Bad port</A>
+    <DT><A HREF="http://[::1" ADD_DATE="1700000042">Bad bracket</A>
+    <DT><A HREF="ftp://files.example.org/pub/" ADD_DATE="1700000043">FTP is accepted</A>
+    <DT><A HREF="  https://example.org/padded#frag " ADD_DATE="1700000044">  Padded  </A>
+    <HR>
+    <DD>A description line that belongs to nothing
+</DL><p>
+<DT><A HREF="https://example.org/outside">Outside any DL</A>
+<DL><p>
+    <DT><H3 ADD_DATE="1700000045">Second block</H3>
+    <DL><p>
+        <DT><A HREF="https://example.org/second-block" ADD_DATE="1700000046">From the second top-level list</A>
+    </DL><p>
+</DL><p>

@@ -1,0 +1,23 @@
+{
+  "browser": {"enabled_labs_experiments": []},
+  "profile": {
+    "info_cache": {
+      "Default": {
+        "account_id": "",
+        "gaia_name": "",
+        "is_consented_primary_account": false,
+        "name": "个人资料 1",
+        "user_name": "synthetic-person@example.com"
+      },
+      "Profile 1": {
+        "account_id": "",
+        "gaia_name": "",
+        "is_consented_primary_account": false,
+        "name": "工作资料",
+        "user_name": "synthetic-work@example.com"
+      }
+    },
+    "last_active_profiles": ["Default"],
+    "profiles_order": ["Default", "Profile 1"]
+  }
+}

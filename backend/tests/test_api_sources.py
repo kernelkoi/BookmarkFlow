@@ -1,0 +1,332 @@
+"""Source endpoints (design §6.2): list, discover, import, folder tree and removal."""
+
+import json
+import re
+from collections.abc import Callable, Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from httpx import Response
+
+from tests.app_helpers import running_client
+
+type FixtureBytes = Callable[[str], bytes]
+type MakeBrowser = Callable[..., Path]
+
+CHROME_DEFAULT = "chrome_default.json"
+CHROME_PROFILE1 = "chrome_profile1.json"
+EDGE_DEFAULT = "edge_default.json"
+LOCAL_STATE = "local_state.json"
+CHROME_EXPORT = "chrome_export.html"
+FIREFOX_EXPORT = "firefox_export.html"
+ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
+REPORT_COUNTS = (
+    "source_id",
+    "kind",
+    "name",
+    "replaced",
+    "folders",
+    "items",
+    "resources_new",
+    "resources_existing",
+    "skipped",
+)
+REPORT_KEYS = set(REPORT_COUNTS) | {"duration_ms"}
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[TestClient]:
+    """A client of a started application over an empty database."""
+    with running_client(tmp_path) as test_client:
+        yield test_client
+
+
+def detail(response: Response) -> dict[str, Any]:
+    return response.json()["detail"]
+
+
+def counts(report: dict[str, Any]) -> tuple[Any, ...]:
+    """What a report says became of its file, without the timing."""
+    return tuple(report[name] for name in REPORT_COUNTS)
+
+
+def upload(fixture_bytes: FixtureBytes, *names: str) -> list[tuple[str, tuple[str, bytes, str]]]:
+    """The multipart ``files`` fields that carry the named fixture files."""
+    return [("files", (name, fixture_bytes(name), "text/html")) for name in names]
+
+
+def install_browsers(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> dict[str, Path]:
+    """Two Chrome profiles (one named in Local State) and one Edge profile, as on a real machine."""
+    base: Path = client.app.state.settings.browser_base_dir
+    return {
+        "chrome": make_browser(
+            base,
+            "chrome",
+            {
+                "Default": fixture_bytes(CHROME_DEFAULT),
+                "Profile 1": fixture_bytes(CHROME_PROFILE1),
+            },
+            json.loads(fixture_bytes(LOCAL_STATE)),
+        ),
+        "edge": make_browser(base, "edge", {"Default": fixture_bytes(EDGE_DEFAULT)}),
+    }
+
+
+def walk(nodes: list[Any]) -> list[dict[str, Any]]:
+    """A folder tree in reading order: a folder, then its own subfolders."""
+    flat: list[dict[str, Any]] = []
+    for node in nodes:
+        flat.append(node)
+        flat.extend(walk(node["children"]))
+    return flat
+
+
+def shape(nodes: list[Any]) -> list[tuple]:
+    return [
+        (node["name"], node["position"], node["count"], node["total"], shape(node["children"]))
+        for node in nodes
+    ]
+
+
+# ------------------------------------------------------------------- list, discover
+
+
+def test_sources_are_empty_before_any_import(client: TestClient) -> None:
+    response = client.get("/api/sources")
+    assert response.status_code == 200
+    assert response.json() == []
+
+
+def test_discover_groups_profiles_by_browser_and_leaves_out_the_others(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    assert client.get("/api/sources/discover").json() == {"browsers": []}
+    install_browsers(client, make_browser, fixture_bytes)
+    response = client.get("/api/sources/discover")
+    assert response.status_code == 200
+    assert response.json() == {
+        "browsers": [
+            {
+                "kind": "chrome",
+                "label": "Chrome",
+                "profiles": [
+                    {"profile": "Default", "profile_name": "个人资料 1", "bookmark_count": 8},
+                    {"profile": "Profile 1", "profile_name": "工作资料", "bookmark_count": 3},
+                ],
+            },
+            {
+                "kind": "edge",
+                "label": "Edge",
+                "profiles": [
+                    {"profile": "Default", "profile_name": "Default", "bookmark_count": 3}
+                ],
+            },
+        ]
+    }
+
+
+# ------------------------------------------------------------------------ importing
+
+
+def test_import_html_reports_what_each_file_became(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = upload(fixture_bytes, CHROME_EXPORT, FIREFOX_EXPORT)
+    response = client.post("/api/sources/import-html", files=files)
+    assert response.status_code == 200
+    reports = response.json()["reports"]
+    assert [set(report) for report in reports] == [REPORT_KEYS, REPORT_KEYS]
+    assert [counts(report) for report in reports] == [
+        (1, "html_file", "chrome_export.html", False, 3, 4, 4, 0, {}),
+        (2, "html_file", "firefox_export.html", False, 3, 4, 3, 1, {}),  # one address is shared
+    ]
+    assert all(report["duration_ms"] >= 0 for report in reports)
+    assert [source["id"] for source in client.get("/api/sources").json()] == [1, 2]
+
+
+def test_sources_are_listed_with_their_counts(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    dirs = install_browsers(client, make_browser, fixture_bytes)
+    targets = [{"kind": "chrome", "profile": "Default"}, {"kind": "edge", "profile": "Default"}]
+    assert client.post("/api/sources/scan", json={"targets": targets}).status_code == 200
+
+    response = client.get("/api/sources")
+    assert response.status_code == 200
+    sources = response.json()
+    imported_at = [source.pop("imported_at") for source in sources]
+    assert all(ISO_TIME.match(stamp) for stamp in imported_at)
+    assert sources == [
+        {
+            "id": 1,
+            "kind": "chrome",
+            "name": "Chrome · 个人资料 1",
+            "location": str(dirs["chrome"]),
+            "profile": "Default",
+            "item_count": 7,
+            "folder_count": 6,
+        },
+        {
+            "id": 2,
+            "kind": "edge",
+            "name": "Edge · Default",
+            "location": str(dirs["edge"]),
+            "profile": "Default",
+            "item_count": 3,
+            "folder_count": 3,
+        },
+    ]
+
+
+def test_a_duplicate_file_name_rejects_the_whole_upload(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = upload(fixture_bytes, CHROME_EXPORT, CHROME_EXPORT)
+    response = client.post("/api/sources/import-html", files=files)
+    assert response.status_code == 400
+    assert detail(response)["code"] == "duplicate_filename"
+    assert client.get("/api/sources").json() == []
+
+
+def test_a_file_that_is_not_a_bookmark_export_rejects_the_whole_upload(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = [
+        *upload(fixture_bytes, CHROME_EXPORT),
+        ("files", ("notes.txt", b"not a bookmark file", "text/plain")),
+    ]
+    response = client.post("/api/sources/import-html", files=files)
+    assert response.status_code == 400
+    assert detail(response)["code"] == "not_bookmarks_html"
+    assert client.get("/api/sources").json() == []
+
+
+def test_an_upload_over_the_limit_is_refused(tmp_path: Path, fixture_bytes: FixtureBytes) -> None:
+    with running_client(tmp_path, max_upload_mb=0) as client:
+        # Small enough to be parsed: the limit is applied to the sizes the parser reports.
+        files = upload(fixture_bytes, CHROME_EXPORT)
+        response = client.post("/api/sources/import-html", files=files)
+        assert response.status_code == 413
+        assert detail(response)["code"] == "payload_too_large"
+
+        # Larger than the whole request may be: refused from its Content-Length, unread.
+        page = b'<DT><A HREF="https://example.org/">Example</A>\n' * 3000  # well over 64 KiB
+        response = client.post("/api/sources/import-html", files=[("files", ("big.html", page))])
+        assert response.status_code == 413
+        assert detail(response)["code"] == "payload_too_large"
+
+        assert client.get("/api/sources").json() == []
+
+
+def test_an_upload_without_files_is_a_bad_request(client: TestClient) -> None:
+    response = client.post("/api/sources/import-html")
+    assert response.status_code == 400
+    assert detail(response)["code"] == "no_files"
+
+
+# --------------------------------------------------------------------------- scan
+
+
+def test_scan_imports_the_asked_profiles(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    targets = [{"kind": "chrome", "profile": "Default"}, {"kind": "edge", "profile": "Default"}]
+    response = client.post("/api/sources/scan", json={"targets": targets})
+    assert response.status_code == 200
+    reports = response.json()["reports"]
+    assert [counts(report) for report in reports] == [
+        (1, "chrome", "Chrome · 个人资料 1", False, 6, 7, 6, 0, {"unsupported_scheme": 1}),
+        (2, "edge", "Edge · Default", False, 3, 3, 2, 1, {}),
+    ]
+    assert [source["id"] for source in client.get("/api/sources").json()] == [1, 2]
+
+
+def test_scan_without_targets_changes_nothing(client: TestClient) -> None:
+    response = client.post("/api/sources/scan", json={"targets": []})
+    assert response.status_code == 200
+    assert response.json() == {"reports": []}
+
+
+def test_scan_of_an_unknown_profile_is_404_and_imports_nothing(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    targets = [{"kind": "chrome", "profile": "Default"}, {"kind": "chrome", "profile": "Missing"}]
+    response = client.post("/api/sources/scan", json={"targets": targets})
+    assert response.status_code == 404
+    assert detail(response)["code"] == "profile_not_found"
+    assert client.get("/api/sources").json() == []
+
+
+def test_scan_of_an_unknown_browser_is_a_bad_request(client: TestClient) -> None:
+    targets = [{"kind": "opera", "profile": "Default"}]
+    response = client.post("/api/sources/scan", json={"targets": targets})
+    assert response.status_code == 400
+    assert detail(response)["code"] == "unsupported_browser"
+
+
+# ---------------------------------------------------------------------------- tree
+
+
+def test_tree_is_nested_in_stored_order_with_counts(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    targets = [{"kind": "chrome", "profile": "Default"}]
+    assert client.post("/api/sources/scan", json={"targets": targets}).status_code == 200
+
+    response = client.get("/api/sources/1/tree")
+    assert response.status_code == 200
+    tree = response.json()
+    assert shape(tree) == [
+        ("书签栏", 0, 2, 5, [("开发", 0, 2, 3, [("参考", 0, 1, 1, [])])]),
+        ("其他书签", 1, 1, 2, [("开发", 0, 1, 1, []), ("空目录", 1, 0, 0, [])]),
+    ]
+    nodes = walk(tree)
+    assert {frozenset(node) for node in nodes} == {
+        frozenset({"id", "name", "position", "added_at", "count", "total", "children"})
+    }
+    assert len({node["id"] for node in nodes}) == len(nodes)
+    assert all(node["added_at"] is None or ISO_TIME.match(node["added_at"]) for node in nodes)
+
+
+def test_tree_of_an_unknown_source_is_404(client: TestClient) -> None:
+    response = client.get("/api/sources/99/tree")
+    assert response.status_code == 404
+    assert detail(response) == {"code": "source_not_found", "message": "来源不存在（id = 99）"}
+
+
+# -------------------------------------------------------------------------- remove
+
+
+def test_removing_a_source_reports_its_backup_and_removes_it(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = upload(fixture_bytes, CHROME_EXPORT)
+    assert client.post("/api/sources/import-html", files=files).status_code == 200
+
+    response = client.delete("/api/sources/1")
+    assert response.status_code == 200
+    assert set(response.json()) == {"ok", "backup"}
+    assert response.json()["ok"] is True
+    backup = response.json()["backup"]
+    assert backup is not None and backup.endswith("-before-remove-source.db")
+
+    assert client.get("/api/sources").json() == []
+    assert client.get("/api/sources/1/tree").status_code == 404
+    assert [entry["filename"] for entry in client.get("/api/backups").json()] == [backup]
+
+
+def test_removing_a_source_twice_is_404_the_second_time(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    client.post("/api/sources/import-html", files=upload(fixture_bytes, CHROME_EXPORT))
+    assert client.delete("/api/sources/1").status_code == 200
+    response = client.delete("/api/sources/1")
+    assert response.status_code == 404
+    assert detail(response)["code"] == "source_not_found"

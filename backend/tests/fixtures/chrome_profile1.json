@@ -1,0 +1,61 @@
+{
+  "roots": {
+    "bookmark_bar": {
+      "children": [
+        {
+          "date_added": "13344473612000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000021",
+          "id": "21",
+          "name": "Example Domain",
+          "type": "url",
+          "url": "https://EXAMPLE.com/#top"
+        },
+        {
+          "date_added": "13344473613000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000022",
+          "id": "22",
+          "name": "工作看板",
+          "type": "url",
+          "url": "https://workboard.example.net/queue"
+        }
+      ],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473613000000",
+      "guid": "00000000-0000-4000-8000-000000000020",
+      "id": "20",
+      "name": "Bookmarks bar",
+      "type": "folder"
+    },
+    "other": {
+      "children": [],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473590000000",
+      "guid": "00000000-0000-4000-8000-000000000023",
+      "id": "23",
+      "name": "Other bookmarks",
+      "type": "folder"
+    },
+    "synced": {
+      "children": [
+        {
+          "date_added": "13344473614000000",
+          "date_last_used": "0",
+          "guid": "00000000-0000-4000-8000-000000000025",
+          "id": "25",
+          "name": "Example Mobile",
+          "type": "url",
+          "url": "https://m.example.org/"
+        }
+      ],
+      "date_added": "13344473590000000",
+      "date_modified": "13344473614000000",
+      "guid": "00000000-0000-4000-8000-000000000024",
+      "id": "24",
+      "name": "Mobile bookmarks",
+      "type": "folder"
+    }
+  },
+  "version": 1
+}

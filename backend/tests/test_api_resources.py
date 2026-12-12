@@ -1,0 +1,169 @@
+"""Resource endpoints (design §6.4): the library list, one resource, edits and the HTML export."""
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from httpx import Response
+
+from app.services.library import html_parser
+from tests.app_helpers import running_client
+
+
+@pytest.fixture
+def client(tmp_path: Path) -> Iterator[TestClient]:
+    with running_client(tmp_path) as test_client:
+        yield test_client
+
+
+def detail(response: Response) -> dict[str, Any]:
+    return response.json()["detail"]
+
+
+def make_resource(client: TestClient, url: str, title: str = "") -> dict[str, Any]:
+    response = client.post("/api/resources", json={"url": url, "title": title})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def make_folder(client: TestClient, name: str) -> int:
+    response = client.post("/api/workspace/folders", json={"name": name})
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def test_the_library_starts_empty_and_lists_what_is_added(client: TestClient) -> None:
+    empty = client.get("/api/resources").json()
+    assert (empty["total"], empty["items"]) == (0, [])
+
+    make_resource(client, "https://example.com/a", "甲")
+    make_resource(client, "https://example.com/b", "乙")
+    page = client.get("/api/resources").json()
+    assert page["total"] == 2
+    assert [row["title"] for row in page["items"]] == ["乙", "甲"]  # newest first
+    assert set(page["items"][0]) >= {"id", "url", "display_title", "in_workspace"}
+
+
+def test_a_rejected_address_is_a_bad_request_with_its_reason(client: TestClient) -> None:
+    rejected = client.post("/api/resources", json={"url": "mailto:someone@example.com"})
+    assert rejected.status_code == 400
+    assert detail(rejected)["code"] == "unsupported_scheme"
+
+    blank = client.post("/api/resources", json={"url": "   "})
+    assert (blank.status_code, detail(blank)["code"]) == (400, "empty_url")
+
+
+def test_a_known_address_is_refused_once_with_its_id(client: TestClient) -> None:
+    first = make_resource(client, "https://example.com/same", "原名")
+    again = client.post("/api/resources", json={"url": "https://example.com/same", "title": "新名"})
+    assert again.status_code == 409
+    assert detail(again)["code"] == "url_exists"
+    assert detail(again)["id"] == first["id"]
+
+
+def test_a_resource_can_start_out_filed_in_a_folder(client: TestClient) -> None:
+    folder = make_folder(client, "开发")
+    filed = client.post(
+        "/api/resources",
+        json={"url": "https://example.com/filed", "title": "入了目录", "folder_id": folder},
+    )
+    assert filed.status_code == 201
+    assert filed.json()["in_workspace"] is True
+    assert filed.json()["workspace_folder_ids"] == [folder]
+
+    root_only = client.get("/api/resources", params={"in_workspace": "false"}).json()
+    assert root_only["total"] == 0
+    everything = client.get("/api/resources").json()
+    assert [row["id"] for row in everything["items"]] == [filed.json()["id"]]
+
+
+def test_keywords_sources_and_pages_filter_the_list(client: TestClient) -> None:
+    make_resource(client, "https://example.com/alpha", "阿尔法")
+    make_resource(client, "https://other.test/beta", "贝塔")
+
+    def titles(**params: Any) -> list[str]:
+        return [row["title"] for row in client.get("/api/resources", params=params).json()["items"]]
+
+    assert titles(q="阿尔") == ["阿尔法"]
+    assert titles(q="https://other") == ["贝塔"]
+    page = client.get("/api/resources", params={"limit": 1, "offset": 1}).json()
+    assert (page["total"], len(page["items"]), page["limit"], page["offset"]) == (2, 1, 1, 1)
+    unknown_source = client.get("/api/resources", params={"source_id": 5})
+    assert (unknown_source.status_code, detail(unknown_source)["code"]) == (404, "source_not_found")
+
+
+def test_one_resource_is_read_and_its_title_can_be_locked(client: TestClient) -> None:
+    # Created without a title, so nothing locks it yet.
+    created = make_resource(client, "https://example.com/one")
+    read = client.get(f"/api/resources/{created['id']}")
+    assert read.status_code == 200
+    assert read.json()["title"] == "" and read.json()["title_locked"] is False
+
+    updated = client.patch(f"/api/resources/{created['id']}", json={"title": "新标题"})
+    assert updated.status_code == 200
+    assert updated.json()["title"] == "新标题" and updated.json()["title_locked"] is True
+
+    missing = client.get("/api/resources/999")
+    assert (missing.status_code, detail(missing)["code"]) == (404, "resource_not_found")
+
+    empty = client.patch(f"/api/resources/{created['id']}", json={})
+    assert (empty.status_code, detail(empty)["code"]) == (400, "empty_patch")
+
+
+def test_an_edit_may_not_take_another_resources_address(client: TestClient) -> None:
+    first = make_resource(client, "https://example.com/1", "一")
+    second = make_resource(client, "https://example.com/2", "二")
+    clash = client.patch(f"/api/resources/{second['id']}", json={"url": "https://example.com/1"})
+    assert (clash.status_code, detail(clash)["code"]) == (409, "url_exists")
+    assert detail(clash)["id"] == first["id"]
+
+
+def test_deleting_a_resource_reports_what_it_took_with_it(client: TestClient) -> None:
+    folder = make_folder(client, "开发")
+    created = make_resource(client, "https://example.com/gone", "要删的")
+    client.post("/api/workspace/items", json={"resource_id": created["id"], "folder_id": folder})
+
+    removed = client.delete(f"/api/resources/{created['id']}")
+    assert removed.status_code == 200
+    body = removed.json()
+    assert (body["workspace_items_removed"], body["resource_deleted"]) == (1, True)
+    assert isinstance(body["audit_id"], int)
+    assert client.get(f"/api/resources/{created['id']}").status_code == 404
+
+
+def test_the_export_writes_importable_html_and_names_its_scope(client: TestClient) -> None:
+    folder = make_folder(client, "开发")
+    kept = make_resource(client, "https://example.com/kept", "保留的")
+    client.post("/api/workspace/items", json={"resource_id": kept["id"], "folder_id": folder})
+
+    response = client.post("/api/export/html", json={"scope": "workspace"})
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    disposition = response.headers["content-disposition"]
+    assert disposition == 'attachment; filename="bookmarkflow-workspace.html"'
+    reparsed = html_parser.parse_bookmark_html(response.content)
+    titles = []
+    for node in reparsed.roots:
+        _collect_titles(node, titles)
+    assert "保留的" in titles
+
+    one_folder = client.post("/api/export/html", json={"scope": "folder", "folder_id": folder})
+    assert one_folder.status_code == 200
+    assert 'filename="bookmarkflow-folder.html"' in one_folder.headers["content-disposition"]
+
+    bad_scope = client.post("/api/export/html", json={"scope": "everything"})
+    assert bad_scope.status_code == 422
+
+    no_folder = client.post("/api/export/html", json={"scope": "folder"})
+    assert (no_folder.status_code, detail(no_folder)["code"]) == (404, "folder_not_found")
+
+
+def _collect_titles(node: Any, out: list[str]) -> None:
+    """Everything bookmark-like under ``node``, for comparing an export with its source."""
+    if hasattr(node, "url"):
+        out.append(node.title)
+        return
+    for child in node.children:
+        _collect_titles(child, out)
