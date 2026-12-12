@@ -181,22 +181,24 @@ defineExpose({ open })
 }
 
 .drawer-section {
-  margin: 16px 0 8px;
+  margin: var(--space-6) 0 var(--space-2);
+  color: var(--text);
+  font-size: var(--text-13);
   font-weight: 600;
 }
 
 .drawer-muted {
-  color: var(--el-text-color-secondary);
+  color: var(--text-3);
 }
 
 .occ {
-  padding: 6px 0;
-  border-bottom: 1px solid var(--el-border-color-lighter);
+  padding: var(--space-2) 0;
+  border-bottom: 1px solid var(--border);
 }
 
 .occ-head {
   display: flex;
-  gap: 8px;
+  gap: var(--space-2);
   line-height: 20px;
 }
 
@@ -215,19 +217,21 @@ defineExpose({ open })
 
 .occ-time {
   flex: none;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
 .occ-original {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  color: var(--text-3);
+  font-size: var(--text-12);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .drawer-actions {
-  margin-top: 20px;
+  display: flex;
+  gap: var(--space-2);
+  margin-top: var(--space-7);
 }
 </style>

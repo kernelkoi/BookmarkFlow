@@ -90,27 +90,33 @@ watch(revision, () => {
 
 <template>
   <div class="search-page">
+    <header class="search-head">
+      <h1 class="search-title">智能检索</h1>
+      <p class="search-sub">按标题或地址匹配，回车开始；点击结果打开详情</p>
+    </header>
+
     <div class="search-bar">
       <el-input
         ref="inputRef"
         v-model="keyword"
         size="large"
         clearable
-        placeholder="按标题或地址搜索，回车开始"
+        :prefix-icon="Search"
+        placeholder="输入关键词，回车搜索"
         @keyup.enter="onEnter"
         @clear="clearSearch"
       />
       <el-button size="large" type="primary" :icon="Search" @click="search">搜索</el-button>
     </div>
 
-    <el-table
-      v-loading="loading"
-      :data="rows"
-      row-key="id"
-      class="search-results"
-      :empty-text="query ? '没有匹配的资源' : '输入关键词后回车搜索'"
-      @row-click="(row: ResourceRow) => drawerRef?.open(row.id)"
-    >
+    <div class="search-panel">
+      <el-table
+        v-loading="loading"
+        :data="rows"
+        row-key="id"
+        class="search-results"
+        @row-click="(row: ResourceRow) => drawerRef?.open(row.id)"
+      >
       <el-table-column label="标题" min-width="300">
         <template #default="{ row }: { row: ResourceRow }">
           <span class="search-ellipsis" :title="row.title">{{ titleOf(row) }}</span>
@@ -140,6 +146,15 @@ watch(revision, () => {
           </span>
         </template>
       </el-table-column>
+      <template #empty>
+        <div class="search-empty">
+          <el-icon class="search-empty-art"><Search /></el-icon>
+          <p class="search-empty-title">{{ query ? '没有匹配的资源' : '输入关键词开始检索' }}</p>
+          <p class="search-empty-desc">
+            {{ query ? '换一个关键词，或到「资源管理」里按目录浏览' : '阶段 1 匹配标题与地址；阶段 3 会扩展为检索中心' }}
+          </p>
+        </div>
+      </template>
     </el-table>
 
     <el-pagination
@@ -153,6 +168,7 @@ watch(revision, () => {
       @current-change="onPageChange"
       @size-change="onPageSize"
     />
+    </div>
 
     <ResourceDrawer ref="drawerRef" />
   </div>
@@ -160,13 +176,43 @@ watch(revision, () => {
 
 <style scoped>
 .search-page {
-  flex: 0 0 auto;
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+}
+
+.search-head {
+  margin-bottom: var(--space-6);
+}
+
+.search-title {
+  font-family: var(--font-serif);
+  font-size: var(--text-26);
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.search-sub {
+  margin-top: var(--space-1);
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
 .search-bar {
   display: flex;
-  gap: 8px;
-  margin-bottom: 12px;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+}
+
+.search-bar :deep(.el-input) {
+  max-width: 720px;
+}
+
+.search-panel {
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
 }
 
 .search-results :deep(.el-table__row) {
@@ -181,7 +227,7 @@ watch(revision, () => {
 }
 
 .search-url {
-  color: var(--el-color-primary);
+  color: var(--brand-strong);
   text-decoration: none;
 }
 
@@ -192,11 +238,37 @@ watch(revision, () => {
 .search-source {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
 }
 
 .search-pagination {
-  margin-top: 12px;
+  margin-top: var(--space-2);
   justify-content: flex-end;
+}
+
+.search-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-10) var(--space-6);
+  color: var(--text-3);
+}
+
+.search-empty-art {
+  margin-bottom: var(--space-2);
+  color: var(--text-4);
+  font-size: 34px;
+}
+
+.search-empty-title {
+  color: var(--text-2);
+  font-family: var(--font-serif);
+  font-size: var(--text-18);
+  font-weight: 600;
+}
+
+.search-empty-desc {
+  font-size: var(--text-12);
 }
 </style>

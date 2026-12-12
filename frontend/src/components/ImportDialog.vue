@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { computed, ref } from 'vue'
+import { ElMessageBox } from 'element-plus'
 import type { UploadUserFile } from 'element-plus'
-import { UploadFilled } from '@element-plus/icons-vue'
+import { Check, Monitor, UploadFilled } from '@element-plus/icons-vue'
+import { useRouter } from 'vue-router'
 import { api } from '../api'
 import { messageOf } from '../api/client'
 import type { BrowserProfile, DiscoveredBrowser, ImportReport, ScanTarget, SourceInfo } from '../api/types'
-import { formatReport } from '../utils/format'
+import { formatSkipReason, formatTime, skippedTotal } from '../utils/format'
 import { reportError } from '../utils/ui'
 
-/** One browser profile found by `discover`, with its checkbox state. */
+/** One browser profile found by `discover`, with its checkbox state and existing mirror. */
 interface ProfileRow extends BrowserProfile {
   kind: string
   label: string
   imported: boolean
+  source: SourceInfo | null
   selected: boolean
 }
 
@@ -21,9 +24,12 @@ interface StepOutcome {
   name: string
   reports: ImportReport[]
   error: string
+  /** URL nodes the browser held before import; lets the result explain skipped/merged counts. */
+  expected?: number
 }
 
 const emit = defineEmits<{ imported: [] }>()
+const router = useRouter()
 
 const visible = ref(false)
 const loading = ref(false)
@@ -36,20 +42,24 @@ const outcomes = ref<StepOutcome[]>([])
 const files = computed<File[]>(() => fileList.value.flatMap((file) => (file.raw instanceof File ? [file.raw] : [])))
 const hasSelection = computed(() => files.value.length > 0 || profiles.value.some((p) => p.selected))
 
-/** A discovered profile is already imported when a source has the same kind and profile (or location). */
-function isImported(sources: SourceInfo[], kind: string, profile: string): boolean {
-  return sources.some((s) => s.kind === kind && (s.profile === profile || s.location === profile))
+/** The source that already mirrors this profile, if any. */
+function findSource(sources: SourceInfo[], kind: string, profile: string): SourceInfo | null {
+  return sources.find((s) => s.kind === kind && (s.profile === profile || s.location === profile)) ?? null
 }
 
 function toProfiles(browsers: DiscoveredBrowser[], sources: SourceInfo[]): ProfileRow[] {
   return browsers.flatMap((browser) =>
-    (browser.profiles ?? []).map((profile) => ({
-      ...profile,
-      kind: browser.kind,
-      label: browser.label,
-      imported: isImported(sources, browser.kind, profile.profile),
-      selected: false,
-    })),
+    (browser.profiles ?? []).map((profile) => {
+      const source = findSource(sources, browser.kind, profile.profile)
+      return {
+        ...profile,
+        kind: browser.kind,
+        label: browser.label,
+        imported: source !== null,
+        source,
+        selected: false,
+      }
+    }),
   )
 }
 
@@ -75,9 +85,13 @@ async function open(): Promise<void> {
 }
 
 /** Run one step; its failure is reported as text instead of hiding the other step's result. */
-async function runStep(name: string, step: () => Promise<ImportReport[]>): Promise<StepOutcome> {
+async function runStep(
+  name: string,
+  step: () => Promise<ImportReport[]>,
+  expected?: number,
+): Promise<StepOutcome> {
   try {
-    return { name, reports: await step(), error: '' }
+    return { name, reports: await step(), error: '', expected }
   } catch (error) {
     return { name, reports: [], error: messageOf(error) }
   }
@@ -85,32 +99,83 @@ async function runStep(name: string, step: () => Promise<ImportReport[]>): Promi
 
 async function runImport(): Promise<void> {
   if (!hasSelection.value || importing.value) return
-  const targets: ScanTarget[] = profiles.value
-    .filter((p) => p.selected)
-    .map((p) => ({ kind: p.kind, profile: p.profile }))
+  const chosen = profiles.value.filter((p) => p.selected)
+  const targets: ScanTarget[] = chosen.map((p) => ({ kind: p.kind, profile: p.profile }))
+  const expected = chosen.reduce((sum, p) => sum + p.bookmark_count, 0)
   const picked = files.value
-  importing.value = true
-  const results: StepOutcome[] = []
-  if (targets.length) results.push(await runStep('本机浏览器', () => api.sources.scan(targets)))
-  if (picked.length) results.push(await runStep('书签 HTML 文件', () => api.sources.importHtml(picked)))
-  outcomes.value = results
-  // The selections are consumed; the "已导入" marks are re-read from the server.
-  profiles.value.forEach((p) => {
-    p.selected = false
-  })
-  fileList.value = []
-  importing.value = false
-  if (results.some((r) => !r.error)) {
-    emit('imported')
-    await loadProfiles().catch(reportError)
+
+  // Re-importing replaces the mirror, backs up first, and clears the undo stack (design §5.1, §5.4).
+  const replaced = chosen.filter((p) => p.imported)
+  if (replaced.length) {
+    const names = replaced.map((p) => `${p.label} · ${p.profile_name || p.profile}`).join('、')
+    try {
+      await ElMessageBox.confirm(
+        `「${names}」已经导入过。再次导入会用浏览器当前书签替换镜像：工作区不受影响，替换前会自动备份，但之前的撤销历史会清空。`,
+        '重新导入',
+        { type: 'warning', confirmButtonText: '替换并导入', cancelButtonText: '取消' },
+      )
+    } catch {
+      return
+    }
   }
+
+  importing.value = true
+  try {
+    const results: StepOutcome[] = []
+    if (targets.length) results.push(await runStep('本机浏览器', () => api.sources.scan(targets), expected))
+    if (picked.length) results.push(await runStep('书签 HTML 文件', () => api.sources.importHtml(picked)))
+    outcomes.value = results
+    // The selections are consumed; the "已导入" marks are re-read from the server.
+    profiles.value.forEach((p) => {
+      p.selected = false
+    })
+    fileList.value = []
+    if (results.some((r) => !r.error)) {
+      emit('imported')
+      await loadProfiles().catch(reportError)
+    }
+  } finally {
+    importing.value = false
+  }
+}
+
+/** Open the imported source in the resource tree. */
+function viewSource(sourceId: number): void {
+  visible.value = false
+  void router.push({ path: '/resources', query: { source: String(sourceId) } })
+}
+
+/** Why the final resource count differs from the browser's bookmark count. */
+function explain(report: ImportReport, expected?: number): string {
+  const parts: string[] = []
+  const skipped = skippedTotal(report.skipped)
+  if (expected && expected > 0) {
+    parts.push(`扫描 ${expected} 个书签`)
+    if (skipped > 0) parts.push(`跳过 ${skipped} 条（${reasonText(report)}）`)
+    parts.push(`写入 ${report.items} 条`)
+  } else if (skipped > 0) {
+    parts.push(`跳过 ${skipped} 条（${reasonText(report)}）`)
+  }
+  const merged = report.resources_new + report.resources_existing
+  if (report.resources_existing > 0) {
+    parts.push(`归并为 ${merged} 个资源（${report.resources_existing} 个地址已存在）`)
+  } else {
+    parts.push(`生成 ${merged} 个资源`)
+  }
+  return parts.join(' · ')
+}
+
+function reasonText(report: ImportReport): string {
+  return Object.entries(report.skipped ?? {})
+    .map(([reason, count]) => `${formatSkipReason(reason)} ${count}`)
+    .join('、')
 }
 
 defineExpose({ open })
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="导入书签" width="560px" :close-on-click-modal="false">
+  <el-dialog v-model="visible" title="导入书签" width="580px" :close-on-click-modal="false">
     <div class="import-body">
       <div class="import-title">本机浏览器</div>
       <div v-loading="loading" class="import-browser">
@@ -118,9 +183,26 @@ defineExpose({ open })
         <div v-else-if="!loading && !profiles.length" class="import-muted">没有发现本机浏览器的书签</div>
         <div v-for="p in profiles" :key="`${p.kind}:${p.profile}`" class="import-profile">
           <el-checkbox v-model="p.selected">
-            <span class="import-profile-name">{{ p.label }} / {{ p.profile_name || p.profile }}</span>
-            <span class="import-muted">{{ p.bookmark_count }} 个书签</span>
-            <el-tag v-if="p.imported" size="small" type="info">已导入</el-tag>
+            <span class="import-profile-body">
+              <span class="import-profile-main">
+                <el-icon class="import-profile-icon"><Monitor /></el-icon>
+                <span class="import-profile-name" :title="`${p.label} · ${p.profile_name}`">
+                  {{ p.label }} · {{ p.profile_name || p.profile }}
+                </span>
+                <span v-if="p.imported" class="import-profile-badge">
+                  <el-icon><Check /></el-icon>已导入
+                </span>
+              </span>
+              <span class="import-profile-meta">
+                配置目录 {{ p.profile }} · 当前 {{ p.bookmark_count }} 条
+                <template v-if="p.source">
+                  · 上次导入 {{ p.source.item_count }} 条（{{ formatTime(p.source.imported_at) }}）
+                </template>
+              </span>
+              <span v-if="p.selected && p.imported" class="import-profile-warn">
+                再次导入会替换镜像并清空撤销历史
+              </span>
+            </span>
           </el-checkbox>
         </div>
       </div>
@@ -140,11 +222,28 @@ defineExpose({ open })
 
       <div v-if="outcomes.length" class="import-results">
         <div v-for="outcome in outcomes" :key="outcome.name" class="import-step">
-          <div class="import-title">{{ outcome.name }}</div>
+          <div class="import-step-title">{{ outcome.name }}</div>
           <div v-if="outcome.error" class="import-error">{{ outcome.error }}</div>
           <div v-else-if="!outcome.reports.length" class="import-muted">没有产生结果</div>
           <div v-for="report in outcome.reports" :key="report.source_id" class="import-report">
-            「{{ report.name }}」{{ formatReport(report) }}
+            <div class="import-report-head">
+              <span class="import-report-name" :title="report.name">「{{ report.name }}」</span>
+              <span class="import-report-state" :class="{ 'is-replaced': report.replaced }">
+                {{ report.replaced ? '已替换' : '已新建' }}
+              </span>
+              <span class="import-report-time">{{ report.duration_ms }} ms</span>
+            </div>
+            <div class="import-report-stats">
+              <span><em>目录</em>{{ report.folders }}</span>
+              <span><em>条目</em>{{ report.items }}</span>
+              <span><em>新资源</em>{{ report.resources_new }}</span>
+              <span v-if="report.resources_existing"><em>已有</em>{{ report.resources_existing }}</span>
+              <span v-if="skippedTotal(report.skipped)"><em>跳过</em>{{ skippedTotal(report.skipped) }}</span>
+            </div>
+            <p class="import-report-note">{{ explain(report, outcome.expected) }}</p>
+            <div class="import-report-actions">
+              <el-button link type="primary" @click="viewSource(report.source_id)">查看来源</el-button>
+            </div>
           </div>
         </div>
       </div>
@@ -163,7 +262,9 @@ defineExpose({ open })
 }
 
 .import-title {
-  margin: 4px 0 8px;
+  margin: var(--space-1) 0 var(--space-2);
+  color: var(--text);
+  font-size: var(--text-13);
   font-weight: 600;
 }
 
@@ -174,32 +275,100 @@ defineExpose({ open })
 }
 
 .import-profile {
-  padding: 3px 0;
+  padding: var(--space-1) 0;
+}
+
+.import-profile :deep(.el-checkbox) {
+  display: flex;
+  align-items: flex-start;
+  width: 100%;
+  height: auto;
+}
+
+.import-profile :deep(.el-checkbox__input) {
+  margin-top: 3px;
 }
 
 .import-profile :deep(.el-checkbox__label) {
-  display: inline-flex;
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding-left: var(--space-2);
+  line-height: 1.5;
+  white-space: normal;
+}
+
+.import-profile-body {
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+  min-width: 0;
+}
+
+.import-profile-main {
+  display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.import-profile-icon {
+  flex: none;
+  color: var(--text-3);
+  font-size: 15px;
+}
+
+.import-profile-name {
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-13);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-profile-badge {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 2px;
+  height: 18px;
+  padding: 0 var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+  font-size: var(--text-11);
+  line-height: 1;
+}
+
+.import-profile-meta {
+  color: var(--text-3);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.import-profile-warn {
+  color: var(--warn);
+  font-size: var(--text-12);
 }
 
 .import-muted,
 .import-error {
-  font-size: 12px;
+  font-size: var(--text-12);
 }
 
 .import-muted {
-  color: var(--el-text-color-secondary);
+  color: var(--text-3);
 }
 
 .import-error {
-  color: var(--el-color-danger);
+  color: var(--err);
 }
 
 .import-upload-icon {
-  margin-bottom: 8px;
+  margin-bottom: var(--space-2);
   font-size: 28px;
-  color: var(--el-text-color-secondary);
+  color: var(--text-3);
 }
 
 .import-upload {
@@ -208,22 +377,104 @@ defineExpose({ open })
 
 .import-upload :deep(.el-upload-dragger) {
   width: 100%;
-  padding: 16px;
+  padding: var(--space-6);
 }
 
 .import-results {
-  margin-top: 4px;
-  padding: 8px 12px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 4px;
+  margin-top: var(--space-3);
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-subtle);
 }
 
 .import-step + .import-step {
-  margin-top: 8px;
+  margin-top: var(--space-3);
+}
+
+.import-step-title {
+  margin-bottom: var(--space-2);
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
 .import-report {
-  line-height: 22px;
-  word-break: break-all;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+}
+
+.import-report + .import-report {
+  margin-top: var(--space-2);
+}
+
+.import-report-head {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.import-report-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: var(--text-13);
+  font-weight: 500;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.import-report-state {
+  flex: none;
+  height: 18px;
+  padding: 0 var(--space-2);
+  border-radius: var(--radius-sm);
+  background: color-mix(in srgb, var(--ok) 12%, transparent);
+  color: var(--ok);
+  font-size: var(--text-11);
+  line-height: 18px;
+}
+
+.import-report-state.is-replaced {
+  background: color-mix(in srgb, var(--warn) 14%, transparent);
+  color: var(--warn);
+}
+
+.import-report-time {
+  flex: none;
+  color: var(--text-3);
+  font-size: var(--text-11);
+  font-variant-numeric: tabular-nums;
+}
+
+.import-report-stats {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-4);
+  margin-top: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.import-report-stats em {
+  margin-right: var(--space-1);
+  color: var(--text-3);
+  font-style: normal;
+}
+
+.import-report-note {
+  margin-top: var(--space-1);
+  color: var(--text-3);
+  font-size: var(--text-12);
+  line-height: 1.5;
+}
+
+.import-report-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: var(--space-1);
 }
 </style>

@@ -1,0 +1,163 @@
+/*
+ * BookmarkFlow design tokens — the single source of truth for the interface.
+ * Values follow the v3 design system: warm white, terracotta accent, ink-alpha
+ * borders, four neutral text levels, seven radius steps, 4–48 spacing scale.
+ * Components must not hard-code colours, radii, sizes or durations.
+ */
+
+:root {
+  /* Typography */
+  --font-sans: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+    "Noto Sans SC", sans-serif;
+  --font-serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", STSong, SimSun, Georgia,
+    serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", monospace;
+
+  --text-11: 11px;
+  --text-12: 12px;
+  --text-13: 13px;
+  --text-14: 14px;
+  --text-15: 15px;
+  --text-16: 16px;
+  --text-18: 18px;
+  --text-26: 26px;
+  --text-34: 34px;
+
+  /* Spacing */
+  --space-1: 4px;
+  --space-2: 6px;
+  --space-3: 8px;
+  --space-4: 10px;
+  --space-5: 12px;
+  --space-6: 16px;
+  --space-7: 20px;
+  --space-8: 24px;
+  --space-9: 32px;
+  --space-10: 48px;
+
+  /* Radius */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-2xl: 16px;
+  --radius-pill: 999px;
+
+  /* Motion */
+  --motion-fast: 120ms;
+  --motion-base: 160ms;
+  --motion-slow: 200ms;
+  --ease: cubic-bezier(0.33, 1, 0.68, 1);
+}
+
+:root,
+:root[data-theme="light"] {
+  color-scheme: light;
+
+  --bg: #fcfcfb;
+  --bg-elev: #ffffff;
+  --bg-subtle: #f4f3ef;
+  --bg-muted: #efeeea;
+
+  --hover: rgba(30, 30, 29, 0.05);
+  --press: rgba(30, 30, 29, 0.09);
+  --selected: #efeeea;
+
+  --border: rgba(30, 30, 29, 0.11);
+  --border-strong: rgba(30, 30, 29, 0.2);
+  --border-focus: rgba(30, 30, 29, 0.38);
+
+  --text: #1e1e1d;
+  --text-2: #57574f;
+  --text-3: #75746a;
+  --text-4: #a5a49a;
+
+  --brand: #d97757;
+  --brand-strong: #c6613f;
+  --tint-brand: rgba(217, 119, 87, 0.12);
+  --tint-brand-strong: rgba(217, 119, 87, 0.2);
+
+  --ok: #3f7a2e;
+  --warn: #9a6a12;
+  --err: #c0392f;
+  --info: #256abf;
+
+  --risk-read: #6b7974;
+  --risk-write: #9a6a12;
+  --risk-danger: #c0392f;
+  --tint-risk-write: rgba(154, 106, 18, 0.12);
+  --tint-risk-danger: rgba(192, 57, 47, 0.1);
+
+  --diff-add: rgba(63, 122, 46, 0.16);
+  --diff-add-line: #3f7a2e;
+  --diff-del: rgba(192, 57, 47, 0.14);
+  --diff-del-line: #c0392f;
+  --diff-mod: rgba(37, 106, 191, 0.14);
+  --diff-mod-line: #256abf;
+
+  --focus-ring: rgba(198, 97, 63, 0.55);
+  --scrim: rgba(20, 20, 19, 0.32);
+
+  --shadow-1: 0 8px 24px rgba(30, 30, 29, 0.1), 0 2px 6px rgba(30, 30, 29, 0.06);
+  --shadow-2: 0 24px 64px rgba(30, 30, 29, 0.18), 0 4px 12px rgba(30, 30, 29, 0.08);
+}
+
+html.dark {
+  color-scheme: dark;
+
+  --bg: #1b1b1a;
+  --bg-elev: #232322;
+  --bg-subtle: #2a2a28;
+  --bg-muted: #343432;
+
+  --hover: rgba(255, 255, 255, 0.06);
+  --press: rgba(255, 255, 255, 0.1);
+  --selected: #404040;
+
+  --border: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.17);
+  --border-focus: rgba(255, 255, 255, 0.32);
+
+  --text: #ececea;
+  --text-2: #b5b3aa;
+  --text-3: #8c8a82;
+  --text-4: #6d6b67;
+
+  --brand: #d97757;
+  --brand-strong: #e08b6d;
+  --tint-brand: rgba(217, 119, 87, 0.18);
+  --tint-brand-strong: rgba(217, 119, 87, 0.28);
+
+  --ok: #7fb36a;
+  --warn: #dcaa4f;
+  --err: #eb6263;
+  --info: #6ea8e8;
+
+  --risk-read: #97958d;
+  --risk-write: #dcaa4f;
+  --risk-danger: #eb6263;
+  --tint-risk-write: rgba(220, 170, 79, 0.16);
+  --tint-risk-danger: rgba(235, 98, 99, 0.16);
+
+  --diff-add: rgba(63, 122, 46, 0.26);
+  --diff-add-line: #7fb36a;
+  --diff-del: rgba(192, 57, 47, 0.24);
+  --diff-del-line: #eb6263;
+  --diff-mod: rgba(37, 106, 191, 0.24);
+  --diff-mod-line: #6ea8e8;
+
+  --focus-ring: rgba(217, 119, 87, 0.65);
+  --scrim: rgba(0, 0, 0, 0.55);
+
+  --shadow-1: 0 8px 24px rgba(0, 0, 0, 0.45), 0 2px 6px rgba(0, 0, 0, 0.3);
+  --shadow-2: 0 24px 64px rgba(0, 0, 0, 0.6), 0 4px 12px rgba(0, 0, 0, 0.4);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-fast: 0ms;
+    --motion-base: 0ms;
+    --motion-slow: 0ms;
+  }
+}

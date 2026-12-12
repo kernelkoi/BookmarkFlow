@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, toRaw, watch } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import type {
   AllowDragFunction,
@@ -9,7 +10,7 @@ import type {
   TreeNodeData,
   TreeInstance,
 } from 'element-plus'
-import { ArrowDown, Close, Delete, Download, EditPen, FolderAdd, Plus, Rank, Upload } from '@element-plus/icons-vue'
+import { ArrowDown, Close, Delete, Download, EditPen, Files, FolderAdd, Monitor, Plus, Rank, Search, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { ExportIn, FolderNode, ItemRow, ResourceRow, SourceInfo, WsFolderNode, WsItemRow } from '../api/types'
 import { resourceKey, useBasket, workspaceKey, type BasketContext, type BasketEntry } from '../composables/basket'
@@ -43,7 +44,14 @@ type WsFolderNodeModel = NodeBase & {
 /** Caption row above the sources; it cannot be selected or dropped on. */
 type HeaderNode = NodeBase & { kind: 'header' }
 /** Source root: stands for the whole source. */
-type SourceNode = NodeBase & { kind: 'source'; count: number; sourceId: number; children?: TreeNodeModel[] }
+type SourceNode = NodeBase & {
+  kind: 'source'
+  count: number
+  sourceId: number
+  importedAt: string
+  folderCount: number
+  children?: TreeNodeModel[]
+}
 type SourceFolderNode = NodeBase & {
   kind: 'source-folder'
   count: number
@@ -94,6 +102,8 @@ const modelOf = (data: TreeNodeData): TreeNodeModel => data as TreeNodeModel
 const basket = useBasket()
 const { count: basketCount, resourceIds: pickedResources, itemIds: pickedItems } = basket
 const { revision, invalidate, undo } = useHistory()
+const route = useRoute()
+const router = useRouter()
 
 const treeRef = ref<TreeInstance>()
 const tableRef = ref<TableInstance>()
@@ -152,6 +162,8 @@ function sourceRoot(source: SourceInfo): TreeNodeModel {
     label: source.name,
     count: source.item_count,
     sourceId: source.id,
+    importedAt: source.imported_at,
+    folderCount: source.folder_count,
   }
   const loaded = sourceTrees.get(source.id)
   if (loaded) root.children = loaded
@@ -297,6 +309,41 @@ function selectDefault(): void {
   currentKey.value = 'ws'
   view.value = { kind: 'ws', folderId: null }
   resetFilter()
+}
+
+/** «查看来源» from the import dialog arrives as `?source=<id>`; select it once the tree is loaded. */
+async function applySourceQuery(): Promise<boolean> {
+  const raw = route.query.source
+  const value = Array.isArray(raw) ? raw[0] : raw
+  if (!value) return false
+  const id = Number(value)
+  const node = Number.isInteger(id) && id > 0 ? index.value.get(`src-${id}`) : undefined
+  if (!node || node.kind !== 'source') return false
+
+  currentKey.value = node.key
+  view.value = { kind: 'source', sourceId: node.sourceId, folderId: null }
+  resetFilter()
+  if (!sourceTrees.has(node.sourceId)) void loadSourceTree(node.sourceId)
+  await nextTick()
+  treeRef.value?.setCurrentKey(node.key)
+  treeRef.value?.getNode(node.key)?.expand()
+
+  // Consume the parameter so later refreshes do not jump back to the source.
+  const rest = { ...route.query }
+  delete rest.source
+  void router.replace({ path: route.path, query: rest })
+  return true
+}
+
+/** Source-specific tooltip: item and folder counts plus the import time. */
+function nodeTitle(node: TreeNodeModel): string {
+  if (node.kind === 'source') {
+    const parts = [`${node.count} 条`]
+    if (node.folderCount) parts.push(`${node.folderCount} 个目录`)
+    if (node.importedAt) parts.push(`导入于 ${formatTime(node.importedAt)}`)
+    return `${node.label}（${parts.join(' · ')}）`
+  }
+  return node.label
 }
 
 function onNodeClick(data: TreeNodeData): void {
@@ -457,6 +504,7 @@ function onPageSize(size: number): void {
 
 async function refreshAll(): Promise<void> {
   await loadTree()
+  await applySourceQuery()
   await loadRows()
 }
 
@@ -896,6 +944,14 @@ onBeforeUnmount(() => {
 watch(revision, () => {
   void refreshAll().catch(reportError)
 })
+
+// «查看来源» while this page is already open only changes the query, not the revision.
+watch(
+  () => route.query.source,
+  (value) => {
+    if (value) void refreshAll().catch(reportError)
+  },
+)
 </script>
 
 <template>
@@ -923,7 +979,8 @@ watch(revision, () => {
       >
         <template #default="{ data }">
           <div class="tree-node" :class="[`kind-${data.kind}`, { 'is-drop-target': dropKey === data.key }]" :data-node-key="data.key">
-            <span class="tree-label" :title="data.label">{{ data.label }}</span>
+            <el-icon v-if="data.kind === 'source'" class="tree-source-icon"><Monitor /></el-icon>
+            <span class="tree-label" :title="nodeTitle(data)">{{ data.label }}</span>
             <span v-if="data.count !== undefined" class="tree-count">({{ data.count }})</span>
             <span v-if="data.kind === 'ws-folder'" class="tree-actions">
               <el-button link :icon="EditPen" title="改名" @click.stop="renameFolder(data)" />
@@ -936,9 +993,10 @@ watch(revision, () => {
 
     <section class="res-main">
       <div class="res-toolbar">
+        <el-button type="primary" :icon="Plus" @click="addRef?.open(currentFolder?.folderId ?? 0)">添加书签</el-button>
         <el-button :icon="Upload" @click="importRef?.open()">导入</el-button>
         <el-button :icon="FolderAdd" @click="createFolder">新建文件夹</el-button>
-        <el-button :icon="Plus" @click="addRef?.open(currentFolder?.folderId ?? 0)">添加书签</el-button>
+        <span class="res-sep" aria-hidden="true"></span>
         <el-button :disabled="!pickedResources.length || acting" @click="copyToWorkspace(pickedResources)">复制到…</el-button>
         <el-button :disabled="!pickedItems.length || acting" @click="moveSelectionTo">移动到…</el-button>
         <el-button :disabled="!removableCount || acting" :title="removeHint" @click="removeSelection">移除</el-button>
@@ -965,6 +1023,7 @@ watch(revision, () => {
           v-model="keyword"
           class="res-filter"
           clearable
+          :prefix-icon="Search"
           placeholder="筛选当前列表"
           @input="onFilterInput"
           @clear="onFilterClear"
@@ -981,8 +1040,8 @@ watch(revision, () => {
           @select="onSelect"
           @select-all="onSelectAll"
         >
-          <el-table-column type="selection" width="40" reserve-selection />
-          <el-table-column width="40">
+          <el-table-column type="selection" width="36" reserve-selection />
+          <el-table-column width="36">
             <template #default="{ row }: { row: Row }">
               <span
                 class="res-handle"
@@ -995,14 +1054,14 @@ watch(revision, () => {
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="标题" min-width="280">
+          <el-table-column label="标题" min-width="195">
             <template #default="{ row }: { row: Row }">
               <el-button link class="res-title" :title="row.title" @click="openResource(row.resource_id)">
                 <span class="res-ellipsis">{{ row.title }}</span>
               </el-button>
             </template>
           </el-table-column>
-          <el-table-column label="地址" min-width="260">
+          <el-table-column label="地址" min-width="190">
             <template #default="{ row }: { row: Row }">
               <a
                 v-if="isWebUrl(row.url)"
@@ -1017,7 +1076,7 @@ watch(revision, () => {
               <span v-else class="res-ellipsis" :title="row.url">{{ row.url }}</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="rowContext !== 'source'" label="来源" min-width="150">
+          <el-table-column v-if="rowContext !== 'source'" label="来源" min-width="105">
             <template #default="{ row }: { row: Row }">
               <span class="res-source">
                 <span class="res-ellipsis" :title="namesOf(row)">{{ namesOf(row) }}</span>
@@ -1025,10 +1084,10 @@ watch(revision, () => {
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="添加时间" width="150">
+          <el-table-column label="添加时间" width="148" class-name="res-time">
             <template #default="{ row }: { row: Row }">{{ formatTime(row.added_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" :width="rowContext === 'all' ? 170 : 110" fixed="right">
+          <el-table-column label="操作" :width="rowContext === 'all' ? 132 : 96" fixed="right">
             <template #default="{ row }: { row: Row }">
               <el-button
                 v-if="rowContext === 'source' || rowContext === 'all'"
@@ -1059,6 +1118,17 @@ watch(revision, () => {
               </el-button>
             </template>
           </el-table-column>
+          <template #empty>
+            <div class="res-empty">
+              <el-icon class="res-empty-art"><Files /></el-icon>
+              <p class="res-empty-title">{{ keyword ? '没有匹配的书签' : '这里还没有书签' }}</p>
+              <p class="res-empty-desc">
+                {{ keyword ? '清空筛选，或换一个关键词试试' : '从浏览器导入书签，或手动添加一条' }}
+              </p>
+              <el-button v-if="keyword" @click="onFilterClear">清空筛选</el-button>
+              <el-button v-else type="primary" :icon="Upload" @click="importRef?.open()">导入书签</el-button>
+            </div>
+          </template>
         </el-table>
       </div>
 
@@ -1085,7 +1155,7 @@ watch(revision, () => {
 .res-layout {
   display: flex;
   flex: 1 1 0;
-  gap: 12px;
+  gap: var(--space-3);
   min-height: 0;
 }
 
@@ -1093,16 +1163,17 @@ watch(revision, () => {
 
 .res-side {
   flex: none;
-  width: 260px;
+  width: 264px;
+  padding: var(--space-2);
   overflow: auto;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 4px;
-  background: var(--el-bg-color);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
 }
 
 .res-tree {
   --el-tree-node-content-height: 30px;
-  padding: 6px;
+  padding: 0;
   background: transparent;
 }
 
@@ -1111,23 +1182,37 @@ watch(revision, () => {
   min-width: 0;
 }
 
+.res-tree :deep(.el-tree-node__content) {
+  height: 30px;
+  padding-right: var(--space-2);
+  border-radius: var(--radius-md);
+}
+
+.res-tree :deep(.el-tree-node__content:hover) {
+  background: var(--hover);
+}
+
+.res-tree :deep(.el-tree-node.is-current > .el-tree-node__content) {
+  background: var(--selected);
+}
+
 .tree-node {
   display: flex;
   flex: 1;
   align-items: center;
   min-width: 0;
-  padding-right: 6px;
-  border-radius: 4px;
+  border-radius: var(--radius-md);
 }
 
 .tree-node.is-drop-target {
-  outline: 1px solid var(--el-color-primary);
-  background: var(--el-color-primary-light-9);
+  outline: 1px solid var(--brand);
+  background: var(--tint-brand);
 }
 
 /* The whole node row lights up as a drop target, the indentation included. */
 .res-tree :deep(.el-tree-node__content:has(.is-drop-target)) {
-  background: var(--el-color-primary-light-9);
+  background: var(--tint-brand);
+  box-shadow: 0 0 0 1px var(--brand) inset;
 }
 
 .tree-label {
@@ -1137,11 +1222,19 @@ watch(revision, () => {
   white-space: nowrap;
 }
 
+.tree-source-icon {
+  flex: none;
+  margin-right: var(--space-1);
+  color: var(--text-3);
+  font-size: 15px;
+}
+
 .tree-count {
   flex: none;
-  margin-left: 4px;
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  margin-left: var(--space-1);
+  color: var(--text-3);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
 }
 
 .tree-actions {
@@ -1155,14 +1248,10 @@ watch(revision, () => {
   display: inline-flex;
 }
 
-.kind-header .tree-label {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
-}
-
+.kind-header .tree-label,
 .kind-placeholder .tree-label {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
 /* right panel */
@@ -1172,18 +1261,49 @@ watch(revision, () => {
   flex: 1;
   flex-direction: column;
   min-width: 0;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  background: var(--bg-elev);
 }
 
 .res-toolbar {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
-  margin-bottom: 8px;
+  gap: var(--space-2);
+  margin-bottom: var(--space-2);
 }
 
 .res-toolbar :deep(.el-button + .el-button) {
   margin-left: 0;
+}
+
+.res-sep {
+  width: 1px;
+  height: 18px;
+  margin: 0 2px;
+  background: var(--border);
+}
+
+.res-basket {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  height: 26px;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-pill);
+  background: var(--tint-brand);
+  color: var(--brand-strong);
+  font-size: var(--text-12);
+  white-space: nowrap;
+}
+
+.res-basket :deep(.el-button) {
+  height: auto;
+  padding: 0;
+  color: var(--brand-strong);
+  font-size: var(--text-12);
 }
 
 .res-filter {
@@ -1191,16 +1311,8 @@ watch(revision, () => {
   margin-left: auto;
 }
 
-.res-basket {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  color: var(--el-text-color-secondary);
-  white-space: nowrap;
-}
-
 .res-caret {
-  margin-left: 4px;
+  margin-left: var(--space-1);
 }
 
 .res-table-wrap {
@@ -1209,7 +1321,7 @@ watch(revision, () => {
 }
 
 .res-pagination {
-  margin-top: 8px;
+  margin-top: var(--space-2);
   justify-content: flex-end;
 }
 
@@ -1217,12 +1329,18 @@ watch(revision, () => {
 
 .res-handle {
   display: inline-flex;
-  color: var(--el-text-color-placeholder);
+  color: var(--text-4);
   cursor: grab;
+  opacity: 0.35;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+
+.res-table-wrap :deep(.el-table__row:hover) .res-handle {
+  opacity: 1;
 }
 
 .res-handle:hover {
-  color: var(--el-text-color-secondary);
+  color: var(--text-2);
 }
 
 .res-ellipsis {
@@ -1235,6 +1353,12 @@ watch(revision, () => {
 .res-title {
   max-width: 100%;
   justify-content: flex-start;
+  color: var(--text);
+  font-weight: 500;
+}
+
+.res-title:hover {
+  color: var(--brand-strong);
 }
 
 .res-title :deep(span) {
@@ -1242,7 +1366,7 @@ watch(revision, () => {
 }
 
 .res-url {
-  color: var(--el-color-primary);
+  color: var(--brand-strong);
   text-decoration: none;
 }
 
@@ -1253,6 +1377,42 @@ watch(revision, () => {
 .res-source {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-2);
+}
+
+.res-table-wrap :deep(.res-time .cell) {
+  white-space: nowrap;
+}
+
+/* empty state */
+
+.res-empty {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-1);
+  padding: var(--space-10) var(--space-6);
+  color: var(--text-3);
+}
+
+.res-empty-art {
+  margin-bottom: var(--space-2);
+  color: var(--text-4);
+  font-size: 34px;
+}
+
+.res-empty-title {
+  color: var(--text-2);
+  font-family: var(--font-serif);
+  font-size: var(--text-18);
+  font-weight: 600;
+}
+
+.res-empty-desc {
+  font-size: var(--text-12);
+}
+
+.res-empty :deep(.el-button) {
+  margin-top: var(--space-3);
 }
 </style>

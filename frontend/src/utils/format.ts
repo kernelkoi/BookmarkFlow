@@ -21,13 +21,30 @@ export function isWebUrl(url: string): boolean {
   return /^https?:\/\//i.test(url.trim())
 }
 
-/** One import report on a single line, e.g. `替换 · 目录 12 · 条目 300 · 新资源 20 · 跳过 3（data_url 3）`. */
+/** Human labels for the backend's skip reason codes. */
+const SKIP_LABELS: Record<string, string> = {
+  empty_url: '空地址',
+  invalid_url: '地址不合法',
+  unsupported_scheme: '不支持的协议',
+  unknown_type: '未知条目类型',
+}
+
+export function formatSkipReason(reason: string): string {
+  return SKIP_LABELS[reason] ?? reason
+}
+
+/** Total skipped nodes across all reasons. */
+export function skippedTotal(skipped: Record<string, number> | undefined): number {
+  return Object.values(skipped ?? {}).reduce((sum, count) => sum + count, 0)
+}
+
+/** One import report on a single line, e.g. `替换 · 目录 12 · 条目 300 · 新资源 20 · 跳过 3（不支持的协议 3）`. */
 export function formatReport(report: ImportReport): string {
   const parts = [report.replaced ? '替换' : '新建', `目录 ${report.folders}`, `条目 ${report.items}`, `新资源 ${report.resources_new}`]
   const skipped = Object.entries(report.skipped ?? {})
-  const skippedTotal = skipped.reduce((sum, [, count]) => sum + count, 0)
-  if (skippedTotal > 0) {
-    parts.push(`跳过 ${skippedTotal}（${skipped.map(([reason, count]) => `${reason} ${count}`).join('，')}）`)
+  const skippedCount = skippedTotal(report.skipped)
+  if (skippedCount > 0) {
+    parts.push(`跳过 ${skippedCount}（${skipped.map(([reason, count]) => `${formatSkipReason(reason)} ${count}`).join('，')}）`)
   }
   return parts.join(' · ')
 }

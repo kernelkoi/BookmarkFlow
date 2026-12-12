@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument } from '@element-plus/icons-vue'
+import { CopyDocument, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { AuditEntry, SourceInfo, StatsOut } from '../api/types'
 import { useHistory } from '../composables/history'
@@ -122,10 +122,18 @@ watch(revision, () => {
 
 <template>
   <div class="ws-page">
+    <header class="ws-head">
+      <div>
+        <h1 class="ws-title">工作台</h1>
+        <p class="ws-sub">本地书签中枢 · 多来源镜像与工作区状态</p>
+      </div>
+      <el-button type="primary" :icon="Upload" @click="importRef?.open()">导入书签</el-button>
+    </header>
+
     <div class="ws-stats">
       <div v-for="card in cards" :key="card.label" class="ws-stat">
-        <div class="ws-stat-value">{{ card.value ?? '—' }}</div>
         <div class="ws-stat-label">{{ card.label }}</div>
+        <div class="ws-stat-value">{{ card.value ?? '—' }}</div>
       </div>
     </div>
 
@@ -189,65 +197,102 @@ watch(revision, () => {
 
 <style scoped>
 .ws-page {
-  flex: 0 0 auto;
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  gap: var(--space-6);
+  min-height: 0;
+  padding-bottom: var(--space-1);
+  overflow: auto;
+}
+
+.ws-head {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: var(--space-6);
+}
+
+.ws-title {
+  font-family: var(--font-serif);
+  font-size: var(--text-26);
+  font-weight: 600;
+  line-height: 1.2;
+}
+
+.ws-sub {
+  margin-top: var(--space-1);
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
 .ws-stats {
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 12px;
+  gap: var(--space-3);
 }
 
 .ws-stat {
-  padding: 12px 16px;
-  border: 1px solid var(--el-border-color-lighter);
-  border-radius: 4px;
-  background: var(--el-bg-color);
-}
-
-.ws-stat-value {
-  font-size: 22px;
-  font-weight: 600;
-  line-height: 28px;
+  padding: var(--space-4) var(--space-6);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-elev);
 }
 
 .ws-stat-label {
-  color: var(--el-text-color-secondary);
+  color: var(--text-3);
+  font-size: var(--text-12);
+}
+
+.ws-stat-value {
+  margin-top: var(--space-1);
+  font-size: var(--text-26);
+  font-weight: 600;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
 }
 
 .ws-columns {
   display: grid;
   grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  gap: 16px;
-  margin-top: 16px;
+  gap: var(--space-4);
   align-items: start;
 }
 
 .ws-side {
   display: grid;
-  gap: 16px;
+  gap: var(--space-4);
+}
+
+.ws-block {
+  padding: var(--space-4) var(--space-6) var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xl);
+  background: var(--bg-elev);
 }
 
 .ws-block-title {
-  margin-bottom: 8px;
+  margin-bottom: var(--space-2);
+  font-size: var(--text-15);
   font-weight: 600;
 }
 
 .ws-mcp {
   display: flex;
-  gap: 8px;
+  gap: var(--space-3);
+  padding-bottom: var(--space-3);
 }
 
 .ws-block :deep(.is-undone) {
-  color: var(--el-text-color-placeholder);
+  color: var(--text-4);
 }
 
 .ws-undone {
-  color: var(--el-text-color-secondary);
-  font-size: 12px;
+  color: var(--text-3);
+  font-size: var(--text-12);
 }
 
-@media (max-width: 900px) {
+@media (max-width: 1100px) {
   .ws-stats {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
