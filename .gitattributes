@@ -1,0 +1,2 @@
+# 测试夹具是逐字节的输入样本，禁止行尾转换（core.autocrlf=true 时也不得改写）
+backend/tests/fixtures/** -text
