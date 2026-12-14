@@ -68,6 +68,11 @@ def startup_failure(db: Database, exc: Exception) -> str:
             "处理办法：先运行 python -m app --migrate-v2 完成数据库升级"
             "（会先制作固定备份），然后再正常启动。"
         )
+    elif isinstance(exc, ApiError) and exc.code == "already_migrated":
+        hint = (
+            "处理办法：数据库已经是第 3 版，直接正常启动即可，无需再迁移；"
+            f"要回到升级前的库，先停写，再用 {db.fixed_backups_dir} 里的固定备份替换。"
+        )
     else:
         hint = (
             "处理办法：把它移到别处后重新启动（会新建一个空库）；"

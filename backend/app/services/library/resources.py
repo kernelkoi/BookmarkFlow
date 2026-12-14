@@ -104,6 +104,9 @@ def get_or_create_resource(
     if url_norm is None:
         assert reason is not None  # classify_url sets exactly one of the two
         raise invalid(reason, REJECT_MESSAGES[reason])
+    # A whitespace-only title is no title: it must not occupy the resource name
+    # and block a later real title from filling it.
+    title = title if title and title.strip() else ""
     row = conn.execute("SELECT * FROM resources WHERE url_norm = ?", (url_norm,)).fetchone()
     if row is None:
         row = conn.execute(

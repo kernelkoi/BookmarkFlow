@@ -869,6 +869,20 @@ def test_exact_copy_preserves_both_same_named_folders_and_duplicate_nodes(make_d
     assert_contiguous(db)
 
 
+def test_folder_reference_copy_keeps_the_source_name_verbatim(make_db):
+    db = make_db()
+    source_id = seed(db, ParsedFolder(" 带空格 ", [ParsedItem("https://example.com/s", "S", None)]))
+    (source_folder,) = (
+        row[0] for row in rows(db, "SELECT id FROM folders WHERE source_id = ?", (source_id,))
+    )
+    result = copy_source_structure(
+        db, source_id, NodeRef("folder", source_folder), 0, expected_revision=1
+    )
+    (copied,) = result.folder_ids
+    # Validation must not rewrite the name: a structure copy is verbatim.
+    assert rows(db, "SELECT name FROM ws_folders WHERE id = ?", (copied,)) == [(" 带空格 ",)]
+
+
 def test_anchor_moves_first_last_and_rejects_stale_or_cyclic_target(make_db):
     db = make_db()
     seed(

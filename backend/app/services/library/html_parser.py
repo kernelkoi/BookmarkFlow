@@ -36,7 +36,6 @@ _FALLBACK_ENCODINGS = ("utf-8-sig", "gb18030")
 _OPEN_QUOTE_RE = re.compile(r"""=\s*(["'])""")
 _TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _ATTR_RE = re.compile(r"""([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))""")
-_WS_RE = re.compile(r"\s+")
 # Recognizes the doctype every Netscape bookmark export writes; used to tell an
 # empty export apart from a file that simply has no bookmarks.
 _NETSCAPE_DOCTYPE_RE = re.compile(r"<!doctype\s+netscape-bookmark-file-1\s*>", re.IGNORECASE)
@@ -165,11 +164,6 @@ def _title_text(parts: list[str]) -> str:
     return unescape("".join(parts))
 
 
-def _display_title(text: str) -> str:
-    """``title`` as a list shows it: runs of whitespace folded, trimmed."""
-    return _WS_RE.sub(" ", text).strip()
-
-
 @dataclass
 class _Capture:
     """An open ``<A>`` or ``<H3>`` element while its title text is being collected."""
@@ -189,6 +183,9 @@ class _Parser:
         self.skipped: dict[str, int] = {}
         self.capture: _Capture | None = None
         self.has_netscape_doctype = has_netscape_doctype
+        # Only the first PERSONAL_TOOLBAR_FOLDER marker names the toolbar root;
+        # a repeated marker is an ordinary folder, not a second root role.
+        self.marker_used = False
 
     def feed(self, is_tag: bool, token: str) -> None:
         if not is_tag:
@@ -238,14 +235,17 @@ class _Parser:
         text = _title_text(capture.parts)
         added_at = _added_at(capture.attrs.get("add_date"))
         if capture.name == "h3":
+            marker = capture.attrs.get("personal_toolbar_folder", "").lower() == "true"
+            root_kind = None
+            if marker and not self.marker_used:
+                self.marker_used = True
+                root_kind = "bookmark_bar"
             folder = ParsedFolder(
                 name=text,
                 added_at=added_at,
                 # Only the explicit marker is a recognized root role; a folder
                 # that merely has a familiar name is an ordinary folder.
-                root_kind="bookmark_bar"
-                if capture.attrs.get("personal_toolbar_folder", "").lower() == "true"
-                else None,
+                root_kind=root_kind,
             )
             self._container().append(folder)
             self.pending = folder

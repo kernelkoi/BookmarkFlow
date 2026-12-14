@@ -593,10 +593,12 @@ def copy_source_structure(
             )
         elif source_ref.kind == "folder":
             row = ordered_nodes.get_node(conn, scope, source_ref)
+            # Validate only: a structure copy keeps the source name verbatim.
+            _checked_name(row.title)
             root_id = _insert_folder_at(
                 conn,
                 target_parent_id,
-                _checked_name(row.title),
+                row.title,
                 _child_count(conn, target_parent_id),
             )
             folder_ids.append(root_id)

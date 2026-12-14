@@ -1488,6 +1488,15 @@ def test_get_or_create_resource_fills_titles_only_when_empty_and_unlocked(make_d
     assert rows(db, "SELECT COUNT(*) FROM resources") == [(2,)]
 
 
+def test_get_or_create_resource_does_not_let_a_blank_title_occupy_the_name(make_db) -> None:
+    db = make_db()
+    with db.transaction() as conn:
+        blank, was_created = get_or_create_resource(conn, "https://example.com/blank", "   ")
+        assert (was_created, blank.title) == (True, "")
+        named, was_created = get_or_create_resource(conn, "https://example.com/blank", "真正的标题")
+        assert (was_created, named.title) == (False, "真正的标题")
+
+
 def test_gc_orphan_resources_returns_what_it_deleted(make_db) -> None:
     db = make_db()
     with db.transaction() as conn:

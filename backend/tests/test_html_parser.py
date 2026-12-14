@@ -120,6 +120,20 @@ def test_personal_toolbar_marker_is_the_only_root_role() -> None:
     assert lookalike.root_kind is None
 
 
+def test_a_repeated_toolbar_marker_does_not_claim_a_second_root() -> None:
+    source = parse_bookmark_html(
+        "<DL><p>"
+        '<DT><H3 PERSONAL_TOOLBAR_FOLDER="true">书签栏</H3><DL><p></DL>'
+        '<DT><H3 PERSONAL_TOOLBAR_FOLDER="true">重复标记</H3><DL><p></DL>'
+        "</DL>"
+    )
+    first, repeated = source.roots
+    assert first.root_kind == "bookmark_bar"
+    # Only one folder can be the toolbar root; a second marker stays an ordinary folder.
+    assert repeated.root_kind is None
+    assert repeated.name == "重复标记"
+
+
 @pytest.mark.parametrize(
     ("raw", "expected"),
     [

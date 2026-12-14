@@ -269,20 +269,22 @@ def undo(db, audit_id: int) -> UndoResult
 
 - 只有带 `undo` 的最新一条未撤销记录可以撤销（后进先出）。对更早的记录调用撤销返回 409 `undo_not_top`。
 - 逆操作遇到冲突（目标目录已不存在、同级重名）返回 409，库保持原状。
+- 每条 `undo` 数据都带 `version: 1`（`UNDO_VERSION`）；缺少版本或版本未知时返回 409 `undo_unavailable`，不执行任何写操作。
 - `source.import`（替换）、`source.remove` 执行时把所有未撤销记录的 `undo_json` 置空，历史仍可查看。
 
 | action | undo 数据 | 逆操作 |
 | --- | --- | --- |
-| `ws_folder.create` | `{folder_id}` | 目录为空则删除，否则 409 |
-| `ws_folder.rename` | `{folder_id, prev_name}` | 改回原名 |
-| `ws_folder.move` | `{folder_id, prev_parent_id, prev_position}` | 移回原位 |
-| `ws_folder.delete` | `{folders, items, resources}` | 按原 id 重建 |
-| `ws_item.copy` / `ws_item.add` | `{item_ids}` | 删除这些工作区条目 |
-| `ws_item.move` | `{moves:[{item_id, prev_folder_id, prev_position}], merged:[条目行]}` | 复原 |
-| `ws_item.remove` | `{items, resources}` | 按原 id 重建 |
-| `resource.create` | `{resource_id}` | 资源没有来源条目则删除 |
-| `resource.update` | `{resource_id, prev_title, prev_url, prev_title_locked}` | 写回 |
-| `resource.delete` | 同 `ws_item.remove`，资源被删时另带资源行 | 按原 id 重建 |
+| `source.import` | `{version, source_id}`（仅新建来源时记录；替换不带 undo） | 删除该来源及其镜像 |
+| `ws_folder.create` | `{version, folder_id}` | 目录为空则删除，否则 409 |
+| `ws_folder.rename` | `{version, folder_id, prev_name}` | 改回原名 |
+| `ws_folder.move` | `{version, folder_id, prev_parent_id, prev_position}` | 移回原位 |
+| `ws_folder.delete` | `{version, folders, items, resources}` | 按原 id 重建 |
+| `ws_item.copy` / `ws_item.add` | `{version, item_ids}` | 删除这些工作区条目 |
+| `ws_item.move` | `{version, moves:[{item_id, prev_folder_id, prev_position}], merged:[条目行]}` | 复原 |
+| `ws_item.remove` | `{version, items, resources}` | 按原 id 重建 |
+| `resource.create` | `{version, resource_id}` | 资源没有来源条目则删除 |
+| `resource.update` | `{version, resource_id, prev_title, prev_url, prev_title_locked}` | 写回 |
+| `resource.delete` | `{version, ...}`，同 `ws_item.remove`，资源被删时另带资源行 | 按原 id 重建 |
 
 ### 5.5 其余
 

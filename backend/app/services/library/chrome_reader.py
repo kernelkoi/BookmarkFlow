@@ -187,16 +187,6 @@ def _convert_shape(document: object) -> tuple[list[ParsedNode], dict[str, int], 
     return roots, skipped, url_nodes, declared_roots, unusable_roots
 
 
-def _convert(document: object) -> tuple[list[ParsedNode], dict[str, int], int, bool]:
-    """Root nodes, skip counts, url nodes and whether any root was declared.
-
-    Discovery only needs the node counts; ``read_bookmarks_json`` uses
-    ``_convert_shape`` so a broken document is rejected at parse time.
-    """
-    roots, skipped, url_nodes, declared_roots, _ = _convert_shape(document)
-    return roots, skipped, url_nodes, declared_roots > 0
-
-
 def _convert_node(
     node: object,
     skipped: dict[str, int],
