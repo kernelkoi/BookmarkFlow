@@ -1,5 +1,6 @@
 """Shared shapes for the library: parsed bookmarks, pages, and small query helpers."""
 
+import re
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -10,6 +11,16 @@ MAX_PAGE_SIZE = 500
 PARAM_CHUNK_SIZE = 500
 # Character that quotes LIKE wildcards inside a pattern (used with ``ESCAPE '\'``).
 LIKE_ESCAPE = "\\"
+_WS_RE = re.compile(r"\s+")
+
+
+def fold_whitespace(text: str) -> str:
+    """``text`` with every run of whitespace folded to one space and trimmed.
+
+    Display-only: stored titles keep the input's own whitespace so a re-import or
+    export never rewrites the original value.
+    """
+    return _WS_RE.sub(" ", text).strip()
 
 
 def epoch_to_iso(seconds: int) -> str | None:
@@ -32,6 +43,11 @@ class ParsedItem:
     url: str
     title: str
     added_at: str | None = None
+    original_url: str | None = None
+    external_id: str | None = None
+    external_guid: str | None = None
+    # Set when the item comes from a stored mirror; None when it comes from parsing an input.
+    resource_id: int | None = None
 
 
 @dataclass
@@ -40,6 +56,8 @@ class ParsedFolder:
     children: list["ParsedNode"] = field(default_factory=list)
     external_id: str = ""
     added_at: str | None = None
+    root_kind: str | None = None
+    external_guid: str | None = None
 
 
 type ParsedNode = ParsedFolder | ParsedItem
@@ -49,6 +67,10 @@ type ParsedNode = ParsedFolder | ParsedItem
 class ParsedSource:
     roots: list[ParsedNode] = field(default_factory=list)
     skipped: dict[str, int] = field(default_factory=dict)
+    # True when the document is a recognized Netscape bookmark export (DOCTYPE
+    # present); only such a document may produce an empty parsed source that
+    # the writer treats as a legitimate empty snapshot.
+    is_netscape_export: bool = False
 
 
 @dataclass

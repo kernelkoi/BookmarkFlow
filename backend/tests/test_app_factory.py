@@ -1,5 +1,6 @@
 """``create_app`` and ``python -m app``: what an application is made of and how it starts."""
 
+import sqlite3
 from collections.abc import Callable
 from pathlib import Path
 
@@ -152,11 +153,13 @@ def test_the_command_line_defaults_to_the_environment(monkeypatch: pytest.Monkey
     monkeypatch.delenv("BOOKMARKFLOW_PORT", raising=False)
     args = app_main.parse_args([])
     assert (args.host, args.port, args.reload) == ("127.0.0.1", 8000, False)
+    assert args.migrate_v2 is False
 
 
 def test_host_and_port_override_the_environment() -> None:
     args = app_main.parse_args(["--host", "0.0.0.0", "--port", "9001", "--reload"])
     assert (args.host, args.port, args.reload) == ("0.0.0.0", 9001, True)
+    assert app_main.parse_args(["--migrate-v2"]).migrate_v2 is True
 
 
 def test_main_prepares_the_database_and_hands_over_to_uvicorn(
@@ -218,3 +221,58 @@ def test_an_unreadable_database_file_stops_the_start_with_a_way_out(
 def dont_serve(*args: object, **kwargs: object) -> None:
     """Stands in for ``uvicorn.run``: a start that was refused must not reach it."""
     pytest.fail("the server was started although the database could not be opened")
+
+
+def v2_database(tmp_path: Path) -> Path:
+    """A real v2 database (frozen fixture DDL) under ``tmp_path/data``."""
+    path = tmp_path / "data" / "bookmarkflow.db"
+    path.parent.mkdir(parents=True)
+    schema = (Path(__file__).parent / "fixtures" / "schema_v2.sql").read_text(encoding="utf-8")
+    conn = sqlite3.connect(path)
+    try:
+        conn.executescript(schema)
+        conn.execute("PRAGMA user_version = 2")
+        conn.execute(
+            "INSERT INTO sources (kind, name, location, imported_at) "
+            "VALUES ('html_file', 'sample', 'sample.html', '2026-01-01T00:00:00Z')"
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    return path
+
+
+def db_version(path: Path) -> int:
+    conn = sqlite3.connect(path)
+    try:
+        return int(conn.execute("PRAGMA user_version").fetchone()[0])
+    finally:
+        conn.close()
+
+
+def test_migrate_v2_option_upgrades_and_exits_without_serving(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = v2_database(tmp_path)
+    monkeypatch.setattr(app_main, "app", build_test_app(tmp_path))
+    monkeypatch.setattr(app_main.uvicorn, "run", dont_serve)
+    assert app_main.main(["--migrate-v2"]) == 0
+    out = capsys.readouterr().out
+    assert db_version(path) == 3
+    backups = list((tmp_path / "data" / "backups-migration").glob("*.db"))
+    assert len(backups) == 1
+    assert str(backups[0]) in out
+
+
+def test_normal_start_on_a_v2_database_requests_explicit_migration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = v2_database(tmp_path)
+    monkeypatch.setattr(app_main, "app", build_test_app(tmp_path))
+    monkeypatch.setattr(app_main.uvicorn, "run", dont_serve)
+    assert app_main.main([]) == 1
+    err = capsys.readouterr().err
+    assert "启动失败" in err
+    assert "--migrate-v2" in err
+    assert db_version(path) == 2
+    assert not (tmp_path / "data" / "backups-migration").exists()

@@ -21,7 +21,20 @@ from mcp.client.streamable_http import streamable_http_client
 from app.mcp.server import STREAM_LOG, StreamCloseFilter
 from tests.app_helpers import build_test_app
 
-TOOL_NAMES = {"list_sources", "list_folders", "search_bookmarks", "get_bookmark"}
+TOOL_NAMES = {
+    "list_sources",
+    "list_folders",
+    "search_bookmarks",
+    "get_bookmark",
+    "list_children",
+}
+# The four tools that existed before the ordered-node layer: parameters and result shape.
+LEGACY_CONTRACTS = {
+    "list_sources": (set(), set(), {"result"}),
+    "list_folders": ({"source_id"}, set(), {"result"}),
+    "search_bookmarks": ({"query", "limit"}, {"query"}, {"result"}),
+    "get_bookmark": ({"url_or_id"}, {"url_or_id"}, set()),
+}
 SOURCE_KEYS = {"id", "kind", "name", "item_count", "imported_at"}
 FOLDER_KEYS = {"id", "name", "path", "bookmark_count", "source_id", "source_name"}
 BOOKMARK_KEYS = {"id", "title", "url", "sources", "folders", "in_workspace", "added_at"}
@@ -109,7 +122,21 @@ def texts_of(result: types.CallToolResult) -> list[Any]:
     return [json.loads(block.text) for block in result.content]
 
 
-def test_a_client_initializes_and_sees_the_four_read_only_tools(origin: str) -> None:
+def all_tools(origin: str) -> list[types.Tool]:
+    """Every tool the server lists in one session."""
+    return in_session(origin, lambda _, session: session.list_tools()).tools
+
+
+def contract(tool: types.Tool) -> tuple[set[str], set[str], set[str]]:
+    """A tool's contract as ``(parameter names, required names, result fields)``."""
+    return (
+        set(tool.inputSchema.get("properties", {})),
+        set(tool.inputSchema.get("required", [])),
+        set((tool.outputSchema or {}).get("properties", {})),
+    )
+
+
+def test_a_client_initializes_and_sees_only_the_read_only_tools(origin: str) -> None:
     async def steps(
         initialized: types.InitializeResult, session: ClientSession
     ) -> tuple[types.InitializeResult, list[types.Tool]]:
@@ -124,6 +151,17 @@ def test_a_client_initializes_and_sees_the_four_read_only_tools(origin: str) -> 
         assert tool.outputSchema, tool.name  # structured output, not only text
         # Sent as it is written: a paragraph must not begin with the code's own indentation.
         assert not any(part.startswith(" ") for part in tool.description.split("\n\n")), tool.name
+
+
+def test_the_four_original_tools_keep_their_contracts(origin: str) -> None:
+    tools = {tool.name: tool for tool in all_tools(origin)}
+    assert set(tools) == TOOL_NAMES
+    assert {name: contract(tool) for name, tool in tools.items() if name in LEGACY_CONTRACTS} == (
+        LEGACY_CONTRACTS
+    )
+    # The one added tool is the ordered children page, and it is marked read-only.
+    added = tools["list_children"]
+    assert (added.annotations is not None) and added.annotations.readOnlyHint is True
 
 
 def test_without_imports_both_tools_answer_empty_lists(origin: str) -> None:
@@ -216,6 +254,7 @@ def test_list_folders_gives_paths_and_counts_of_one_source(
         ("其他书签", "其他书签", 2),
         ("开发", "其他书签 / 开发", 1),
         ("空目录", "其他书签 / 空目录", 0),
+        ("移动设备书签", "移动设备书签", 0),
     ]
     assert {row["source_id"] for row in rows} == {1}
     assert {row["source_name"] for row in rows} == {"Chrome · 个人资料 1"}
@@ -230,8 +269,60 @@ def test_list_folders_without_a_source_lists_every_source_in_its_order(
     import_chrome(tmp_path, origin, make_browser, fixture_bytes)
     import_html(origin, fixture_bytes, CHROME_EXPORT)
     rows = folders(origin, None)
-    assert [row["source_id"] for row in rows] == [1] * 6 + [2] * 3
+    assert [row["source_id"] for row in rows] == [1] * 7 + [2] * 3
     assert [row["source_name"] for row in rows[-3:]] == ["chrome_export.html"] * 3
+
+
+def test_list_children_matches_the_rest_children_page(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    import_chrome(tmp_path, origin, make_browser, fixture_bytes)
+    params = {"parent_id": 1, "limit": 2, "offset": 1}
+    rest = httpx.get(f"{origin}/api/sources/1/children", params=params).json()
+    result = in_session(
+        origin,
+        lambda _, session: session.call_tool("list_children", {"source_id": 1, **params}),
+    )
+    assert result.isError is False
+    assert result.structuredContent == rest
+    assert result.structuredContent["order_fidelity"] == "original"
+
+
+def test_list_children_is_read_only(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    import_chrome(tmp_path, origin, make_browser, fixture_bytes)
+    before = httpx.get(f"{origin}/api/sources/1/children", params={"parent_id": 1}).json()
+    history_before = httpx.get(f"{origin}/api/history").json()
+    result = in_session(
+        origin,
+        lambda _, session: session.call_tool(
+            "list_children", {"source_id": 1, "parent_id": 1, "limit": 2}
+        ),
+    )
+    assert result.isError is False
+    assert result.structuredContent["total"] == 3
+    # Nothing was written: the page and the history are as they were.
+    assert httpx.get(f"{origin}/api/sources/1/children", params={"parent_id": 1}).json() == (
+        before
+    )
+    assert httpx.get(f"{origin}/api/history").json() == history_before
+
+
+def test_list_children_reports_an_unknown_source_as_a_tool_error(origin: str) -> None:
+    result = in_session(
+        origin, lambda _, session: session.call_tool("list_children", {"source_id": 999})
+    )
+    assert result.isError is True
+    [message] = result.content
+    assert isinstance(message, types.TextContent)
+    assert "来源不存在（id = 999）" in message.text
 
 
 def test_an_unknown_source_is_a_tool_error_and_the_session_goes_on(origin: str) -> None:

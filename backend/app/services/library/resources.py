@@ -7,13 +7,14 @@ from typing import Any
 
 from app.db import Database
 from app.errors import ApiError, conflict, invalid, not_found
-from app.services.audit import record
+from app.services.audit import UNDO_VERSION, record
 from app.services.backup import create_backup
 from app.services.library.types import (
     LIKE_ESCAPE,
     Page,
     chunked,
     clamp_page,
+    fold_whitespace,
     like_contains,
     split_terms,
 )
@@ -48,15 +49,29 @@ SELECT r.id, r.url, r.title, r.created_at,
 FROM resources r
 """
 
-_SOURCE_ITEM_SELECT = """
-SELECT i.id AS item_id, i.folder_id, i.resource_id, r.url, r.title, i.original_title,
+# One page of legacy item rows. ``position`` is the item's index among the items of its
+# folder in its source (folders do not count), ranked before the keyword filter and the
+# page: the legacy position never renumbered around a query. ``{cte_where}`` binds the
+# source (and folder) inside the CTE so the rank uses the source/folder/position index
+# instead of materializing the whole table. Partition keys already include both columns,
+# so the rank is unchanged.
+_SOURCE_ITEM_PAGE = """
+WITH ranked AS MATERIALIZED (
+    SELECT i.id AS item_id, i.source_id, i.folder_id, i.resource_id, i.original_title,
+           i.added_at,
+           ROW_NUMBER() OVER (
+               PARTITION BY i.source_id, i.folder_id ORDER BY i.position, i.id
+           ) - 1 AS position
+    FROM items i{cte_where}
+)
+SELECT i.item_id, i.folder_id, i.resource_id, r.url, r.title, i.original_title,
        i.added_at, i.position,
        (SELECT COUNT(DISTINCT i2.source_id) FROM items i2
         WHERE i2.resource_id = i.resource_id AND i2.source_id != i.source_id)
            AS other_source_count,
        (SELECT COUNT(DISTINCT w.folder_id) FROM ws_items w
         WHERE w.resource_id = i.resource_id) AS workspace_folder_count
-FROM items i JOIN resources r ON r.id = i.resource_id
+FROM ranked i JOIN resources r ON r.id = i.resource_id
 """
 
 # A query word must occur in the title or the address; LIKE folds ASCII case only.
@@ -189,8 +204,12 @@ class DeleteResult:
 
 
 def display_title_of(title: str, url: str) -> str:
-    """What lists show for a resource: its title, or its address while it has none."""
-    return title or url
+    """What lists show for a resource: its folded title, or its address while it has none.
+
+    The stored title keeps the source's own whitespace; folding it here is a
+    display concern, so the original value is never rewritten.
+    """
+    return fold_whitespace(title) or url
 
 
 def get_resource(db: Database, resource_id: int) -> ResourceDetail:
@@ -297,16 +316,18 @@ def list_source_items(
     limit: int = 50,
     offset: int = 0,
 ) -> Page[ItemRow]:
-    """A page of the items of one source, by folder, position and id.
+    """A page of the items of one source, by folder, legacy position and id.
 
     ``folder_id`` None takes the whole source, 0 only the items loose in its
     root, any other id that folder of the source (404 ``folder_not_found``).
+    ``position`` is the item's rank among the items of its folder as the source
+    stored them, before ``q`` and the page are applied.
     ``other_source_count`` is the number of other sources holding the resource,
     ``workspace_folder_count`` the number of workspace folders it is in.
     """
     limit, offset = clamp_page(limit, offset)
-    clauses = ["i.source_id = ?"]
-    params: list[object] = [source_id]
+    cte_clauses = ["i.source_id = ?"]
+    cte_params: list[object] = [source_id]
     conn = db.connect()
     try:
         require_source(conn, source_id)
@@ -320,19 +341,20 @@ def list_source_items(
                 is None
             ):
                 raise _folder_not_found(folder_id)
-            clauses.append("i.folder_id = ?")
-            params.append(folder_id)
+            cte_clauses.append("i.folder_id = ?")
+            cte_params.append(folder_id)
         term_clauses, term_params = match_terms(split_terms(q))
-        clauses += term_clauses
-        params += term_params
-        where = f" WHERE {' AND '.join(clauses)}"
+        cte_where = f" WHERE {' AND '.join(cte_clauses)}"
+        outer_where = f" WHERE {' AND '.join(term_clauses)}" if term_clauses else ""
+        total_where = f" WHERE {' AND '.join(cte_clauses + term_clauses)}"
         total = conn.execute(
-            f"SELECT COUNT(*) FROM items i JOIN resources r ON r.id = i.resource_id{where}",
-            params,
+            f"SELECT COUNT(*) FROM items i JOIN resources r ON r.id = i.resource_id{total_where}",
+            [*cte_params, *term_params],
         ).fetchone()[0]
         rows = conn.execute(
-            f"{_SOURCE_ITEM_SELECT}{where} ORDER BY i.folder_id, i.position, i.id LIMIT ? OFFSET ?",
-            [*params, limit, offset],
+            f"{_SOURCE_ITEM_PAGE.format(cte_where=cte_where)}{outer_where} "
+            "ORDER BY i.folder_id, i.position, i.item_id LIMIT ? OFFSET ?",
+            [*cte_params, *term_params, limit, offset],
         ).fetchall()
     finally:
         conn.close()
@@ -496,7 +518,11 @@ def create_resource(
             conn,
             action="resource.create",
             label=f"新建资源 {display_title_of(title, url)}",
-            undo={"resource_id": resource_id, "item_ids": item_ids},
+            undo={
+                "version": UNDO_VERSION,
+                "resource_id": resource_id,
+                "item_ids": item_ids,
+            },
         )
     return get_resource(db, resource_id), audit_id
 
@@ -550,6 +576,7 @@ def update_resource(
                 label=f"修改资源 {display_title_of(new_title, new_url)}"
                 f"（{'、'.join(changed)}）",
                 undo={
+                    "version": UNDO_VERSION,
                     "resource_id": resource_id,
                     "prev_title": row["title"],
                     "prev_url": row["url"],
@@ -605,7 +632,11 @@ def delete_resource(db: Database, resource_id: int) -> DeleteResult:
             conn,
             action=action,
             label=label,
-            undo={"items": items, "resources": [asdict(deleted) for deleted in resources]},
+            undo={
+                "version": UNDO_VERSION,
+                "items": items,
+                "resources": [asdict(deleted) for deleted in resources],
+            },
         )
     return DeleteResult(
         workspace_items_removed=len(items), resource_deleted=not in_sources, audit_id=audit_id

@@ -183,6 +183,39 @@ class WsItemRowOut(OutModel):
     source_names: list[str] = Field(default_factory=list)
 
 
+class NodeRefOut(OutModel):
+    """A node inside one scope; the kind is part of its identity."""
+
+    kind: Literal["folder", "bookmark"]
+    id: int
+
+
+class NodeRowOut(OutModel):
+    """One child node of a source mirror or of the workspace, folders and bookmarks mixed."""
+
+    ref: NodeRefOut
+    parent_id: int
+    position: int
+    title: str
+    resource_id: int | None
+    original_title: str | None
+    original_url: str | None
+    url: str | None
+    added_at: str | None
+    root_kind: str | None
+
+
+class ChildrenPageOut(OutModel):
+    """One page of children, with how faithful the order is and its snapshot revision."""
+
+    items: list[NodeRowOut]
+    total: int
+    limit: int
+    offset: int
+    order_fidelity: str
+    revision: int | None
+
+
 class ResourceRowOut(OutModel):
     """One line of the resource list."""
 
@@ -321,6 +354,7 @@ class ScanTargetIn(BaseModel):
 
 class ScanIn(BaseModel):
     targets: list[ScanTargetIn]
+    allow_empty_replace: bool = False
 
 
 class ReportsOut(BaseModel):
@@ -379,6 +413,48 @@ class RemoveIn(BaseModel):
     item_ids: list[int]
 
 
+class NodeRefIn(BaseModel):
+    """A node inside the workspace; the kind is part of its identity."""
+
+    kind: Literal["folder", "bookmark"]
+    id: int
+
+
+class MoveNodeIn(BaseModel):
+    """A drop expressed with an anchor: before/after a sibling, or inside a folder.
+
+    ``inside`` uses the target folder itself as ``anchor``; for the virtual root
+    (``target_parent_id`` 0) the anchor is omitted.
+    """
+
+    node: NodeRefIn
+    destination: Literal["before", "after", "inside"]
+    anchor: NodeRefIn | None = None
+    expected_parent_id: int = 0
+    target_parent_id: int = 0
+
+
+class MoveNodeOut(BaseModel):
+    """``audit_id`` is None when the request left the workspace exactly as it was."""
+
+    audit_id: int | None
+
+
+class CopySourceStructureIn(BaseModel):
+    """Copy a source snapshot faithfully; ``source_ref`` null means the whole source."""
+
+    source_id: int
+    source_ref: NodeRefIn | None = None
+    target_parent_id: int = 0
+    expected_revision: int
+
+
+class StructureCopyOut(BaseModel):
+    added: list[WsItemRowOut]
+    folder_ids: list[int]
+    audit_id: int | None
+
+
 # ---------------------------------------------------------------- §6.4 resources, export
 
 
@@ -399,8 +475,15 @@ class CreateResourceIn(BaseModel):
 
 
 class ExportIn(BaseModel):
-    """What to export: the workspace, one workspace folder (``folder_id``), or the chosen items."""
+    """What to export: the workspace, one workspace folder (``folder_id``), the chosen items,
+    or one read-only source snapshot (``source_id``; ``folder_id`` narrows it to a source
+    folder, ``expected_revision`` refuses a stale snapshot and ``allow_incomplete`` accepts
+    substituting the resource's current address for an unknown original one).
+    """
 
-    scope: Literal["workspace", "folder", "items"]
+    scope: Literal["workspace", "folder", "items", "source"]
+    source_id: int | None = None
     folder_id: int | None = None
     item_ids: list[int] | None = None
+    expected_revision: int | None = None
+    allow_incomplete: bool = False

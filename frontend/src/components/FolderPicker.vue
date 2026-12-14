@@ -39,9 +39,9 @@ function toOptions(list: WsFolderNode[] | null | undefined): Option[] {
   })
 }
 
-/** Show the dialog and resolve to the chosen folder, or to null when the user cancels. */
-async function open(): Promise<FolderChoice | null> {
-  selectedId.value = null
+/** Show the dialog, preselecting `preselectId` when it exists, and resolve to the chosen folder. */
+async function open(preselectId?: number): Promise<FolderChoice | null> {
+  selectedId.value = preselectId ?? null
   options.value = []
   byId.clear()
   loadError.value = ''
@@ -59,8 +59,10 @@ async function open(): Promise<FolderChoice | null> {
   } finally {
     loading.value = false
     await nextTick()
-    // The tree keeps the highlight of a previous pick; start without one.
-    treeRef.value?.setCurrentKey(null)
+    // Keep the requested folder selected; drop the pre-selection when it no longer exists.
+    const initial = selectedId.value !== null && byId.has(selectedId.value) ? selectedId.value : null
+    selectedId.value = initial
+    treeRef.value?.setCurrentKey(initial)
   }
   return choice
 }

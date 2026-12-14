@@ -2,7 +2,7 @@
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Path, status
+from fastapi import APIRouter, Depends, Path, Query, status
 
 from app.api.deps import get_db
 from app.db import Database
@@ -10,25 +10,30 @@ from app.errors import invalid
 from app.schemas import (
     DEFAULT_PAGE_SIZE,
     AddItemIn,
+    ChildrenPageOut,
     CopyIn,
     CopyResult,
     CopySourceIn,
+    CopySourceStructureIn,
     CreateFolderIn,
     DeleteFolderOut,
     FolderQuery,
     LimitQuery,
     MoveIn,
+    MoveNodeIn,
+    MoveNodeOut,
     MoveResult,
     OffsetQuery,
     Page,
     RemoveIn,
     RemoveResult,
+    StructureCopyOut,
     UpdateFolderIn,
     WsFolderNodeOut,
     WsFolderOut,
     WsItemRowOut,
 )
-from app.services.library import workspace
+from app.services.library import ordered_nodes, workspace
 from app.services.library.types import Page as ServicePage
 from app.services.library.workspace import CopyResult as CopyData
 from app.services.library.workspace import MoveResult as MoveData
@@ -71,15 +76,14 @@ def update_folder(
     changes = body.changes()
     if not changes:
         raise invalid("empty_patch", "请求里没有任何要修改的字段")
-    folder: WsFolder | None = None
-    if "name" in changes:
-        folder, _audit = workspace.rename_folder(db, folder_id, changes["name"])
-    if "parent_id" in changes or "position" in changes:
-        parent = changes.get("parent_id")
-        if parent is None:
-            parent = workspace.get_folder(db, folder_id).parent_id
-        folder, _audit = workspace.move_folder(db, folder_id, parent, changes.get("position"))
-    assert folder is not None  # "not changes" already returned, so one branch ran
+    # One transaction: the final state is checked before either change is written.
+    folder, _audit = workspace.update_folder(
+        db,
+        folder_id,
+        name=changes.get("name"),
+        parent_id=changes.get("parent_id"),
+        position=changes.get("position"),
+    )
     return _folder(folder)
 
 
@@ -105,6 +109,21 @@ def list_items(
     return _item_page(page)
 
 
+@router.get("/workspace/children")
+def children(
+    db: Annotated[Database, Depends(get_db)],
+    parent_id: Annotated[int, Query(ge=0)] = 0,
+    q: str = "",
+    limit: LimitQuery = DEFAULT_PAGE_SIZE,
+    offset: OffsetQuery = 0,
+) -> ChildrenPageOut:
+    """Children of one workspace node (0 is the virtual root), folders and items mixed."""
+    page = ordered_nodes.list_children(
+        db, ordered_nodes.NodeScope(kind="workspace"), parent_id, q=q, limit=limit, offset=offset
+    )
+    return ChildrenPageOut.model_validate(page)
+
+
 @router.post("/workspace/items", status_code=status.HTTP_201_CREATED)
 def add_item(db: Annotated[Database, Depends(get_db)], body: AddItemIn) -> WsItemRowOut:
     """File an existing resource into a workspace folder; 409 when it is already there."""
@@ -127,6 +146,45 @@ def copy_source_folder(
         db, body.source_id, body.source_folder_id, body.target_folder_id
     )
     return _copy(result)
+
+
+@router.post("/workspace/nodes/move")
+def move_node(db: Annotated[Database, Depends(get_db)], body: MoveNodeIn) -> MoveNodeOut:
+    """Move one folder or bookmark next to an anchor, or into a folder."""
+    anchor = None
+    if body.anchor is not None:
+        anchor = ordered_nodes.NodeRef(kind=body.anchor.kind, id=body.anchor.id)
+    audit_id = workspace.move_node(
+        db,
+        ordered_nodes.NodeRef(kind=body.node.kind, id=body.node.id),
+        destination=body.destination,
+        anchor=anchor,
+        expected_parent_id=body.expected_parent_id,
+        target_parent_id=body.target_parent_id,
+    )
+    return MoveNodeOut(audit_id=audit_id)
+
+
+@router.post("/workspace/nodes/copy-source")
+def copy_source_structure(
+    db: Annotated[Database, Depends(get_db)], body: CopySourceStructureIn
+) -> StructureCopyOut:
+    """Copy a source snapshot faithfully: names, duplicates, empty folders, order."""
+    source_ref = None
+    if body.source_ref is not None:
+        source_ref = ordered_nodes.NodeRef(kind=body.source_ref.kind, id=body.source_ref.id)
+    result = workspace.copy_source_structure(
+        db,
+        body.source_id,
+        source_ref,
+        body.target_parent_id,
+        expected_revision=body.expected_revision,
+    )
+    return StructureCopyOut(
+        added=[WsItemRowOut.model_validate(item) for item in result.added],
+        folder_ids=result.folder_ids,
+        audit_id=result.audit_id,
+    )
 
 
 @router.post("/workspace/items/move")

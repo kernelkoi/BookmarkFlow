@@ -118,3 +118,19 @@ def test_no_route_is_hidden_behind_another(tmp_path: Path) -> None:
             assert (path, method) not in seen, f"{method} {path} is declared twice"
             seen.add((path, method))
     assert {"/api/sources", "/api/sources/scan"} <= {path for path, _ in seen}
+
+
+def test_the_children_routes_are_read_only(tmp_path: Path) -> None:
+    """The ordered-node page is one GET per scope; no write entry is added with it."""
+    found = dict(endpoints(build_test_app(tmp_path)))
+    assert found["/api/sources/{source_id}/children"] == {"GET"}
+    assert found["/api/workspace/children"] == {"GET"}
+
+
+def test_the_ordered_node_layer_stays_in_the_service_layer() -> None:
+    """The shared reader is a service module: it imports no entry layer."""
+    path = APP_DIR / "services" / "library" / "ordered_nodes.py"
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    imported = {module for node in ast.walk(tree) for module in imported_modules(node)}
+    entry = {"app.api", "app.mcp", "app.main"}
+    assert not {module for module in imported if module in entry}

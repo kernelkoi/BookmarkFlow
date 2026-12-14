@@ -5,6 +5,10 @@ reads the same nodes again: folder names and titles become element text with
 ``&``, ``<`` and ``>`` escaped, addresses go into double-quoted attributes with
 the quotes escaped as well. Text is written as it is given; the parser folds
 runs of whitespace in a title and trims it, so titles keep the form it produces.
+
+A folder marked as a source's bookmark bar gets the standard
+``PERSONAL_TOOLBAR_FOLDER="true"`` attribute; nothing else is claimed to be a
+browser's permanent root, and the parser does not read that attribute back.
 """
 
 from html import escape
@@ -13,6 +17,7 @@ from app.services.library.types import ParsedFolder, ParsedNode, iso_to_epoch
 
 DOCTYPE = "<!DOCTYPE NETSCAPE-Bookmark-file-1>"
 INDENT = "    "
+TOOLBAR_MARKER = ' PERSONAL_TOOLBAR_FOLDER="true"'
 
 # The prologue browsers write ahead of the bookmark list.
 _PROLOGUE = (
@@ -43,12 +48,17 @@ def _write_nodes(nodes: list[ParsedNode], depth: int, lines: list[str]) -> None:
     for node in nodes:
         added = _added_date(node.added_at)
         if isinstance(node, ParsedFolder):
-            lines.append(f"{pad}<DT><H3{added}>{_text(node.name)}</H3>")
+            lines.append(f"{pad}<DT><H3{added}{_toolbar(node.root_kind)}>{_text(node.name)}</H3>")
             lines.append(f"{pad}<DL><p>")
             _write_nodes(node.children, depth + 1, lines)
             lines.append(f"{pad}</DL><p>")
         else:
             lines.append(f'{pad}<DT><A HREF="{_attr(node.url)}"{added}>{_text(node.title)}</A>')
+
+
+def _toolbar(root_kind: str | None) -> str:
+    """The bar marker only for a source root confirmed to be the bookmark bar."""
+    return TOOLBAR_MARKER if root_kind == "bookmark_bar" else ""
 
 
 def _text(value: str) -> str:

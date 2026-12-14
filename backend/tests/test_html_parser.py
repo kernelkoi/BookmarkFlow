@@ -3,7 +3,7 @@
 import pytest
 
 from app.services.library.html_parser import decode_bookmark_html, parse_bookmark_html
-from app.services.library.types import ParsedFolder, ParsedItem, ParsedNode
+from app.services.library.types import ParsedFolder, ParsedItem, ParsedNode, fold_whitespace
 
 Bookmark = tuple[str, str, str, str | None]  # (folder path, title, url, added_at)
 
@@ -27,7 +27,7 @@ def folder_names(nodes: list[ParsedNode]) -> list[str]:
 
 def test_bookmarks_outside_a_folder_land_in_roots() -> None:
     source = parse_bookmark_html(b'<DL><p><DT><A HREF="https://example.org/root">root</A></DL>')
-    assert source.roots == [ParsedItem(url="https://example.org/root", title="root")]
+    assert source.roots == [ParsedItem(url="https://example.org/root", title="root", original_url="https://example.org/root")]
 
 
 def test_three_levels_of_nesting_and_slashes_in_folder_names() -> None:
@@ -52,12 +52,13 @@ def test_three_levels_of_nesting_and_slashes_in_folder_names() -> None:
     assert isinstance(middle, ParsedFolder)
     assert middle.name == "Router/Deep"
     assert middle.added_at == "2023-11-14T22:13:54Z"
-    assert middle.children == [
-        ParsedItem(
-            url="https://example.org/level3", title="Level 3", added_at="2023-11-14T22:13:55Z"
-        )
+    assert [(child.url, child.title, child.added_at) for child in middle.children] == [
+        ("https://example.org/level3", "Level 3", "2023-11-14T22:13:55Z")
     ]
-    assert top.children[1] == ParsedItem(url="https://example.org/level2", title="Level 2")
+    assert (top.children[1].url, top.children[1].title) == (
+        "https://example.org/level2",
+        "Level 2",
+    )
 
     # Three sibling levels, one item at the bottom: it must sit in the deepest folder.
     source = parse_bookmark_html(
@@ -71,9 +72,12 @@ def test_three_levels_of_nesting_and_slashes_in_folder_names() -> None:
 def test_root_level_bookmarks_are_kept_at_the_root(fixture_bytes) -> None:
     source = parse_bookmark_html(fixture_bytes("gbk_export.html"))
     assert folder_names(source.roots) == ["常用网站"]
-    assert source.roots[-1] == ParsedItem(
-        url="https://example.net/gbk", title="根层书签", added_at="2023-11-14T22:13:43Z"
+    assert (source.roots[-1].url, source.roots[-1].title, source.roots[-1].added_at) == (
+        "https://example.net/gbk",
+        "根层书签",
+        "2023-11-14T22:13:43Z",
     )
+    assert source.roots[-1].original_url == "https://example.net/gbk"
 
 
 def test_empty_titles_are_kept() -> None:
@@ -82,8 +86,38 @@ def test_empty_titles_are_kept() -> None:
         '<DT><A HREF="https://example.org/b">   </A>'
         "<DT><A HREF=https://example.org/c ADD_DATE=1700000002>   </A></DL>"
     )
-    assert [node.title for node in source.roots] == ["", "", ""]
+    # The stored original keeps the input's whitespace; only display folds it.
+    assert [node.title for node in source.roots] == ["", "   ", "   "]
     assert source.skipped == {}
+
+
+def test_titles_keep_their_original_whitespace_and_entities() -> None:
+    source = parse_bookmark_html(
+        '<DL><p><DT><A HREF="https://example.org/a">  a  b   c  </A>'
+        '<DT><A HREF="https://example.org/b">x &amp; y &quot;z&quot;</A>'
+        "<DT><H3> F  o  l  d  e  r </H3><DL><p></DL>"
+    )
+    item_a, item_b, folder = source.roots
+    assert item_a.title == "  a  b   c  "  # consecutive and leading/trailing spaces stay
+    assert item_b.title == 'x & y "z"'  # entities are decoded, nothing else
+    assert folder.name == " F  o  l  d  e  r "
+    assert fold_whitespace(item_a.title) == "a b c"  # display form is separate
+    assert fold_whitespace(folder.name) == "F o l d e r"
+
+
+def test_personal_toolbar_marker_is_the_only_root_role() -> None:
+    source = parse_bookmark_html(
+        "<DL><p>"
+        '<DT><H3 PERSONAL_TOOLBAR_FOLDER="true">书签栏</H3><DL><p></DL>'
+        "<DT><H3>普通目录</H3><DL><p></DL>"
+        "<DT><H3>Bookmarks bar</H3><DL><p></DL>"
+        "</DL>"
+    )
+    toolbar, ordinary, lookalike = source.roots
+    assert toolbar.root_kind == "bookmark_bar"
+    assert ordinary.root_kind is None
+    # A familiar title without the marker is not a browser root.
+    assert lookalike.root_kind is None
 
 
 @pytest.mark.parametrize(
@@ -132,16 +166,17 @@ def test_entities_are_unescaped() -> None:
         "</DL><p></DL>"
     )
     assert source.roots[0].name == "Research <draft> & notes"
-    assert source.roots[0].children[0] == ParsedItem(
-        url="https://example.org/search?q=a&b=c",
-        title="Search \"a\" <b> 'c' ©",
-        added_at="2023-11-14T22:13:20Z",
+    assert (source.roots[0].children[0].url, source.roots[0].children[0].title) == (
+        "https://example.org/search?q=a&b=c",
+        'Search "a" <b> \'c' + "' ©",
     )
+    assert source.roots[0].children[0].added_at == "2023-11-14T22:13:20Z"
+    assert source.roots[0].children[0].original_url == "https://example.org/search?q=a&b=c"
 
 
 def test_bookmarklet_with_angle_bracket_is_kept_whole() -> None:
     source = parse_bookmark_html(f'<DL><p><DT><A HREF="{BOOKMARKLET}">Count things</A></DL>')
-    assert source.roots == [ParsedItem(url=BOOKMARKLET, title="Count things")]
+    assert [(item.url, item.title) for item in source.roots] == [(BOOKMARKLET, "Count things")]
     assert source.skipped == {}
 
 
@@ -169,12 +204,12 @@ def test_tricky_fixture_parses_completely(fixture_bytes) -> None:
         ),
         ("前端/框架", "Vue", "https://example.org/vue", "2023-11-14T22:13:56Z"),
         ("Empty titles", "", "https://example.org/empty-title", "2023-11-14T22:13:58Z"),
-        ("Empty titles", "", "https://example.org/blank-title", "2023-11-14T22:13:59Z"),
+        ("Empty titles", "   ", "https://example.org/blank-title", "2023-11-14T22:13:59Z"),
         ("", "Count things", BOOKMARKLET, None),
         ("", "Zero date", "https://example.org/zero-date", None),
         ("", "Bad date", "https://example.org/bad-date", None),
         ("", "FTP is accepted", "ftp://files.example.org/pub/", "2023-11-14T22:14:03Z"),
-        ("", "Padded", "https://example.org/padded#frag", "2023-11-14T22:14:04Z"),
+        ("", "  Padded  ", "https://example.org/padded#frag", "2023-11-14T22:14:04Z"),
         ("", "Outside any DL", "https://example.org/outside", None),
         (
             "Second block",
@@ -212,7 +247,7 @@ def test_firefox_export(fixture_bytes) -> None:
     assert flatten(source.roots) == [
         (
             "Bookmarks Toolbar",
-            "Example Domain with a wrapped title",
+            "Example Domain\n        with a wrapped title",
             "https://example.com/",
             "2023-11-14T22:13:31Z",
         ),
@@ -269,7 +304,7 @@ def test_markup_browsers_really_write_is_handled() -> None:
         ("书签栏 == \"q\"", "Example ==", "https://example.com/", "2023-11-14T22:13:22Z"),
         (
             "书签栏 == \"q\"",
-            "Line one line two",
+            "Line one\n            line two",
             "https://example.org/x?a=1&b=2",
             "2023-11-14T22:13:23Z",
         ),
@@ -280,7 +315,10 @@ def test_markup_browsers_really_write_is_handled() -> None:
 def test_byte_input_honours_bom_then_utf8_then_gb18030() -> None:
     body = '<DL><p><DT><A HREF="https://example.com/" ADD_DATE="1700000000">标题</A></DL>'
     expected = [
-        ParsedItem(url="https://example.com/", title="标题", added_at="2023-11-14T22:13:20Z")
+        (item.url, item.title, item.added_at)
+        for item in (
+            ParsedItem(url="https://example.com/", title="标题", added_at="2023-11-14T22:13:20Z"),
+        )
     ]
     variants = (
         body.encode("utf-8"),
@@ -290,14 +328,14 @@ def test_byte_input_honours_bom_then_utf8_then_gb18030() -> None:
     )
     for data in variants:
         assert decode_bookmark_html(data) == body
-        assert parse_bookmark_html(data).roots == expected
-    assert parse_bookmark_html(body).roots == expected  # str input
+        assert [(i.url, i.title, i.added_at) for i in parse_bookmark_html(data).roots] == expected
+    assert [(i.url, i.title, i.added_at) for i in parse_bookmark_html(body).roots] == expected
 
 
 def test_undecodable_bytes_fall_back_to_replacement_characters() -> None:
     data = b'<DL><p><DT><A HREF="https://example.com/">caf\xe9</A></DL>'
     source = parse_bookmark_html(data)
-    assert source.roots == [ParsedItem(url="https://example.com/", title="caf�")]
+    assert [(item.url, item.title) for item in source.roots] == [("https://example.com/", "caf�")]
 
 
 def test_malformed_markup_does_not_lose_structure() -> None:

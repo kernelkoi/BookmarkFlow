@@ -19,6 +19,44 @@ export interface Page<T> {
   offset: number
 }
 
+/** A folder or a bookmark inside one scope; the kind is part of the identity. */
+export interface NodeRef {
+  kind: 'folder' | 'bookmark'
+  id: number
+}
+
+/** One child of a workspace folder or of a source folder, folders and bookmarks mixed. */
+export interface NodeRow {
+  ref: NodeRef
+  parent_id: number
+  position: number
+  title: string
+  resource_id: number | null
+  original_title: string | null
+  original_url: string | null
+  url: string | null
+  added_at: string | null
+  root_kind: string | null
+}
+
+/** `order_fidelity` says how the stored order was obtained; a legacy source has no revision. */
+export interface ChildrenPage {
+  items: NodeRow[]
+  total: number
+  limit: number
+  offset: number
+  order_fidelity: 'original' | 'legacy' | 'workspace'
+  revision: number | null
+}
+
+export interface ChildrenParams {
+  parent_id?: number
+  q?: string
+  limit?: number
+  offset?: number
+  expected_revision?: number
+}
+
 // ---------------------------------------------------------------------------
 // §6.5 数据结构
 // ---------------------------------------------------------------------------
@@ -231,6 +269,7 @@ export interface ScanTarget {
 
 export interface ScanIn {
   targets: ScanTarget[]
+  allow_empty_replace?: boolean
 }
 
 export interface ReportsOut {
@@ -299,6 +338,35 @@ export interface MoveIn {
   target_folder_id: number
 }
 
+export type MoveDestination = 'before' | 'after' | 'inside'
+
+/** One anchor-based move: next to a sibling, or into a folder (the virtual root omits `anchor`). */
+export interface MoveNodeIn {
+  node: NodeRef
+  destination: MoveDestination
+  anchor?: NodeRef
+  expected_parent_id: number
+  target_parent_id: number
+}
+
+export interface MoveNodeOut {
+  audit_id: number | null
+}
+
+/** Copy one source node (or the whole source when `source_ref` is null) faithfully. */
+export interface CopySourceStructureIn {
+  source_id: number
+  source_ref?: NodeRef | null
+  target_parent_id: number
+  expected_revision: number
+}
+
+export interface StructureCopyOut {
+  added: WsItemRow[]
+  folder_ids: number[]
+  audit_id: number | null
+}
+
 export interface RemoveIn {
   item_ids: number[]
 }
@@ -327,7 +395,10 @@ export interface UpdateResourceIn {
 }
 
 export interface ExportIn {
-  scope: 'workspace' | 'folder' | 'items'
+  scope: 'workspace' | 'folder' | 'items' | 'source'
+  source_id?: number
   folder_id?: number
   item_ids?: number[]
+  expected_revision?: number
+  allow_incomplete?: boolean
 }

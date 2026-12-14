@@ -9,7 +9,9 @@ import pytest
 
 from app.db import Database
 from app.errors import ApiError
+from app.services.audit import undo, undo_top_id
 from app.services.backup import list_backups
+from app.services.library.ordered_nodes import NodeRef, NodeScope, list_children
 from app.services.library.resources import (
     DeleteResult,
     ItemRow,
@@ -23,9 +25,14 @@ from app.services.library.resources import (
     list_source_items,
     update_resource,
 )
-from app.services.library.sources import import_html_files
+from app.services.library.sources import import_html_files, import_parsed
+from app.services.library.types import ParsedItem, ParsedSource
 from app.services.library.urls import REJECT_MESSAGES, normalize_url
-from app.services.library.workspace import add_item, create_folder
+from app.services.library.workspace import (
+    add_item,
+    copy_source_structure,
+    create_folder,
+)
 
 CHROME_EXPORT = "chrome_export.html"
 FIREFOX_EXPORT = "firefox_export.html"
@@ -90,7 +97,12 @@ def test_create_resource_keeps_the_address_as_given_and_locks_the_title(make_db)
         ("HTTPS://Example.COM:443/path#frag", "https://example.com/path", "我的书签", 1)
     ]
     assert audit_rows(db) == [
-        ("resource.create", "新建资源 我的书签", '{"resource_id": 1, "item_ids": []}', None)
+        (
+            "resource.create",
+            "新建资源 我的书签",
+            '{"version": 1, "resource_id": 1, "item_ids": []}',
+            None,
+        )
     ]
     assert audit_id == 1
 
@@ -145,16 +157,17 @@ def test_create_resource_files_it_only_when_asked_to(make_db):
     assert (filed.in_workspace, filed.workspace_folder_ids) == (True, [dev.id])
     assert (unfiled.in_workspace, unfiled.workspace_folder_ids) == (False, [])
     stored = rows(db, "SELECT id, folder_id, resource_id, position FROM ws_items ORDER BY id")
-    assert stored == [(1, 0, loose.id, 0), (2, dev.id, filed.id, 0)]
+    # The root item sits after the folder in the one mixed sequence.
+    assert stored == [(1, 0, loose.id, 1), (2, dev.id, filed.id, 0)]
     with api_error(404, "folder_not_found"):
         create_resource(db, "https://example.com/lost", "Lost", 99)
     # The request fails as a whole: the resource is not stored either.
     assert rows(db, "SELECT COUNT(*) FROM resources") == [(3,)]
     assert len(audit_rows(db)) == 4
     assert [audit_rows(db)[index][2] for index in (1, 2, 3)] == [
-        '{"resource_id": 1, "item_ids": [1]}',
-        '{"resource_id": 2, "item_ids": [2]}',
-        '{"resource_id": 3, "item_ids": []}',
+        '{"version": 1, "resource_id": 1, "item_ids": [1]}',
+        '{"version": 1, "resource_id": 2, "item_ids": [2]}',
+        '{"version": 1, "resource_id": 3, "item_ids": []}',
     ]
 
 
@@ -186,7 +199,7 @@ def test_get_resource_lists_every_place_it_occurs(make_db, fixture_bytes):
             source_id=firefox,
             source_name=FIREFOX_EXPORT,
             folder_path="Bookmarks Toolbar",
-            original_title="Example Domain with a wrapped title",
+            original_title="Example Domain\n        with a wrapped title",
             added_at="2023-11-14T22:13:31Z",
         ),
     ]
@@ -216,6 +229,7 @@ def test_update_resource_locks_a_new_title_and_records_the_old_one(make_db, fixt
     action, label, undo_json, _ = audit_rows(db)[-1]
     assert (action, label) == ("resource.update", "修改资源 新标题（标题）")
     assert json.loads(undo_json) == {
+        "version": 1,
         "resource_id": docs,
         "prev_title": "Example 文档",
         "prev_url": DOCS,
@@ -306,9 +320,12 @@ def test_delete_resource_keeps_one_that_a_source_still_has(make_db, fixture_byte
     assert label == "删除资源 Example 文档（来源里仍有，已移出工作区 2 条）"
     added = "2023-11-14T22:13:24Z"
     assert json.loads(undo_json) == {
+        "version": 1,
         "items": [
-            {"id": 1, "folder_id": 0, "resource_id": docs, "added_at": added, "position": 0},
-            {"id": 2, "folder_id": dev.id, "resource_id": docs, "added_at": added, "position": 0},
+            {"id": 1, "folder_id": 0, "resource_id": docs, "added_at": added, "position": 1,
+             "original_title": None, "original_url": None},
+            {"id": 2, "folder_id": dev.id, "resource_id": docs, "added_at": added, "position": 0,
+             "original_title": None, "original_url": None},
         ],
         "resources": [],
     }
@@ -440,7 +457,7 @@ def test_list_source_items_counts_other_sources_and_workspace_folders(make_db, f
     # The same address in the other source, with that source's own title and time.
     first = list_source_items(db, firefox).items[0]
     assert (first.resource_id, first.other_source_count) == (example, 1)
-    assert first.original_title == "Example Domain with a wrapped title"
+    assert first.original_title == "Example Domain\n        with a wrapped title"
     assert (first.title, first.added_at) == ("Example Domain", "2023-11-14T22:13:31Z")
     # Folder scopes: 0 is the source root, an id must belong to this source.
     assert list_source_items(db, chrome, 0).items == []
@@ -469,3 +486,51 @@ def test_list_source_items_counts_other_sources_and_workspace_folders(make_db, f
         [2],
     )
     assert list_source_items(db, chrome, limit=0).limit == 1
+
+
+# ---------------------------------------------------- exact copies and the shared resource
+
+
+def test_editing_or_deleting_a_resource_keeps_every_faithful_copy(make_db):
+    db = make_db()
+    source_id = import_parsed(
+        db,
+        ParsedSource(
+            roots=[
+                ParsedItem(
+                    "https://example.org/docs",
+                    "Original docs",
+                    "2020-01-01T00:00:00Z",
+                    original_url="https://example.org/docs?utm_source=x",
+                )
+            ]
+        ),
+        kind="html_file",
+        name="seed.html",
+        location="seed.html",
+    ).source_id
+    docs = rid(db, "https://example.org/docs")
+    (source_item,) = rows(db, "SELECT id FROM items WHERE source_id = ?", (source_id,))[0]
+    copy_source_structure(db, source_id, NodeRef("bookmark", source_item), 0, expected_revision=1)
+    # Editing the shared resource leaves the copy's own snapshot alone.
+    update_resource(db, docs, title="Snapshot only")
+    assert rows(db, "SELECT original_title, original_url FROM ws_items") == [
+        ("Original docs", "https://example.org/docs?utm_source=x")
+    ]
+    page = list_children(db, NodeScope(kind="workspace"))
+    assert [row.title for row in page.items] == ["Original docs"]
+    # The search also sees the resource title, as the old /items list did.
+    found = list_children(db, NodeScope(kind="workspace"), q="snapshot")
+    assert [row.ref.id for row in found.items] == [1]
+    # A second faithful copy of one resource in one folder is allowed.
+    copy_source_structure(db, source_id, NodeRef("bookmark", source_item), 0, expected_revision=1)
+    before = rows(db, "SELECT * FROM ws_items ORDER BY id")
+    assert len(before) == 2 and before[0][2] == before[1][2]  # same resource_id
+    # Deleting the resource takes every copy out, and undo puts both rows back exactly.
+    result = delete_resource(db, docs)
+    assert result.workspace_items_removed == 2
+    assert rows(db, "SELECT COUNT(*) FROM ws_items") == [(0,)]
+    top = undo_top_id(db)
+    assert top is not None
+    assert undo(db, top).undone_action == "ws_item.remove"
+    assert rows(db, "SELECT * FROM ws_items ORDER BY id") == before

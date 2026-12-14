@@ -12,6 +12,7 @@ NAME_TIME_FORMAT = "%Y%m%d-%H%M%S"
 ISO_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _BACKUP_NAME_RE = re.compile(r"bookmarkflow-(\d{8}-\d{6})-([A-Za-z0-9_-]+)\.db\Z")
+_FIXED_NAME_RE = re.compile(r"bookmarkflow-(\d{8}-\d{6})-v2\.db\Z")
 _UNSAFE_TAG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -45,6 +46,67 @@ def create_backup(db_path: Path, backups_dir: Path, tag: str, keep: int = 20) ->
         raise
     _prune(backups_dir, keep)
     return target
+
+
+def create_fixed_backup(db_path: Path, fixed_dir: Path) -> Path:
+    """Copy the whole database, WAL included, into a pinned migration backup.
+
+    The file is named ``bookmarkflow-YYYYmmdd-HHMMSS-v2.db`` (UTC) in ``fixed_dir``, which
+    callers keep outside the rotating ``backups_dir``. The target is created with
+    ``O_CREAT|O_EXCL``, so two callers can never share a name; a taken name moves on to the
+    next second. The copy is integrity-checked, and a failed copy deletes only the file this
+    call reserved, never another caller's backup.
+    """
+    if not db_path.is_file():
+        raise FileNotFoundError(f"数据库文件不存在：{db_path}")
+    fixed_dir.mkdir(parents=True, exist_ok=True)
+    target, descriptor = _reserve_fixed_target(fixed_dir)
+    os.close(descriptor)
+    try:
+        with (
+            closing(sqlite3.connect(db_path)) as source,
+            closing(sqlite3.connect(target)) as destination,
+        ):
+            source.backup(destination)
+        check = sqlite3.connect(target)
+        try:
+            result = check.execute("PRAGMA integrity_check").fetchone()[0]
+        finally:
+            check.close()
+        if result != "ok":
+            raise sqlite3.DatabaseError(f"固定备份完整性校验失败：{result}")
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
+    return target
+
+
+def _reserve_fixed_target(fixed_dir: Path) -> tuple[Path, int]:
+    """Exclusively create and return the next free pinned-backup path and its descriptor."""
+    start = _utcnow().replace(microsecond=0)
+    latest = max((_fixed_stamp_of(name) for name in _names(fixed_dir)), default="")
+    if latest:
+        latest_time = datetime.strptime(latest, NAME_TIME_FORMAT).replace(tzinfo=UTC)
+        if latest_time >= start:
+            start = latest_time + timedelta(seconds=1)
+    for offset in range(0, 100_000):
+        stamp = (start + timedelta(seconds=offset)).strftime(NAME_TIME_FORMAT)
+        target = fixed_dir / f"bookmarkflow-{stamp}-v2.db"
+        try:
+            descriptor = os.open(target, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            continue
+        return target, descriptor
+    raise RuntimeError("无法为固定备份取得唯一文件名")
+
+
+def _utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _fixed_stamp_of(filename: str) -> str:
+    match = _FIXED_NAME_RE.match(filename)
+    return match.group(1) if match else ""
 
 
 def list_backups(backups_dir: Path) -> list[BackupInfo]:

@@ -1,8 +1,8 @@
-"""Source endpoints (design §6.2): list, discover, import, folder tree, items and removal."""
+"""Source endpoints (design §6.2): list, discover, import, folder tree, items, children, removal."""
 
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Path, UploadFile
+from fastapi import APIRouter, Depends, File, Path, Query, UploadFile
 
 from app.api.deps import get_db, get_settings, max_upload_bytes, payload_too_large
 from app.db import Database
@@ -10,6 +10,7 @@ from app.errors import invalid
 from app.schemas import (
     DEFAULT_PAGE_SIZE,
     BrowserProfileOut,
+    ChildrenPageOut,
     DeleteSourceOut,
     DiscoveredBrowserOut,
     DiscoverOut,
@@ -24,7 +25,7 @@ from app.schemas import (
     ScanIn,
     SourceInfoOut,
 )
-from app.services.library import chrome_reader, resources, sources
+from app.services.library import chrome_reader, ordered_nodes, resources, sources
 from app.services.library.chrome_reader import BrowserTarget
 from app.services.library.sources import ImportReport
 from app.settings import Settings
@@ -67,6 +68,7 @@ def import_html(
     db: Annotated[Database, Depends(get_db)],
     settings: Annotated[Settings, Depends(get_settings)],
     files: Annotated[list[UploadFile] | None, File()] = None,
+    allow_empty_replace: Annotated[bool, File()] = False,
 ) -> ReportsOut:
     """Import bookmark export files, sent as multipart form fields named ``files``."""
     if not files:
@@ -77,14 +79,27 @@ def import_html(
     # The sizes are known before anything is read, so an oversized request stops at the line above.
     # This endpoint is synchronous, hence the spooled file object is read directly.
     uploads = [(file.filename or "", file.file.read()) for file in files]
-    return ReportsOut(reports=_reports(sources.import_html_files(db, uploads)))
+    return ReportsOut(
+        reports=_reports(
+            sources.import_html_files(db, uploads, allow_empty_replace=allow_empty_replace)
+        )
+    )
 
 
 @router.post("/sources/scan")
-def scan(db: Annotated[Database, Depends(get_db)], body: ScanIn) -> ReportsOut:
+def scan(
+    db: Annotated[Database, Depends(get_db)],
+    body: ScanIn,
+) -> ReportsOut:
     """Import browser profiles; the server resolves their directories itself, from the settings."""
     targets = [BrowserTarget(kind=target.kind, profile=target.profile) for target in body.targets]
-    return ReportsOut(reports=_reports(sources.import_browser_targets(db, targets)))
+    return ReportsOut(
+        reports=_reports(
+            sources.import_browser_targets(
+                db, targets, allow_empty_replace=body.allow_empty_replace
+            )
+        )
+    )
 
 
 @router.get("/sources/{source_id}/tree")
@@ -113,6 +128,29 @@ def items(
         limit=page.limit,
         offset=page.offset,
     )
+
+
+@router.get("/sources/{source_id}/children")
+def children(
+    db: Annotated[Database, Depends(get_db)],
+    source_id: SourceId,
+    parent_id: Annotated[int, Query(ge=0)] = 0,
+    q: str = "",
+    limit: LimitQuery = DEFAULT_PAGE_SIZE,
+    offset: OffsetQuery = 0,
+    expected_revision: int | None = None,
+) -> ChildrenPageOut:
+    """Children of one source node (0 is the virtual root), folders and bookmarks mixed."""
+    page = ordered_nodes.list_children(
+        db,
+        ordered_nodes.NodeScope(kind="source", source_id=source_id),
+        parent_id,
+        q=q,
+        limit=limit,
+        offset=offset,
+        expected_revision=expected_revision,
+    )
+    return ChildrenPageOut.model_validate(page)
 
 
 @router.delete("/sources/{source_id}")

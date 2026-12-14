@@ -6,31 +6,38 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from app.errors import ApiError
+from app.services.backup import create_fixed_backup
 from app.settings import Settings
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+LEGACY_MIGRATABLE_VERSION = 2
 DATABASE_FILENAME = "bookmarkflow.db"
 
 # Same SQL as design section 3 (with IF NOT EXISTS added); change both together.
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS sources (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    kind        TEXT    NOT NULL CHECK (kind IN ('chrome','edge','brave','chromium','html_file')),
-    name        TEXT    NOT NULL, -- 显示名，如 "Chrome · 个人资料 1"
-    location    TEXT    NOT NULL, -- 浏览器：User Data 绝对路径；HTML：原始文件名
-    profile     TEXT    NOT NULL DEFAULT '', -- 浏览器配置目录名，如 Default
-    imported_at TEXT    NOT NULL,
-    item_count  INTEGER NOT NULL DEFAULT 0,
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    kind         TEXT    NOT NULL CHECK (kind IN ('chrome','edge','brave','chromium','html_file')),
+    name         TEXT    NOT NULL, -- 显示名，如 "Chrome · 个人资料 1"
+    location     TEXT    NOT NULL, -- 浏览器：User Data 绝对路径；HTML：原始文件名
+    profile      TEXT    NOT NULL DEFAULT '', -- 浏览器配置目录名，如 Default
+    imported_at  TEXT    NOT NULL,
+    item_count   INTEGER NOT NULL DEFAULT 0,
+    order_origin TEXT    NOT NULL DEFAULT 'input' -- input = 本次输入；legacy = 旧库投影
+        CHECK (order_origin IN ('legacy', 'input')),
+    revision     INTEGER, -- 快照修订号；新导入从 1 起，旧库投影保持 NULL
     UNIQUE (kind, location, profile)
 )""",
     """CREATE TABLE IF NOT EXISTS folders ( -- 镜像目录
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    source_id   INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
-    parent_id   INTEGER NOT NULL DEFAULT 0, -- 0 = 该来源的根
-    name        TEXT    NOT NULL,
-    position    INTEGER NOT NULL DEFAULT 0,
-    added_at    TEXT, -- 浏览器记录的添加时间
-    external_id TEXT    NOT NULL DEFAULT ''
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id     INTEGER NOT NULL REFERENCES sources(id) ON DELETE CASCADE,
+    parent_id     INTEGER NOT NULL DEFAULT 0, -- 0 = 该来源的根
+    name          TEXT    NOT NULL,
+    position      INTEGER NOT NULL DEFAULT 0,
+    added_at      TEXT, -- 浏览器记录的添加时间
+    external_id   TEXT    NOT NULL DEFAULT '',
+    root_kind     TEXT, -- bookmark_bar / other / synced，仅可识别的永久根
+    external_guid TEXT -- 原生稳定身份，仅在有效且唯一时使用
 )""",
     """CREATE TABLE IF NOT EXISTS resources (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -48,11 +55,18 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     resource_id    INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
     original_title TEXT    NOT NULL DEFAULT '',
     added_at       TEXT,
-    position       INTEGER NOT NULL DEFAULT 0
+    position       INTEGER NOT NULL DEFAULT 0,
+    original_url   TEXT, -- 输入中的原地址；未知为 NULL，不用资源当前地址冒充
+    external_id    TEXT, -- 原生数字 ID，仅作诊断；不作为匹配依据
+    external_guid  TEXT -- 原生稳定身份，仅在有效且唯一时使用
 )""",
     "CREATE INDEX IF NOT EXISTS items_source   ON items(source_id)",
     "CREATE INDEX IF NOT EXISTS items_folder   ON items(folder_id)",
     "CREATE INDEX IF NOT EXISTS items_resource ON items(resource_id)",
+    "CREATE INDEX IF NOT EXISTS items_source_folder_position "
+    "ON items(source_id, folder_id, position)",
+    "CREATE INDEX IF NOT EXISTS folders_source_parent_position "
+    "ON folders(source_id, parent_id, position)",
     """CREATE TABLE IF NOT EXISTS ws_folders ( -- 工作区目录
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     parent_id  INTEGER NOT NULL DEFAULT 0,
@@ -61,15 +75,19 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     created_at TEXT    NOT NULL
 )""",
     """CREATE TABLE IF NOT EXISTS ws_items (
-    id          INTEGER PRIMARY KEY AUTOINCREMENT,
-    folder_id   INTEGER NOT NULL DEFAULT 0, -- 0 = 工作区根（未整理）
-    resource_id INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
-    added_at    TEXT,
-    position    INTEGER NOT NULL DEFAULT 0
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    folder_id      INTEGER NOT NULL DEFAULT 0, -- 0 = 工作区根（未整理）
+    resource_id    INTEGER NOT NULL REFERENCES resources(id) ON DELETE CASCADE,
+    added_at       TEXT,
+    position       INTEGER NOT NULL DEFAULT 0,
+    original_title TEXT, -- 结构复制时保存的标题快照；普通资源项为 NULL
+    original_url   TEXT -- 结构复制时保存的地址快照；普通资源项为 NULL
 )""",
-    "CREATE UNIQUE INDEX IF NOT EXISTS ws_items_unique ON ws_items(folder_id, resource_id)",
+    "CREATE INDEX IF NOT EXISTS ws_items_folder_resource ON ws_items(folder_id, resource_id)",
     "CREATE INDEX IF NOT EXISTS ws_items_folder   ON ws_items(folder_id)",
     "CREATE INDEX IF NOT EXISTS ws_items_resource ON ws_items(resource_id)",
+    "CREATE INDEX IF NOT EXISTS ws_items_folder_position ON ws_items(folder_id, position)",
+    "CREATE INDEX IF NOT EXISTS ws_folders_parent_position ON ws_folders(parent_id, position)",
     """CREATE TABLE IF NOT EXISTS audit_log (
     id         INTEGER PRIMARY KEY AUTOINCREMENT,
     actor      TEXT NOT NULL DEFAULT 'user', -- user | agent | system
@@ -83,8 +101,36 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
 )
 
 
+MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
+    "ALTER TABLE sources ADD COLUMN order_origin TEXT NOT NULL DEFAULT 'input' "
+    "CHECK (order_origin IN ('legacy', 'input'))",
+    "ALTER TABLE sources ADD COLUMN revision INTEGER",
+    "ALTER TABLE folders ADD COLUMN root_kind TEXT",
+    "ALTER TABLE folders ADD COLUMN external_guid TEXT",
+    "ALTER TABLE items ADD COLUMN original_url TEXT",
+    "ALTER TABLE items ADD COLUMN external_id TEXT",
+    "ALTER TABLE items ADD COLUMN external_guid TEXT",
+    "ALTER TABLE ws_items ADD COLUMN original_title TEXT",
+    "ALTER TABLE ws_items ADD COLUMN original_url TEXT",
+    # One resource may now sit in a folder more than once (a faithful copy); the ordinary
+    # add and merge paths check for it inside their transaction instead.
+    "DROP INDEX IF EXISTS ws_items_unique",
+    "CREATE INDEX IF NOT EXISTS ws_items_folder_resource ON ws_items(folder_id, resource_id)",
+    "CREATE INDEX IF NOT EXISTS items_source_folder_position "
+    "ON items(source_id, folder_id, position)",
+    "CREATE INDEX IF NOT EXISTS folders_source_parent_position "
+    "ON folders(source_id, parent_id, position)",
+    "CREATE INDEX IF NOT EXISTS ws_items_folder_position ON ws_items(folder_id, position)",
+    "CREATE INDEX IF NOT EXISTS ws_folders_parent_position ON ws_folders(parent_id, position)",
+)
+
+
 def check_compatible(conn: sqlite3.Connection) -> None:
-    """Refuse databases this build cannot open: the demo schema or an unknown version."""
+    """Refuse databases this build cannot open on its own: the demo schema, a v2 file or a
+    version this build does not know.
+
+    A real v2 file is not opened automatically: it needs the explicit ``migrate_v2`` upgrade.
+    """
     tables = {
         str(row[0])
         for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
@@ -92,12 +138,238 @@ def check_compatible(conn: sqlite3.Connection) -> None:
     if "bookmarks" in tables and "sources" not in tables:
         raise ApiError(500, "legacy_database", "数据文件是旧 demo 版本的库，请把它移走后再启动")
     version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version == 0 and tables - {"sqlite_sequence"}:
+        raise ApiError(
+            500,
+            "unsupported_schema_version",
+            "数据文件不是空库，但版本号为 0，无法识别，已拒绝打开",
+        )
+    if version == LEGACY_MIGRATABLE_VERSION:
+        raise ApiError(
+            409,
+            "migration_required",
+            "数据文件是第 2 版的结构，需要先运行 python -m app --migrate-v2 完成升级",
+        )
     if version not in (0, SCHEMA_VERSION):
         raise ApiError(
             500,
             "unsupported_schema_version",
-            f"数据文件是第 {version} 版的结构，当前程序支持第 {SCHEMA_VERSION} 版，无法打开",
+            f"数据文件是第 {version} 版的结构，当前程序只支持第 {SCHEMA_VERSION} 版，"
+            f"不能自动升级；可从第 {LEGACY_MIGRATABLE_VERSION} 版显式升级",
         )
+
+
+def check_compatible_for_migration(conn: sqlite3.Connection) -> None:
+    """Only an intact v2 database may be passed to ``migrate_v2``."""
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if "bookmarks" in tables and "sources" not in tables:
+        raise ApiError(500, "legacy_database", "数据文件是旧 demo 版本的库，请把它移走后再启动")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version == SCHEMA_VERSION:
+        raise ApiError(409, "already_migrated", "数据库已是第 3 版，无需重复升级")
+    if version != LEGACY_MIGRATABLE_VERSION:
+        raise ApiError(
+            500,
+            "unsupported_schema_version",
+            f"只能显式升级第 {LEGACY_MIGRATABLE_VERSION} 版的数据库，当前是第 {version} 版",
+        )
+    required = {
+        "sources", "folders", "resources", "items", "ws_folders", "ws_items", "audit_log"
+    }
+    if not required <= tables:
+        raise ApiError(500, "invalid_v2_schema", "第 2 版数据库缺少预期的表，不能升级")
+
+
+def _migrate_v2_in_transaction(conn: sqlite3.Connection) -> None:
+    """All v2 → v3 writes; the caller's transaction rolls back if any step fails."""
+    _validate_v2_structure(conn)
+    # Read every original position before any write: v2 kept two type-local sequences.
+    folder_positions = {
+        int(folder_id): int(position)
+        for folder_id, position in conn.execute("SELECT id, position FROM folders")
+    }
+    item_positions = {
+        int(item_id): int(position)
+        for item_id, position in conn.execute("SELECT id, position FROM items")
+    }
+    ws_folder_positions = {
+        int(folder_id): int(position)
+        for folder_id, position in conn.execute("SELECT id, position FROM ws_folders")
+    }
+    ws_item_positions = {
+        int(item_id): int(position)
+        for item_id, position in conn.execute("SELECT id, position FROM ws_items")
+    }
+    for statement in MIGRATION_V2_STATEMENTS:
+        conn.execute(statement)
+    # The old mixed order is a projection of the input, never a recovered original order.
+    conn.execute("UPDATE sources SET order_origin = 'legacy'")
+    _assign_legacy_positions(conn, "folders", "parent_id", folder_positions)
+    _assign_legacy_positions(conn, "items", "folder_id", item_positions)
+    _assign_workspace_positions(conn, ws_folder_positions, ws_item_positions)
+    # The v2 undo payloads describe type-local positions; they cannot be replayed on v3.
+    conn.execute(
+        "UPDATE audit_log SET undo_json = NULL WHERE undo_json IS NOT NULL AND undone_at IS NULL"
+    )
+    _set_user_version(conn, SCHEMA_VERSION)
+
+
+def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
+    """Record the new schema version; the last step of the migration transaction."""
+    conn.execute(f"PRAGMA user_version = {version}")
+
+
+def _validate_v2_structure(conn: sqlite3.Connection) -> None:
+    """Reject orphans, cross-scope parents and folder cycles before changing anything."""
+    problems = [
+        ("items", "SELECT COUNT(*) FROM items i LEFT JOIN sources s ON i.source_id = s.id "
+         "WHERE s.id IS NULL"),
+        ("items", "SELECT COUNT(*) FROM items i LEFT JOIN resources r ON i.resource_id = r.id "
+         "WHERE r.id IS NULL"),
+        ("folders", "SELECT COUNT(*) FROM folders f LEFT JOIN sources s ON f.source_id = s.id "
+         "WHERE s.id IS NULL"),
+        ("ws_items", "SELECT COUNT(*) FROM ws_items w LEFT JOIN resources r "
+         "ON w.resource_id = r.id WHERE r.id IS NULL"),
+        ("folders-parent", "SELECT COUNT(*) FROM folders f LEFT JOIN folders p "
+         "ON f.parent_id = p.id WHERE f.parent_id <> 0 "
+         "AND (p.id IS NULL OR p.source_id <> f.source_id)"),
+        ("items-folder", "SELECT COUNT(*) FROM items i LEFT JOIN folders f ON i.folder_id = f.id "
+         "WHERE i.folder_id <> 0 AND (f.id IS NULL OR f.source_id <> i.source_id)"),
+        ("ws_folders-parent", "SELECT COUNT(*) FROM ws_folders f LEFT JOIN ws_folders p "
+         "ON f.parent_id = p.id WHERE f.parent_id <> 0 AND p.id IS NULL"),
+        ("ws_items-folder", "SELECT COUNT(*) FROM ws_items w LEFT JOIN ws_folders f "
+         "ON w.folder_id = f.id WHERE w.folder_id <> 0 AND f.id IS NULL"),
+    ]
+    for label, sql in problems:
+        if conn.execute(sql).fetchone()[0]:
+            raise ApiError(500, "invalid_v2_structure", f"第 2 版数据的 {label} 关系无效，不能升级")
+    for (source_id,) in conn.execute("SELECT id FROM sources"):
+        if _has_folder_cycle(conn, source_id):
+            raise ApiError(500, "invalid_v2_structure", "第 2 版目录关系存在循环，不能升级")
+    if _has_ws_folder_cycle(conn):
+        raise ApiError(500, "invalid_v2_structure", "第 2 版工作区目录存在循环，不能升级")
+
+
+def _has_folder_cycle(conn: sqlite3.Connection, source_id: int) -> bool:
+    children: dict[int, list[int]] = {}
+    for folder_id, parent_id in conn.execute(
+        "SELECT id, parent_id FROM folders WHERE source_id = ?", (source_id,)
+    ):
+        children.setdefault(int(parent_id), []).append(int(folder_id))
+    return _cycle_exists(children)
+
+
+def _has_ws_folder_cycle(conn: sqlite3.Connection) -> bool:
+    children: dict[int, list[int]] = {}
+    for folder_id, parent_id in conn.execute("SELECT id, parent_id FROM ws_folders"):
+        children.setdefault(int(parent_id), []).append(int(folder_id))
+    return _cycle_exists(children)
+
+
+def _cycle_exists(children: dict[int, list[int]]) -> bool:
+    visiting: set[int] = set()
+    done: set[int] = set()
+
+    def walk(folder_id: int) -> bool:
+        if folder_id in visiting:
+            return True
+        if folder_id in done:
+            return False
+        visiting.add(folder_id)
+        for child in children.get(folder_id, ()):
+            if walk(child):
+                return True
+        visiting.remove(folder_id)
+        done.add(folder_id)
+        return False
+
+    return any(walk(root) for root in children)
+
+
+def _assign_legacy_positions(
+    conn: sqlite3.Connection,
+    table: str,
+    parent_column: str,
+    old_positions: dict[int, int],
+) -> None:
+    """Bookmarks first, then folders under each parent, per source; one 0-based sequence.
+
+    The two node tables of one source share a parent sequence, so a folder is offset by the
+    number of bookmarks already under that parent in the same source.
+    """
+    other = "folders" if table == "items" else "items"
+    other_parent = "parent_id" if other == "folders" else "folder_id"
+    pairs = {
+        (int(source_id), int(parent_id))
+        for source_id, parent_id in conn.execute(
+            f"SELECT DISTINCT source_id, {parent_column} FROM {table}"
+        )
+    }
+    pairs |= {
+        (int(source_id), int(parent_id))
+        for source_id, parent_id in conn.execute(
+            f"SELECT DISTINCT source_id, {other_parent} FROM {other}"
+        )
+    }
+    for source_id, parent_id in sorted(pairs):
+        ids = sorted(
+            (
+                row[0]
+                for row in conn.execute(
+                    f"SELECT id FROM {table} WHERE source_id = ? AND {parent_column} = ?",
+                    (source_id, parent_id),
+                )
+            ),
+            key=lambda row_id: (old_positions[row_id], row_id),
+        )
+        # Bookmarks always take the leading slots; folders follow them under the same parent.
+        offset = (
+            0
+            if table == "items"
+            else conn.execute(
+                "SELECT COUNT(*) FROM items WHERE source_id = ? AND folder_id = ?",
+                (source_id, parent_id),
+            ).fetchone()[0]
+        )
+        for step, row_id in enumerate(ids):
+            conn.execute(
+                f"UPDATE {table} SET position = ? WHERE id = ?", (offset + step, row_id)
+            )
+
+
+def _assign_workspace_positions(
+    conn: sqlite3.Connection,
+    folder_positions: dict[int, int],
+    item_positions: dict[int, int],
+) -> None:
+    """Resequence workspace nodes under each parent, bookmarks first, in original order."""
+    parents = {row[0] for row in conn.execute("SELECT DISTINCT parent_id FROM ws_folders")}
+    parents |= {row[0] for row in conn.execute("SELECT DISTINCT folder_id FROM ws_items")}
+    for parent_id in sorted(parents, key=lambda value: (value is None, value)):
+        folders = sorted(
+            (
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM ws_folders WHERE parent_id = ?", (parent_id,)
+                )
+            ),
+            key=lambda row_id: (folder_positions[row_id], row_id),
+        )
+        items = sorted(
+            (
+                row[0]
+                for row in conn.execute(
+                    "SELECT id FROM ws_items WHERE folder_id = ?", (parent_id,)
+                ) if row[0] in item_positions
+            ),
+            key=lambda row_id: (item_positions[row_id], row_id),
+        )
+        for position, row_id in enumerate(items + folders):
+            table = "ws_items" if position < len(items) else "ws_folders"
+            conn.execute(f"UPDATE {table} SET position = ? WHERE id = ?", (position, row_id))
 
 
 class Database:
@@ -110,6 +382,11 @@ class Database:
     @property
     def backups_dir(self) -> Path:
         return self.settings.data_dir / "backups"
+
+    @property
+    def fixed_backups_dir(self) -> Path:
+        """Pinned migration backups, kept outside the rotating ``backups_dir``."""
+        return self.settings.data_dir / "backups-migration"
 
     def connect(self) -> sqlite3.Connection:
         conn = sqlite3.connect(self.path, timeout=5.0, isolation_level=None)
@@ -131,6 +408,32 @@ class Database:
             for statement in SCHEMA_STATEMENTS:
                 conn.execute(statement)
             conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+
+    def migrate_v2(self) -> Path:
+        """Upgrade a v2 database in place and return its independent, pinned backup path.
+
+        The whole run holds one ``BEGIN IMMEDIATE`` write lock: the version is re-checked, the
+        backup is taken against that locked (quiescent) state, and the migration commits in the
+        same transaction. No other writer can slip a commit between the backup and the upgrade.
+        A failure rolls back both data and ``user_version``; the backup remains for recovery.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                check_compatible_for_migration(conn)
+                # Fail before spending a backup on a file whose structure cannot upgrade.
+                _validate_v2_structure(conn)
+                backup = create_fixed_backup(self.path, self.fixed_backups_dir)
+                _migrate_v2_in_transaction(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+        return backup
 
     @contextmanager
     def transaction(self) -> Iterator[sqlite3.Connection]:

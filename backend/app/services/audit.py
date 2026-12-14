@@ -9,6 +9,10 @@ from typing import Any
 from app.db import Database
 from app.errors import conflict, not_found
 
+# Workspace write payloads carry this number, so a future format change can be refused
+# instead of replayed against the wrong rows.
+UNDO_VERSION = 1
+
 _NOW = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
 _TOP_SQL = "SELECT MAX(id) FROM audit_log WHERE undo_json IS NOT NULL AND undone_at IS NULL"
 _ENTRY_SQL = """
@@ -118,6 +122,10 @@ def undo(db: Database, audit_id: int) -> UndoResult:
             data = None
         if not isinstance(data, dict):
             raise conflict("undo_unavailable", "这一步操作的撤销数据已损坏")
+        if data.get("version") != UNDO_VERSION:
+            # An entry without a version predates the versioned payloads entirely
+            # (spec §7.3: old records keep readable history, only the stack is sealed).
+            raise conflict("undo_unavailable", "这一步操作的撤销数据版本未知，无法撤销")
         try:
             undoer(conn, data)
         except sqlite3.IntegrityError:
@@ -141,7 +149,9 @@ def _undoer(action: str) -> Undoer | None:
         "ws_folder.create": workspace.undo_create_folder,
         "ws_folder.rename": workspace.undo_rename_folder,
         "ws_folder.move": workspace.undo_move_folder,
+        "ws_folder.update": workspace.undo_update_folder,
         "ws_folder.delete": workspace.undo_delete_folder,
+        "ws_node.move": workspace.undo_move_node,
         "ws_item.copy": workspace.undo_add_items,
         "ws_item.add": workspace.undo_add_items,
         "ws_item.move": workspace.undo_move_items,

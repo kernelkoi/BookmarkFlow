@@ -29,6 +29,9 @@ router = APIRouter()
 ResourceId = Annotated[int, Path(ge=1)]
 """Path parameter of a resource: ids start at 1, so 0 or a negative number is invalid."""
 
+ORIGINAL_URL_MISSING_HEADER = "X-BookmarkFlow-Original-URL-Missing"
+"""On a source export: how many addresses are the resource's current one, not the original."""
+
 
 @router.get("/resources")
 def list_resources(
@@ -96,16 +99,34 @@ def delete_resource(
 
 @router.post("/export/html")
 def export_as_html(db: Annotated[Database, Depends(get_db)], body: ExportIn) -> Response:
-    """Write part of the workspace as bookmark HTML every browser can import."""
-    nodes = export.export_nodes(
-        db, scope=body.scope, folder_id=body.folder_id, item_ids=body.item_ids
-    )
+    """Write part of the workspace, or a read-only source snapshot, as importable bookmark HTML."""
+    missing: int | None = None
+    if body.scope == "source":
+        if body.source_id is None:
+            raise invalid("source_id_required", "来源导出需要在 scope=source 时给出 source_id")
+        nodes, missing = export.export_source_nodes(
+            db,
+            body.source_id,
+            folder_id=body.folder_id,
+            expected_revision=body.expected_revision,
+            allow_incomplete=body.allow_incomplete,
+        )
+    elif body.source_id is not None:
+        # The old scopes never knew a source_id: rejecting it is better than
+        # silently exporting something other than what the caller named.
+        raise invalid(
+            "source_id_requires_source_scope", "旧导出范围只接受工作区数据，不能同时给出 source_id"
+        )
+    else:
+        nodes = export.export_nodes(
+            db, scope=body.scope, folder_id=body.folder_id, item_ids=body.item_ids
+        )
+    headers = {"Content-Disposition": f'attachment; filename="bookmarkflow-{body.scope}.html"'}
+    if missing is not None:
+        # Always sent for a source: zero says every address is the source's own.
+        headers[ORIGINAL_URL_MISSING_HEADER] = str(missing)
     return Response(
-        content=export_html(nodes),
-        media_type="text/html; charset=utf-8",
-        headers={
-            "Content-Disposition": f'attachment; filename="bookmarkflow-{body.scope}.html"'
-        },
+        content=export_html(nodes), media_type="text/html; charset=utf-8", headers=headers
     )
 
 

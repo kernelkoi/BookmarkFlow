@@ -37,6 +37,9 @@ _OPEN_QUOTE_RE = re.compile(r"""=\s*(["'])""")
 _TAG_NAME_RE = re.compile(r"[A-Za-z][A-Za-z0-9]*")
 _ATTR_RE = re.compile(r"""([^\s=/>"']+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]*))""")
 _WS_RE = re.compile(r"\s+")
+# Recognizes the doctype every Netscape bookmark export writes; used to tell an
+# empty export apart from a file that simply has no bookmarks.
+_NETSCAPE_DOCTYPE_RE = re.compile(r"<!doctype\s+netscape-bookmark-file-1\s*>", re.IGNORECASE)
 # Structural tags; any of them ends an <A>/<H3> whose close tag is missing.
 _STRUCTURAL_TAGS = frozenset({"dt", "dl", "/dl", "dd", "hr", "h3", "a"})
 # <A> and <H3> carry a title in their text.
@@ -59,7 +62,8 @@ def decode_bookmark_html(data: bytes) -> str:
 def parse_bookmark_html(data: str | bytes) -> ParsedSource:
     """Parse a bookmark export into root nodes plus a ``reason -> count`` skip table."""
     text = decode_bookmark_html(data) if isinstance(data, bytes) else data
-    parser = _Parser()
+    is_netscape = _NETSCAPE_DOCTYPE_RE.search(text) is not None
+    parser = _Parser(has_netscape_doctype=is_netscape)
     for is_tag, token in _iter_tokens(text):
         parser.feed(is_tag, token)
     parser.close()
@@ -152,12 +156,18 @@ def _added_at(value: str | None) -> str | None:
 
 
 def _title_text(parts: list[str]) -> str:
-    """Element text: unescaped, runs of whitespace folded to one space, trimmed.
+    """Element text as written: entity-decoded, whitespace untouched.
 
-    Browsers keep titles that way, and files that wrap a title over several
-    lines must not gain the indentation of the file.
+    The stored original keeps the input's own runs of spaces and its leading and
+    trailing whitespace; normalization is a display concern only, so re-importing
+    or exporting can never rewrite the original value.
     """
-    return _WS_RE.sub(" ", unescape("".join(parts))).strip()
+    return unescape("".join(parts))
+
+
+def _display_title(text: str) -> str:
+    """``title`` as a list shows it: runs of whitespace folded, trimmed."""
+    return _WS_RE.sub(" ", text).strip()
 
 
 @dataclass
@@ -170,7 +180,7 @@ class _Capture:
 
 
 class _Parser:
-    def __init__(self) -> None:
+    def __init__(self, has_netscape_doctype: bool = False) -> None:
         self.roots: list[ParsedNode] = []
         # One frame per open <DL>; None is the file's top-level list.
         self.stack: list[ParsedFolder | None] = []
@@ -178,6 +188,7 @@ class _Parser:
         self.pending: ParsedFolder | None = None
         self.skipped: dict[str, int] = {}
         self.capture: _Capture | None = None
+        self.has_netscape_doctype = has_netscape_doctype
 
     def feed(self, is_tag: bool, token: str) -> None:
         if not is_tag:
@@ -209,7 +220,9 @@ class _Parser:
         self._finish_capture()
 
     def result(self) -> ParsedSource:
-        return ParsedSource(roots=self.roots, skipped=self.skipped)
+        parsed = ParsedSource(roots=self.roots, skipped=self.skipped)
+        parsed.is_netscape_export = self.has_netscape_doctype
+        return parsed
 
     def _container(self) -> list[ParsedNode]:
         for frame in reversed(self.stack):
@@ -225,7 +238,15 @@ class _Parser:
         text = _title_text(capture.parts)
         added_at = _added_at(capture.attrs.get("add_date"))
         if capture.name == "h3":
-            folder = ParsedFolder(name=text, added_at=added_at)
+            folder = ParsedFolder(
+                name=text,
+                added_at=added_at,
+                # Only the explicit marker is a recognized root role; a folder
+                # that merely has a familiar name is an ordinary folder.
+                root_kind="bookmark_bar"
+                if capture.attrs.get("personal_toolbar_folder", "").lower() == "true"
+                else None,
+            )
             self._container().append(folder)
             self.pending = folder
             return
@@ -233,6 +254,11 @@ class _Parser:
         if href is None:
             count_skip(self.skipped, NO_HREF)
             return
+        # ``href`` is the entity-decoded attribute value as written in the file;
+        # ``url`` is that value stripped of surrounding whitespace. The original
+        # form is preserved on the item, normalization happens later in the writer.
         url = href.strip()
         if normalize_or_skip(url, self.skipped) is not None:
-            self._container().append(ParsedItem(url=url, title=text, added_at=added_at))
+            self._container().append(
+                ParsedItem(url=url, title=text, added_at=added_at, original_url=href)
+            )

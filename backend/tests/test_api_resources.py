@@ -8,6 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from app.db import Database
 from app.services.library import html_parser
 from tests.app_helpers import running_client
 
@@ -143,6 +144,8 @@ def test_the_export_writes_importable_html_and_names_its_scope(client: TestClien
     assert response.headers["content-type"].startswith("text/html")
     disposition = response.headers["content-disposition"]
     assert disposition == 'attachment; filename="bookmarkflow-workspace.html"'
+    # Only a source export reports substituted addresses; the workspace scopes never do.
+    assert "X-BookmarkFlow-Original-URL-Missing" not in response.headers
     reparsed = html_parser.parse_bookmark_html(response.content)
     titles = []
     for node in reparsed.roots:
@@ -160,6 +163,107 @@ def test_the_export_writes_importable_html_and_names_its_scope(client: TestClien
     assert (no_folder.status_code, detail(no_folder)["code"]) == (404, "folder_not_found")
 
 
+def test_source_scope_needs_its_id_and_old_scopes_reject_one(client: TestClient) -> None:
+    no_source = client.post("/api/export/html", json={"scope": "source"})
+    assert (no_source.status_code, detail(no_source)["code"]) == (400, "source_id_required")
+
+    unknown = client.post("/api/export/html", json={"scope": "source", "source_id": 99})
+    assert (unknown.status_code, detail(unknown)["code"]) == (404, "source_not_found")
+
+    # The old scopes never knew a source_id: naming one is refused instead of
+    # silently exporting something other than what the caller asked for.
+    for body in (
+        {"scope": "workspace", "source_id": 1},
+        {"scope": "folder", "folder_id": 1, "source_id": 1},
+        {"scope": "items", "item_ids": [], "source_id": 1},
+    ):
+        rejected = client.post("/api/export/html", json=body)
+        assert (rejected.status_code, detail(rejected)["code"]) == (
+            400,
+            "source_id_requires_source_scope",
+        )
+    # Without a source_id the same requests are unchanged.
+    plain = client.post("/api/export/html", json={"scope": "items", "item_ids": []})
+    assert plain.status_code == 200
+    assert "X-BookmarkFlow-Original-URL-Missing" not in plain.headers
+
+
+def test_legacy_source_export_demands_explicit_degradation(
+    client: TestClient, tmp_path: Path, fixture_bytes
+) -> None:
+    files = [("files", ("chrome_export.html", fixture_bytes("chrome_export.html"), "text/html"))]
+    assert client.post("/api/sources/import-html", files=files).status_code == 200
+    body: dict[str, Any] = {"scope": "source", "source_id": 1}
+    database = Database(tmp_path / "data" / "bookmarkflow.db")
+    conn = database.connect()
+    try:
+        folders = {row["name"]: row["id"] for row in conn.execute("SELECT name, id FROM folders")}
+        resources = {row["url"]: row["id"] for row in conn.execute("SELECT url, id FROM resources")}
+    finally:
+        conn.close()
+
+    # A source imported by this version knows every original address.
+    clean = client.post("/api/export/html", json=body)
+    assert clean.status_code == 200
+    assert clean.headers["content-type"].startswith("text/html")
+    assert clean.headers["content-disposition"] == 'attachment; filename="bookmarkflow-source.html"'
+    assert clean.headers["X-BookmarkFlow-Original-URL-Missing"] == "0"
+    assert sorted(_addresses(clean.content)) == sorted(resources)
+
+    original = "https://example.org/docs"
+    edited_url = "https://example.org/docs-edited"
+    edited = client.patch(f"/api/resources/{resources[original]}", json={"url": edited_url})
+    assert edited.status_code == 200 and edited.json()["url"] == edited_url
+
+    # A v3 legacy row (original address unknown) can only come from the v2 migration,
+    # so this test constructs that state directly instead of migrating a database.
+    # One unknown inside "开发 & 工具", one outside it in "其他书签".
+    conn = database.connect()
+    try:
+        for url in ("https://example.org/search?q=a&b=c", "https://example.net/page"):
+            conn.execute(
+                "UPDATE items SET original_url = NULL WHERE resource_id = ?", (resources[url],)
+            )
+    finally:
+        conn.close()
+
+    folder: dict[str, Any] = {**body, "folder_id": folders["开发 & 工具"]}
+    refused = client.post("/api/export/html", json=folder)
+    assert refused.status_code == 409
+    assert detail(refused)["code"] == "source_fields_unknown"
+    assert detail(refused)["missing_url_count"] == 1  # only the one inside that folder
+
+    # Degrading is a choice: the count says how many addresses are the resource's current one.
+    degraded = client.post("/api/export/html", json={**folder, "allow_incomplete": True})
+    assert degraded.status_code == 200
+    assert degraded.headers["X-BookmarkFlow-Original-URL-Missing"] == "1"
+    addresses = _addresses(degraded.content)
+    assert original in addresses  # the recorded address, not the edited resource address
+    assert edited_url not in addresses
+    assert "https://example.org/search?q=a&b=c" in addresses  # unknown: the resource's current one
+
+    # The whole source counts both constructed unknowns, in any folder.
+    whole = client.post("/api/export/html", json=body)
+    assert whole.status_code == 409
+    assert detail(whole)["missing_url_count"] == 2
+
+    conn = database.connect()
+    try:
+        conn.execute("UPDATE items SET original_url = NULL")
+        total = conn.execute("SELECT COUNT(*) FROM items").fetchone()[0]
+        current = sorted(row[0] for row in conn.execute("SELECT url FROM resources"))
+    finally:
+        conn.close()
+    assert total > 2
+
+    all_refused = client.post("/api/export/html", json=body)
+    assert detail(all_refused)["missing_url_count"] == total
+    all_degraded = client.post("/api/export/html", json={**body, "allow_incomplete": True})
+    assert all_degraded.status_code == 200
+    assert all_degraded.headers["X-BookmarkFlow-Original-URL-Missing"] == str(total)
+    assert sorted(_addresses(all_degraded.content)) == current
+
+
 def _collect_titles(node: Any, out: list[str]) -> None:
     """Everything bookmark-like under ``node``, for comparing an export with its source."""
     if hasattr(node, "url"):
@@ -167,3 +271,19 @@ def _collect_titles(node: Any, out: list[str]) -> None:
         return
     for child in node.children:
         _collect_titles(child, out)
+
+
+def _addresses(content: bytes) -> list[str]:
+    """Every bookmark address in a Netscape document, in document order."""
+    found: list[str] = []
+
+    def walk(node: Any) -> None:
+        if hasattr(node, "url"):
+            found.append(node.url)
+            return
+        for child in node.children:
+            walk(child)
+
+    for root in html_parser.parse_bookmark_html(content).roots:
+        walk(root)
+    return found

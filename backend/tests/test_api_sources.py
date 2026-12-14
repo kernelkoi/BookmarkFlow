@@ -21,6 +21,11 @@ EDGE_DEFAULT = "edge_default.json"
 LOCAL_STATE = "local_state.json"
 CHROME_EXPORT = "chrome_export.html"
 FIREFOX_EXPORT = "firefox_export.html"
+EMPTY_EXPORT = (
+    b'<!DOCTYPE NETSCAPE-Bookmark-file-1>\n'
+    b'<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n'
+    b"<TITLE>Bookmarks</TITLE>\n<H1>Bookmarks</H1>\n<DL><p>\n</DL><p>\n"
+)
 ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 REPORT_COUNTS = (
     "source_id",
@@ -168,7 +173,7 @@ def test_sources_are_listed_with_their_counts(
             "location": str(dirs["chrome"]),
             "profile": "Default",
             "item_count": 7,
-            "folder_count": 6,
+            "folder_count": 7,
         },
         {
             "id": 2,
@@ -177,8 +182,43 @@ def test_sources_are_listed_with_their_counts(
             "location": str(dirs["edge"]),
             "profile": "Default",
             "item_count": 3,
-            "folder_count": 3,
+            "folder_count": 4,
         },
+    ]
+
+
+def test_an_empty_export_needs_confirmation_before_it_replaces_a_source(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = upload(fixture_bytes, CHROME_EXPORT)
+    assert client.post("/api/sources/import-html", files=files).status_code == 200
+    empty = [("files", (CHROME_EXPORT, EMPTY_EXPORT, "text/html"))]
+
+    response = client.post("/api/sources/import-html", files=empty)
+    assert response.status_code == 409
+    assert detail(response)["code"] == "empty_replace_requires_confirmation"
+    assert client.get("/api/sources/1/tree").json() != []
+
+    response = client.post(
+        "/api/sources/import-html", files=empty, data={"allow_empty_replace": "true"}
+    )
+    assert response.status_code == 200
+    assert counts(response.json()["reports"][0])[5] == 0
+    assert client.get("/api/sources/1/tree").json() == []
+
+
+def test_scan_accepts_the_allow_empty_replace_flag(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    targets = [{"kind": "chrome", "profile": "Default"}]
+    response = client.post(
+        "/api/sources/scan",
+        json={"targets": targets, "allow_empty_replace": True},
+    )
+    assert response.status_code == 200
+    assert [counts(report)[:2] for report in response.json()["reports"]] == [
+        (1, "chrome")
     ]
 
 
@@ -240,8 +280,8 @@ def test_scan_imports_the_asked_profiles(
     assert response.status_code == 200
     reports = response.json()["reports"]
     assert [counts(report) for report in reports] == [
-        (1, "chrome", "Chrome · 个人资料 1", False, 6, 7, 6, 0, {"unsupported_scheme": 1}),
-        (2, "edge", "Edge · Default", False, 3, 3, 2, 1, {}),
+        (1, "chrome", "Chrome · 个人资料 1", False, 7, 7, 6, 0, {"unsupported_scheme": 1}),
+        (2, "edge", "Edge · Default", False, 4, 3, 2, 1, {}),
     ]
     assert [source["id"] for source in client.get("/api/sources").json()] == [1, 2]
 
@@ -286,6 +326,7 @@ def test_tree_is_nested_in_stored_order_with_counts(
     assert shape(tree) == [
         ("书签栏", 0, 2, 5, [("开发", 0, 2, 3, [("参考", 0, 1, 1, [])])]),
         ("其他书签", 1, 1, 2, [("开发", 0, 1, 1, []), ("空目录", 1, 0, 0, [])]),
+        ("移动设备书签", 2, 0, 0, []),
     ]
     nodes = walk(tree)
     assert {frozenset(node) for node in nodes} == {
@@ -330,3 +371,105 @@ def test_removing_a_source_twice_is_404_the_second_time(
     response = client.delete("/api/sources/1")
     assert response.status_code == 404
     assert detail(response)["code"] == "source_not_found"
+
+
+# ------------------------------------------------------------------------ children
+
+MIXED_HTML = b"""<!DOCTYPE NETSCAPE-Bookmark-file-1>
+<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">
+<TITLE>Bookmarks</TITLE>
+<H1>Bookmarks</H1>
+<DL><p>
+    <DT><A HREF="https://alpha.example/" ADD_DATE="1700000001">Alpha</A>
+    <DT><H3 ADD_DATE="1700000002">Middleware</H3>
+    <DL><p>
+    </DL><p>
+    <DT><A HREF="https://beta.example/" ADD_DATE="1700000003">Beta</A>
+</DL><p>
+"""
+CHILDREN_KEYS = {
+    "ref",
+    "parent_id",
+    "position",
+    "title",
+    "resource_id",
+    "original_title",
+    "original_url",
+    "url",
+    "added_at",
+    "root_kind",
+}
+
+
+def import_mixed(client: TestClient) -> None:
+    files = [("files", ("mixed.html", MIXED_HTML, "text/html"))]
+    assert client.post("/api/sources/import-html", files=files).status_code == 200
+
+
+def test_children_lists_mixed_nodes_with_fidelity_and_revision(client: TestClient) -> None:
+    import_mixed(client)
+    response = client.get("/api/sources/1/children")
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["total"], body["limit"], body["offset"]) == (3, 50, 0)
+    assert (body["order_fidelity"], body["revision"]) == ("original", 1)
+    assert all(set(row) == CHILDREN_KEYS for row in body["items"])
+    assert [(row["ref"], row["position"], row["title"]) for row in body["items"]] == [
+        ({"kind": "bookmark", "id": 1}, 0, "Alpha"),
+        ({"kind": "folder", "id": 1}, 1, "Middleware"),
+        ({"kind": "bookmark", "id": 2}, 2, "Beta"),
+    ]
+    alpha, folder, _beta = body["items"]
+    assert (alpha["resource_id"], alpha["original_title"], alpha["original_url"]) == (
+        1,
+        "Alpha",
+        "https://alpha.example/",
+    )
+    assert (alpha["url"], alpha["added_at"]) == (
+        "https://alpha.example/",
+        "2023-11-14T22:13:21Z",
+    )
+    assert (folder["resource_id"], folder["original_title"], folder["url"]) == (None, None, None)
+    assert folder["root_kind"] is None
+
+    # The filter runs over the mixed list; positions stay the stored mixed positions.
+    filtered = client.get("/api/sources/1/children", params={"q": "beta"}).json()
+    assert (
+        filtered["total"],
+        [(row["ref"]["kind"], row["ref"]["id"]) for row in filtered["items"]],
+    ) == (1, [("bookmark", 2)])
+    page = client.get("/api/sources/1/children", params={"limit": 1, "offset": 1}).json()
+    assert [(row["ref"]["kind"], row["ref"]["id"]) for row in page["items"]] == [("folder", 1)]
+
+
+def test_children_rejects_wrong_scopes_and_stale_snapshots(
+    client: TestClient, fixture_bytes: FixtureBytes
+) -> None:
+    files = upload(fixture_bytes, CHROME_EXPORT, FIREFOX_EXPORT)
+    assert client.post("/api/sources/import-html", files=files).status_code == 200
+    chrome_folders = walk(client.get("/api/sources/1/tree").json())
+    firefox_folders = walk(client.get("/api/sources/2/tree").json())
+    foreign = firefox_folders[0]["id"]
+    assert foreign not in {node["id"] for node in chrome_folders}
+
+    unknown_source = client.get("/api/sources/99/children")
+    assert (unknown_source.status_code, detail(unknown_source)["code"]) == (
+        404,
+        "source_not_found",
+    )
+    foreign_parent = client.get("/api/sources/1/children", params={"parent_id": foreign})
+    assert (foreign_parent.status_code, detail(foreign_parent)["code"]) == (
+        404,
+        "node_not_found",
+    )
+    missing_parent = client.get("/api/sources/1/children", params={"parent_id": 999})
+    assert (missing_parent.status_code, detail(missing_parent)["code"]) == (
+        404,
+        "node_not_found",
+    )
+
+    assert client.post("/api/sources/import-html", files=[files[0]]).status_code == 200
+    stale = client.get("/api/sources/1/children", params={"expected_revision": 1})
+    assert (stale.status_code, detail(stale)["code"]) == (409, "source_snapshot_changed")
+    current = client.get("/api/sources/1/children", params={"expected_revision": 2})
+    assert current.status_code == 200 and current.json()["revision"] == 2

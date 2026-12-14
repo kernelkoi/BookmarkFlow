@@ -26,12 +26,25 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         "--port", type=int, default=settings.port, help="监听端口，默认 %(default)s"
     )
     parser.add_argument("--reload", action="store_true", help="代码改动后自动重启（开发时使用）")
+    parser.add_argument(
+        "--migrate-v2",
+        action="store_true",
+        help="只把第 2 版数据库升级到第 3 版（先制作固定备份），完成后退出、不启动服务",
+    )
     return parser.parse_args(argv)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     db: Database = app.state.db
+    if args.migrate_v2:
+        try:
+            backup = db.migrate_v2()
+        except (ApiError, sqlite3.DatabaseError) as exc:
+            print(startup_failure(db, exc), file=sys.stderr)
+            return 1
+        print(f"数据库已升级到第 3 版。升级前备份：{backup}")
+        return 0
     try:
         db.init_schema()
     except (ApiError, sqlite3.DatabaseError) as exc:
@@ -50,12 +63,21 @@ def main(argv: Sequence[str] | None = None) -> int:
 def startup_failure(db: Database, exc: Exception) -> str:
     """What to print when the database cannot be opened: the cause, the file and a way out."""
     reason = exc.message if isinstance(exc, ApiError) else str(exc)
+    if isinstance(exc, ApiError) and exc.code == "migration_required":
+        hint = (
+            "处理办法：先运行 python -m app --migrate-v2 完成数据库升级"
+            "（会先制作固定备份），然后再正常启动。"
+        )
+    else:
+        hint = (
+            "处理办法：把它移到别处后重新启动（会新建一个空库）；"
+            f"要找回数据，用 {db.backups_dir} 目录里的备份文件替换它。"
+        )
     return (
         "BookmarkFlow 启动失败：数据库无法打开。\n"
         f"原因：{reason}\n"
         f"数据库文件：{db.path}\n"
-        "处理办法：把它移到别处后重新启动（会新建一个空库）；"
-        f"要找回数据，用 {db.backups_dir} 目录里的备份文件替换它。"
+        f"{hint}"
     )
 
 

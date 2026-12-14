@@ -9,8 +9,9 @@ import pytest
 
 from app.db import Database
 from app.errors import ApiError
-from app.services.audit import list_history
+from app.services.audit import list_history, record, undo
 from app.services.backup import list_backups
+from app.services.library.ordered_nodes import NodeRef
 from app.services.library.resources import create_resource
 from app.services.library.sources import (
     collect_source_nodes,
@@ -23,12 +24,14 @@ from app.services.library.workspace import (
     CopyResult,
     MoveResult,
     RemoveResult,
+    StructureCopyResult,
     WsFolder,
     WsFolderNode,
     WsItemRow,
     add_item,
     copy_resources,
     copy_source_folder,
+    copy_source_structure,
     create_folder,
     delete_folder,
     get_folder,
@@ -36,6 +39,7 @@ from app.services.library.workspace import (
     list_items,
     move_folder,
     move_items,
+    move_node,
     remove_items,
     rename_folder,
 )
@@ -103,14 +107,33 @@ def shape(nodes: list[WsFolderNode]) -> list[tuple]:
     ]
 
 
+def mixed_rows(db: Database, parent_id: int) -> list[tuple[str, int, int]]:
+    """Folders and items under one parent as ``(kind, id, position)`` in stored order."""
+    sql = """
+    SELECT kind, id, position FROM (
+        SELECT 'bookmark' AS kind, id, position FROM ws_items WHERE folder_id = ?
+        UNION ALL
+        SELECT 'folder' AS kind, id, position FROM ws_folders WHERE parent_id = ?
+    ) ORDER BY position, kind, id
+    """
+    return [
+        (kind, node_id, position)
+        for kind, node_id, position in rows(db, sql, (parent_id, parent_id))
+    ]
+
+
+def mixed_order(db: Database, parent_id: int = 0) -> list[tuple[str, int]]:
+    return [(kind, node_id) for kind, node_id, _ in mixed_rows(db, parent_id)]
+
+
 def assert_contiguous(db: Database) -> None:
-    """Items and subfolders of every workspace folder are numbered 0, 1, 2, ..."""
-    for table, parent in (("ws_items", "folder_id"), ("ws_folders", "parent_id")):
-        sql = f"SELECT {parent}, position FROM {table} ORDER BY {parent}, position, id"
-        seen: dict[int, list[int]] = {}
-        for parent_id, position in rows(db, sql):
-            seen.setdefault(parent_id, []).append(position)
-        assert all(numbered == list(range(len(numbered))) for numbered in seen.values())
+    """Folders and items of every parent share one continuous 0, 1, 2, ... sequence."""
+    parents = {0}
+    parents |= {row[0] for row in rows(db, "SELECT DISTINCT folder_id FROM ws_items")}
+    parents |= {row[0] for row in rows(db, "SELECT DISTINCT parent_id FROM ws_folders")}
+    for parent_id in parents:
+        positions = [position for _, _, position in mixed_rows(db, parent_id)]
+        assert positions == list(range(len(positions))), parent_id
 
 
 def root_order(db: Database) -> str:
@@ -138,7 +161,12 @@ def test_create_folder_appends_to_its_parent_and_records_the_audit(make_db):
     assert [entry.id for entry in history] == [3, 2, 1]
     assert [entry.label for entry in history] == ["新建目录 工具", "新建目录 前端", "新建目录 开发"]
     assert all(entry.action == "ws_folder.create" and entry.undoable for entry in history)
-    assert audit_rows(db)[0] == ("ws_folder.create", "新建目录 开发", '{"folder_id": 1}', None)
+    assert audit_rows(db)[0] == (
+        "ws_folder.create",
+        "新建目录 开发",
+        '{"version": 1, "folder_id": 1}',
+        None,
+    )
     assert dev_audit == 1
     assert_contiguous(db)
 
@@ -185,11 +213,11 @@ def test_rename_folder_records_the_previous_name(make_db):
     assert front == WsFolder(id=1, parent_id=0, name="前端", position=0)
     assert get_folder(db, dev.id) == front
     assert audit_rows(db) == [
-        ("ws_folder.create", "新建目录 开发", '{"folder_id": 1}', None),
+        ("ws_folder.create", "新建目录 开发", '{"version": 1, "folder_id": 1}', None),
         (
             "ws_folder.rename",
             "目录改名 开发 → 前端",
-            '{"folder_id": 1, "prev_name": "开发"}',
+            '{"version": 1, "folder_id": 1, "prev_name": "开发"}',
             None,
         ),
     ]
@@ -255,7 +283,7 @@ def test_move_folder_inside_its_parent_takes_the_final_index(make_db):
     assert audit_rows(db)[4] == (
         "ws_folder.move",
         "移动目录 B",
-        '{"folder_id": 2, "prev_parent_id": 0, "prev_position": 1}',
+        '{"version": 1, "folder_id": 2, "prev_parent_id": 0, "prev_position": 1}',
         None,
     )
     assert audit_id == 5
@@ -273,7 +301,7 @@ def test_move_folder_to_another_parent_appends_or_inserts(make_db):
     assert last[:3] == (
         "ws_folder.move",
         "移动目录 C",
-        f'{{"folder_id": {c.id}, "prev_parent_id": 0, "prev_position": 2}}',
+        f'{{"version": 1, "folder_id": {c.id}, "prev_parent_id": 0, "prev_position": 2}}',
     )
     assert audit_id == 5
     assert shape(get_workspace_tree(db)) == [
@@ -389,10 +417,25 @@ def test_add_item_takes_the_earliest_source_time_and_lists_its_sources(make_db, 
     with api_error(404, "folder_not_found"):
         add_item(db, example, 999)
     assert audit_rows(db)[2:] == [
-        ("ws_item.add", "复制 1 条到工作区", '{"item_ids": [1], "folder_ids": []}', None),
-        ("ws_item.add", "复制 1 条到工作区", '{"item_ids": [2], "folder_ids": []}', None),
-        ("ws_folder.create", "新建目录 开发", '{"folder_id": 1}', None),
-        ("ws_item.add", "复制 1 条到工作区/开发", '{"item_ids": [3], "folder_ids": []}', None),
+        (
+            "ws_item.add",
+            "复制 1 条到工作区",
+            '{"version": 1, "item_ids": [1], "folder_ids": []}',
+            None,
+        ),
+        (
+            "ws_item.add",
+            "复制 1 条到工作区",
+            '{"version": 1, "item_ids": [2], "folder_ids": []}',
+            None,
+        ),
+        ("ws_folder.create", "新建目录 开发", '{"version": 1, "folder_id": 1}', None),
+        (
+            "ws_item.add",
+            "复制 1 条到工作区/开发",
+            '{"version": 1, "item_ids": [3], "folder_ids": []}',
+            None,
+        ),
     ]
     assert audit_id == 3
     assert_contiguous(db)
@@ -424,7 +467,7 @@ def test_copy_resources_dedupes_skips_and_fails_as_a_whole(make_db, fixture_byte
     assert (action, label, json.loads(undo_json)) == (
         "ws_item.copy",
         "复制 2 条到工作区",
-        {"item_ids": [2, 3], "folder_ids": []},
+        {"version": 1, "item_ids": [2, 3], "folder_ids": []},
     )
     before = rows(db, "SELECT * FROM ws_items ORDER BY id")
     with api_error(404, "resource_not_found"):
@@ -458,14 +501,14 @@ def test_copy_source_folder_builds_folders_and_reuses_them(make_db, fixture_byte
     assert audit_rows(db)[1] == (
         "ws_item.copy",
         "从来源 chrome_export.html 复制 4 条到工作区",
-        '{"item_ids": [1, 2, 3, 4], "folder_ids": [1, 2, 3]}',
+        '{"version": 1, "item_ids": [1, 2, 3, 4], "folder_ids": [1, 2, 3]}',
         None,
     )
     # Again: every item is there already and no second set of folders appears.
     second = copy_source_folder(db, source_id)
     assert (second.added, second.skipped_existing) == ([], 4)
     assert len(audit_rows(db)) == 2
-    # ``folder_id`` names the folder whose content is copied, items first.
+    # ``folder_id`` names the folder whose content is copied, in stored mixed order.
     bar, sub = (
         rows(db, "SELECT id FROM folders WHERE source_id = ? AND name = ?", (source_id, name))[0][0]
         for name in ("书签栏", "开发 & 工具")
@@ -487,7 +530,7 @@ def test_copy_source_folder_builds_folders_and_reuses_them(make_db, fixture_byte
     assert audit_rows(db)[-1] == (
         "ws_item.copy",
         "从来源 chrome_export.html 复制 3 条到工作区/备份",
-        '{"item_ids": [5, 6, 7], "folder_ids": [5]}',
+        '{"version": 1, "item_ids": [5, 6, 7], "folder_ids": [5]}',
         None,
     )
     with api_error(404, "source_not_found"):
@@ -522,7 +565,7 @@ def test_copy_source_folder_keeps_empty_folders_and_lands_in_a_folder(make_db):
     assert audit_rows(db)[-1] == (
         "ws_item.copy",
         "从来源 seed.html 复制 1 条到工作区/开发",
-        '{"item_ids": [1], "folder_ids": [2, 3, 4]}',
+        '{"version": 1, "item_ids": [1], "folder_ids": [2, 3, 4]}',
         None,
     )
     again = copy_source_folder(db, source_id, None, target.id)
@@ -572,8 +615,9 @@ def test_move_items_merges_and_moves_back_to_the_root(make_db):
     assert len(audit_rows(db)) == count
     # Back to the workspace root, loose next to B.
     back = move_items(db, [i5.item_id], 0)
+    # Root positions are mixed with the two folders created there.
     assert [(row.item_id, row.folder_id, row.position) for row in back.moved] == [
-        (i5.item_id, 0, 1)
+        (i5.item_id, 0, 3)
     ]
     assert item_ids(db, 0) == [loose.item_id, i5.item_id]
     assert item_ids(db, x.id) == [in_x.item_id, i4.item_id]
@@ -616,7 +660,9 @@ def test_remove_items_collects_orphans_and_backs_up_first(make_db):
     assert (action, label) == ("ws_item.remove", "移出工作区 2 条")
     data = json.loads(undo_json)
     assert [item["id"] for item in data["items"]] == [keep, gone]
-    assert sorted(data["items"][0]) == ["added_at", "folder_id", "id", "position", "resource_id"]
+    assert sorted(data["items"][0]) == [
+        "added_at", "folder_id", "id", "original_title", "original_url", "position", "resource_id"
+    ]
     assert [resource["id"] for resource in data["resources"]] == [own]
     # Nothing left to remove: no backup and no entry.
     again = remove_items(db, [gone, 999])
@@ -743,3 +789,333 @@ def test_workspace_items_survive_reimporting_their_source(make_db, fixture_bytes
         ("书签栏", 0, 1, 3, [("开发 & 工具", 0, 2, 2, [])]),
         ("其他书签", 1, 1, 1, []),
     ]
+
+
+# ---------------------------------------------------------------- exact copies
+
+
+def test_exact_copy_preserves_both_same_named_folders_and_duplicate_nodes(make_db):
+    db = make_db()
+    source_id = seed(
+        db,
+        ParsedFolder(
+            "同名",
+            [
+                ParsedItem("https://example.com/a", "A", "2020-01-01T00:00:00Z"),
+                ParsedItem("https://example.com/a", "A again", "2020-01-02T00:00:00Z"),
+            ],
+        ),
+        ParsedFolder("同名", [ParsedItem("https://example.com/b", "B", "2020-01-03T00:00:00Z")]),
+        ParsedFolder("空目录"),
+        ParsedFolder("X", [ParsedItem("https://example.com/c", "C", "2020-01-04T00:00:00Z")]),
+    )
+    result = copy_source_structure(db, source_id, None, 0, expected_revision=1)
+    assert isinstance(result, StructureCopyResult)
+    assert isinstance(result.audit_id, int)
+    # Both same-named folders and the empty one keep a place of their own.
+    assert len(result.folder_ids) == 4
+    assert [kind for kind, _, _ in mixed_rows(db, 0)] == ["folder"] * 4
+    folders = rows(db, "SELECT id, name FROM ws_folders ORDER BY id")
+    assert [name for _, name in folders].count("同名") == 2
+    first, second = (folder_id for folder_id, name in folders if name == "同名")
+    assert first != second
+    # The same bookmark appears twice in one folder: same resource, distinct nodes.
+    duplicate = rows(
+        db, "SELECT id, resource_id FROM ws_items WHERE folder_id = ? ORDER BY id", (first,)
+    )
+    assert [row[1] for row in duplicate] == [rid(db, "https://example.com/a")] * 2
+    assert duplicate[0][0] != duplicate[1][0]
+    # A copied empty folder is part of the answer even though it holds nothing.
+    empty = next(folder_id for folder_id, name in folders if name == "空目录")
+    assert empty in result.folder_ids and item_ids(db, empty) == []
+    # Ordinary ADD keeps its duplicate rule even where a faithful copy may repeat.
+    with api_error(409, "already_in_folder"):
+        add_item(db, rid(db, "https://example.com/a"), first)
+    # A folder reference copies that folder itself plus its contents, same name allowed.
+    source_x = rows(db, "SELECT id FROM folders WHERE source_id = ? AND name = 'X'", (source_id,))
+    folder_copy = copy_source_structure(
+        db, source_id, NodeRef("folder", source_x[0][0]), 0, expected_revision=1
+    )
+    (copied_x,) = folder_copy.folder_ids
+    assert rows(db, "SELECT name FROM ws_folders WHERE id = ?", (copied_x,)) == [("X",)]
+    copied_resources = rows(
+        db, "SELECT resource_id FROM ws_items WHERE folder_id = ?", (copied_x,)
+    )
+    assert [row[0] for row in copied_resources] == [rid(db, "https://example.com/c")]
+    # A bookmark reference copies one occurrence, duplicates included.
+    source_c = rows(
+        db,
+        "SELECT id FROM items WHERE source_id = ? AND resource_id = ?",
+        (source_id, rid(db, "https://example.com/c")),
+    )
+    one = copy_source_structure(
+        db, source_id, NodeRef("bookmark", source_c[0][0]), copied_x, expected_revision=1
+    )
+    assert (len(one.added), one.folder_ids) == (1, [])
+    assert rows(db, "SELECT COUNT(*) FROM ws_items WHERE folder_id = ?", (copied_x,)) == [(2,)]
+    # Merge copy refuses to guess between two same-named target folders, adding nothing.
+    before = (
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        len(audit_rows(db)),
+    )
+    with api_error(409, "folder_conflict"):
+        copy_source_folder(db, source_id)
+    assert (
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        len(audit_rows(db)),
+    ) == before
+    assert_contiguous(db)
+
+
+def test_anchor_moves_first_last_and_rejects_stale_or_cyclic_target(make_db):
+    db = make_db()
+    seed(
+        db,
+        *(ParsedItem(f"https://example.com/{name}", name.upper()) for name in "abc"),
+    )
+    f1, _ = create_folder(db, "F1")
+    f2, _ = create_folder(db, "F2")
+    a, _ = add_item(db, rid(db, "https://example.com/a"))
+    b, _ = add_item(db, rid(db, "https://example.com/b"))
+    c, _ = add_item(db, rid(db, "https://example.com/c"))
+    assert mixed_order(db) == [
+        ("folder", f1.id),
+        ("folder", f2.id),
+        ("bookmark", a.item_id),
+        ("bookmark", b.item_id),
+        ("bookmark", c.item_id),
+    ]
+    # To the front, before the first node.
+    assert move_node(
+        db,
+        NodeRef("bookmark", c.item_id),
+        destination="before",
+        anchor=NodeRef("folder", f1.id),
+        expected_parent_id=0,
+        target_parent_id=0,
+    ) is not None
+    assert mixed_order(db) == [
+        ("bookmark", c.item_id),
+        ("folder", f1.id),
+        ("folder", f2.id),
+        ("bookmark", a.item_id),
+        ("bookmark", b.item_id),
+    ]
+    # To the end, after the last node.
+    move_node(
+        db,
+        NodeRef("bookmark", c.item_id),
+        destination="after",
+        anchor=NodeRef("bookmark", b.item_id),
+        expected_parent_id=0,
+        target_parent_id=0,
+    )
+    assert mixed_order(db)[-1] == ("bookmark", c.item_id)
+    # Into a folder, then back to the root's end.
+    move_node(
+        db,
+        NodeRef("bookmark", b.item_id),
+        destination="inside",
+        anchor=NodeRef("folder", f2.id),
+        expected_parent_id=0,
+        target_parent_id=f2.id,
+    )
+    assert mixed_order(db, f2.id) == [("bookmark", b.item_id)]
+    assert ("bookmark", b.item_id) not in mixed_order(db)
+    # An anchor-less ``inside`` is only the virtual root's form.
+    with api_error(400, "invalid_anchor"):
+        move_node(
+            db,
+            NodeRef("bookmark", b.item_id),
+            destination="inside",
+            anchor=None,
+            expected_parent_id=f2.id,
+            target_parent_id=f2.id,
+        )
+    move_node(
+        db,
+        NodeRef("bookmark", b.item_id),
+        destination="inside",
+        anchor=None,
+        expected_parent_id=f2.id,
+        target_parent_id=0,
+    )
+    assert mixed_order(db)[-1] == ("bookmark", b.item_id)
+    # The chosen node must still be where the request thought it was.
+    with api_error(409, "workspace_order_changed"):
+        move_node(
+            db,
+            NodeRef("bookmark", b.item_id),
+            destination="before",
+            anchor=NodeRef("folder", f1.id),
+            expected_parent_id=f2.id,
+            target_parent_id=0,
+        )
+    # The anchor must belong to the target folder.
+    child, _ = create_folder(db, "子", f1.id)
+    with api_error(409, "workspace_order_changed"):
+        move_node(
+            db,
+            NodeRef("bookmark", b.item_id),
+            destination="before",
+            anchor=NodeRef("folder", child.id),
+            expected_parent_id=0,
+            target_parent_id=0,
+        )
+    # A folder may not go into its own subtree; nothing changes on refusal.
+    folders_before = rows(db, "SELECT id, parent_id, position FROM ws_folders ORDER BY id")
+    with api_error(409, "workspace_cycle"):
+        move_node(
+            db,
+            NodeRef("folder", f1.id),
+            destination="inside",
+            anchor=NodeRef("folder", child.id),
+            expected_parent_id=0,
+            target_parent_id=child.id,
+        )
+    assert rows(db, "SELECT id, parent_id, position FROM ws_folders ORDER BY id") == folders_before
+    # A move that changes nothing visible records nothing.
+    root = mixed_order(db)
+    last, before_last = root[-1], root[-2]
+    assert (
+        move_node(
+            db,
+            NodeRef(last[0], last[1]),
+            destination="after",
+            anchor=NodeRef(before_last[0], before_last[1]),
+            expected_parent_id=0,
+            target_parent_id=0,
+        )
+        is None
+    )
+    assert mixed_order(db) == root
+    assert_contiguous(db)
+
+
+def test_mixed_sequence_survives_every_write_path(make_db, fixture_bytes):
+    db = make_db()
+    source_id = import_html(db, fixture_bytes, CHROME_EXPORT)
+    dev, _ = create_folder(db, "开发")
+    archive, _ = create_folder(db, "归档")
+    copy_source_folder(db, source_id, None, dev.id)
+    loose, _ = add_item(db, rid(db, DOCS))
+    move_items(db, [loose.item_id], archive.id)
+    assert_contiguous(db)
+    move_folder(db, dev.id, archive.id, 0)
+    assert_contiguous(db)
+    remove_items(db, [loose.item_id])
+    assert_contiguous(db)
+    copy_source_structure(db, source_id, None, archive.id, expected_revision=1)
+    assert_contiguous(db)
+    delete_folder(db, archive.id)
+    assert_contiguous(db)
+
+
+def test_copy_with_stale_source_revision_does_not_add_any_workspace_rows(make_db):
+    db = make_db()
+    source_id = seed(db, ParsedFolder("目录", [ParsedItem("https://example.com/a", "A")]))
+    before = (
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        len(audit_rows(db)),
+    )
+    with api_error(409, "source_snapshot_changed"):
+        copy_source_structure(db, source_id, None, 0, expected_revision=2)
+    assert (
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        len(audit_rows(db)),
+    ) == before
+    # A migrated legacy source has no revision, so no expected number can match it.
+    with db.transaction() as conn:
+        conn.execute("UPDATE sources SET revision = NULL WHERE id = ?", (source_id,))
+    with api_error(409, "source_snapshot_changed"):
+        copy_source_structure(db, source_id, None, 0, expected_revision=1)
+    assert (
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+    ) == before[:2]
+
+
+def test_exact_copy_validates_names_and_titles_atomically(make_db):
+    """A faithful copy applies the folder create/rename name rules before writing."""
+    long_name = "x" * 201
+    cases = [
+        ((ParsedFolder("Ok"), ParsedFolder("")), "empty folder name"),
+        ((ParsedFolder("Ok"), ParsedFolder(long_name)), "overlong folder name"),
+        ((ParsedItem("https://example.com/a", ""),), "empty bookmark title"),
+        ((ParsedItem("https://example.com/a", long_name),), "overlong bookmark title"),
+    ]
+    for roots, description in cases:
+        db = make_db()
+        source_id = seed(db, *roots)
+        before = (
+            rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+            rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        )
+        with api_error(422, "invalid_name"):
+            copy_source_structure(db, source_id, None, 0, expected_revision=1)
+        assert (
+            rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+            rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        ) == before, description
+        assert len(audit_rows(db)) == 1, description  # only the source import
+    # A folder reference validates its own name too.
+    db = make_db()
+    source_id = seed(db, ParsedFolder(""))
+    (source_folder,) = rows(db, "SELECT id FROM folders WHERE source_id = ?", (source_id,))[0]
+    with api_error(422, "invalid_name"):
+        copy_source_structure(
+            db, source_id, NodeRef("folder", source_folder), 0, expected_revision=1
+        )
+    assert rows(db, "SELECT COUNT(*) FROM ws_folders") == [(0,)]
+
+
+def test_merge_copy_refuses_same_named_source_siblings_before_writing(make_db):
+    db = make_db()
+    source_id = seed(
+        db,
+        ParsedFolder("同名", [ParsedItem("https://example.com/a", "A")]),
+        ParsedFolder("同名", [ParsedItem("https://example.com/b", "B")]),
+    )
+    before = (
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        len(audit_rows(db)),
+    )
+    # The target folder is empty, so the first sibling would have been created and
+    # the second merged into it without saying so.
+    with api_error(409, "folder_conflict"):
+        copy_source_folder(db, source_id)
+    assert (
+        rows(db, "SELECT * FROM ws_folders ORDER BY id"),
+        rows(db, "SELECT * FROM ws_items ORDER BY id"),
+        len(audit_rows(db)),
+    ) == before
+
+
+def test_undo_delete_folder_refuses_a_reused_id(make_db):
+    """Rebuilding a deleted folder under an id another row took is a clear conflict."""
+    db = make_db()
+    keep, _ = create_folder(db, "占用中的目录")
+    payload = {
+        "version": 1,
+        "folders": [
+            {
+                "id": keep.id,
+                "parent_id": 0,
+                "name": "已删除",
+                "position": 0,
+                "created_at": "2020-01-01T00:00:00Z",
+            }
+        ],
+        "items": [],
+        "resources": [],
+    }
+    with db.transaction() as conn:
+        audit_id = record(conn, action="ws_folder.delete", label="删除目录 已删除", undo=payload)
+    with api_error(409, "undo_blocked"):
+        undo(db, audit_id)
+    assert rows(db, "SELECT id, name FROM ws_folders ORDER BY id") == [(keep.id, "占用中的目录")]

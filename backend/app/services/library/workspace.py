@@ -1,21 +1,23 @@
 """Workspace: the user's own folder tree of items that refer to resources.
 
 Organizing only ever touches ``ws_folders`` and ``ws_items``: the source mirrors
-stay as they are. Every write runs in one transaction, leaves the positions
-inside each affected folder contiguous (0, 1, 2, ...) and appends one audit entry
-carrying what is needed to undo it. ``folder_id`` 0 is the workspace root, where
-the unsorted items live.
+stay as they are. Every write runs in one transaction, leaves the positions of the
+folders and items under each affected parent as one continuous mixed sequence
+(0, 1, 2, ...) and appends one audit entry carrying what is needed to undo it.
+``folder_id`` 0 is the workspace root, where the unsorted items live.
 """
 
 import sqlite3
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Literal
 
 from app.db import Database
-from app.errors import ApiError, conflict, not_found
-from app.services.audit import record
+from app.errors import ApiError, conflict, invalid, not_found
+from app.services.audit import UNDO_VERSION, record
 from app.services.backup import create_backup
+from app.services.library import ordered_nodes
+from app.services.library.ordered_nodes import NodeRef, NodeScope
 from app.services.library.resources import (
     Resource,
     display_title_of,
@@ -33,7 +35,6 @@ from app.services.library.types import (
     clamp_page,
     split_terms,
 )
-from app.services.library.urls import normalize_url
 
 MAX_NAME_LENGTH = 200
 WORKSPACE_NAME = "工作区"
@@ -43,10 +44,26 @@ _ITEM_SELECT = """
 SELECT w.id AS item_id, w.folder_id, w.resource_id, r.url, r.title, w.added_at, w.position
 FROM ws_items w JOIN resources r ON r.id = w.resource_id
 """
-# Parameters: parent_id, name, parent_id. A new folder goes to the end of its parent.
+# One page of legacy item rows. ``position`` is the item's index among the items of its
+# folder (folders do not count), ranked before the keyword filter and the page.
+# ``{cte_where}`` binds the folder inside the CTE when one is given, so the rank uses the
+# folder/position index; the whole-workspace page leaves it empty.
+_ITEM_PAGE = """
+WITH ranked AS MATERIALIZED (
+    SELECT w.id AS item_id, w.folder_id, w.resource_id, w.added_at,
+           ROW_NUMBER() OVER (PARTITION BY w.folder_id ORDER BY w.position, w.id) - 1
+               AS position
+    FROM ws_items w{cte_where}
+)
+SELECT w.item_id, w.folder_id, w.resource_id, r.url, r.title, w.added_at, w.position
+FROM ranked w JOIN resources r ON r.id = w.resource_id
+"""
+# Parameters: parent_id, name, parent_id, parent_id. A new folder goes to the end of the
+# mixed sequence of its parent: folders and bookmarks share one 0..n-1 ordering.
 _INSERT_FOLDER_SQL = f"""
 INSERT INTO ws_folders (parent_id, name, position, created_at)
-VALUES (?, ?, (SELECT COUNT(*) FROM ws_folders WHERE parent_id = ?), {_NOW})
+VALUES (?, ?, (SELECT COUNT(*) FROM ws_folders WHERE parent_id = ?)
+             + (SELECT COUNT(*) FROM ws_items WHERE folder_id = ?), {_NOW})
 RETURNING *
 """
 # Parameters: folder_id, resource_id, resource_id, position. A new item takes the
@@ -108,6 +125,15 @@ class CopyResult:
 
 
 @dataclass
+class StructureCopyResult:
+    """Outcome of a faithful structure copy: new items, new folder ids (empty ones too), audit."""
+
+    added: list[WsItemRow]
+    folder_ids: list[int]
+    audit_id: int | None
+
+
+@dataclass
 class MoveResult:
     """Outcome of moving workspace items; ``moved`` are the items that changed folder."""
 
@@ -140,13 +166,16 @@ def get_workspace_tree(db: Database) -> list[WsFolderNode]:
     """The workspace folders as a nested tree in stored order.
 
     ``count`` is the number of items directly in a folder, ``total`` the number
-    including every folder below it.
+    including every folder below it. ``position`` is the folder's rank among the
+    folders of its parent, the legacy projection of the stored order.
     """
     conn = db.connect()
     try:
         children: dict[int, list[sqlite3.Row]] = {}
         for row in conn.execute(
-            "SELECT id, parent_id, name, position FROM ws_folders ORDER BY position, id"
+            "SELECT id, parent_id, name, "
+            "ROW_NUMBER() OVER (PARTITION BY parent_id ORDER BY position, id) - 1 AS position "
+            "FROM ws_folders ORDER BY position, id"
         ):
             children.setdefault(row["parent_id"], []).append(row)
         counts = {
@@ -182,7 +211,7 @@ def get_folder(db: Database, folder_id: int) -> WsFolder:
     """One workspace folder; 404 ``folder_not_found`` otherwise (the root is not a folder row)."""
     conn = db.connect()
     try:
-        return _folder(_require_folder(conn, folder_id))
+        return _folder_with_rank(conn, _require_folder(conn, folder_id))
     finally:
         conn.close()
 
@@ -198,14 +227,15 @@ def create_folder(db: Database, name: str, parent_id: int = 0) -> tuple[WsFolder
     with db.transaction() as conn:
         _require_parent(conn, parent_id)
         _require_free_name(conn, parent_id, name)
-        row = conn.execute(_INSERT_FOLDER_SQL, (parent_id, name, parent_id)).fetchone()
+        row = conn.execute(_INSERT_FOLDER_SQL, (parent_id, name, parent_id, parent_id)).fetchone()
+        folder = _folder_with_rank(conn, row)
         audit_id = record(
             conn,
             action="ws_folder.create",
             label=f"新建目录 {name}",
-            undo={"folder_id": row["id"]},
+            undo={"version": UNDO_VERSION, "folder_id": row["id"]},
         )
-    return _folder(row), audit_id
+    return folder, audit_id
 
 
 def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, int | None]:
@@ -218,7 +248,6 @@ def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, in
     audit_id: int | None = None
     with db.transaction() as conn:
         row = _require_folder(conn, folder_id)
-        folder = _folder(row)
         if row["name"] != name:
             _require_free_name(conn, row["parent_id"], name, exclude=folder_id)
             conn.execute("UPDATE ws_folders SET name = ? WHERE id = ?", (name, folder_id))
@@ -226,9 +255,10 @@ def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, in
                 conn,
                 action="ws_folder.rename",
                 label=f"目录改名 {row['name']} → {name}",
-                undo={"folder_id": folder_id, "prev_name": row["name"]},
+                undo={"version": UNDO_VERSION, "folder_id": folder_id, "prev_name": row["name"]},
             )
-            folder.name = name
+        folder = _folder_with_rank(conn, row)
+        folder.name = name
     return folder, audit_id
 
 
@@ -237,12 +267,12 @@ def move_folder(
 ) -> tuple[WsFolder, int | None]:
     """Move and/or reorder a folder; returns ``(folder, audit_id)``.
 
-    ``position`` is the index the folder ends up at among the children of
-    ``new_parent_id`` once it has been taken out of its old place: an out-of-range
-    index is clamped. Without it the folder keeps its place under the same parent
-    and goes to the end of a new one. Moving into itself or below it raises 409
-    ``folder_cycle``, next to a sibling of the same name 409 ``folder_exists``.
-    A move that changes nothing records nothing (``audit_id`` is None).
+    ``position`` is the legacy same-type index: the folder is taken out and put back as
+    the ``position``-th folder of ``new_parent_id`` (bookmarks between folders do not
+    count). An out-of-range index is clamped. Without it the folder keeps its place
+    under the same parent and goes to the end of a new one. Moving into itself or below
+    it raises 409 ``folder_cycle``, next to a sibling of the same name 409
+    ``folder_exists``. A move that changes nothing records nothing (``audit_id`` is None).
     """
     audit_id: int | None = None
     with db.transaction() as conn:
@@ -251,35 +281,107 @@ def move_folder(
         if _is_inside(conn, folder_id, new_parent_id):
             raise conflict("folder_cycle", "不能把目录移进它自己或它的子目录")
         old_parent = row["parent_id"]
-        current = _child_ids(conn, "ws_folders", "parent_id", old_parent)
-        if new_parent_id == old_parent:
-            rest = [child for child in current if child != folder_id]
-            # Without an index the folder simply stays where it is.
-            index = row["position"] if position is None else max(0, min(position, len(rest)))
-        else:
+        if new_parent_id != old_parent:
             _require_free_name(conn, new_parent_id, row["name"])
-            rest = _child_ids(conn, "ws_folders", "parent_id", new_parent_id)
-            index = len(rest) if position is None else max(0, min(position, len(rest)))
-        order = [*rest[:index], folder_id, *rest[index:]]
-        if new_parent_id != old_parent or order != current:
-            conn.execute(
-                "UPDATE ws_folders SET parent_id = ? WHERE id = ?", (new_parent_id, folder_id)
-            )
-            _write_positions(conn, "ws_folders", order)
+        final = _folder_place_order(conn, folder_id, old_parent, new_parent_id, position)
+        if final is not None:
             if new_parent_id != old_parent:
-                _resequence(conn, "ws_folders", "parent_id", old_parent)
+                conn.execute(
+                    "UPDATE ws_folders SET parent_id = ? WHERE id = ?", (new_parent_id, folder_id)
+                )
+            _write_mixed_order(conn, final)
+            if new_parent_id != old_parent:
+                _resequence_parent(conn, old_parent)
             audit_id = record(
                 conn,
                 action="ws_folder.move",
                 label=f"移动目录 {row['name']}",
                 undo={
+                    "version": UNDO_VERSION,
                     "folder_id": folder_id,
                     "prev_parent_id": old_parent,
                     "prev_position": row["position"],
                 },
             )
-    folder = WsFolder(id=folder_id, parent_id=new_parent_id, name=row["name"], position=index)
+        stored = conn.execute("SELECT * FROM ws_folders WHERE id = ?", (folder_id,)).fetchone()
+        folder = _folder_with_rank(conn, stored)
     return folder, audit_id
+
+
+def update_folder(
+    db: Database,
+    folder_id: int,
+    *,
+    name: str | None = None,
+    parent_id: int | None = None,
+    position: int | None = None,
+) -> tuple[WsFolder, int | None]:
+    """Rename and/or move a folder in one transaction, for the legacy combined PATCH.
+
+    The final state is validated first: a free name in the final parent, a legal parent
+    and no cycle. ``position`` keeps the legacy same-type meaning (see ``move_folder``).
+    A conflict leaves both the name and the parent as they were. One audit entry
+    describes both changes; a request that changes nothing records none.
+    """
+    cleaned = _checked_name(name) if name is not None else None
+    audit_id: int | None = None
+    with db.transaction() as conn:
+        row = _require_folder(conn, folder_id)
+        target = row["parent_id"] if parent_id is None else parent_id
+        _require_parent(conn, target)
+        if _is_inside(conn, folder_id, target):
+            raise conflict("folder_cycle", "不能把目录移进它自己或它的子目录")
+        renamed = cleaned is not None and cleaned != row["name"]
+        if renamed or target != row["parent_id"]:
+            _require_free_name(
+                conn, target, cleaned if renamed else row["name"], exclude=folder_id
+            )
+        final = _folder_place_order(conn, folder_id, row["parent_id"], target, position)
+        moved = target != row["parent_id"] or final is not None
+        if not renamed and not moved:
+            return _folder_with_rank(conn, row), None
+        if renamed:
+            conn.execute("UPDATE ws_folders SET name = ? WHERE id = ?", (cleaned, folder_id))
+        if moved:
+            if target != row["parent_id"]:
+                conn.execute(
+                    "UPDATE ws_folders SET parent_id = ? WHERE id = ?", (target, folder_id)
+                )
+            _write_mixed_order(conn, final)
+            if target != row["parent_id"]:
+                _resequence_parent(conn, row["parent_id"])
+        undo = {
+            "version": UNDO_VERSION,
+            "folder_id": folder_id,
+            "prev_name": row["name"],
+            "prev_parent_id": row["parent_id"],
+            "prev_position": row["position"],
+        }
+        if renamed and moved:
+            audit_id = record(
+                conn,
+                action="ws_folder.update",
+                label=f"更新目录 {row['name']} → {cleaned}",
+                undo=undo,
+            )
+        elif renamed:
+            audit_id = record(
+                conn,
+                action="ws_folder.rename",
+                label=f"目录改名 {row['name']} → {cleaned}",
+                undo=undo,
+            )
+        else:
+            audit_id = record(
+                conn, action="ws_folder.move", label=f"移动目录 {row['name']}", undo=undo
+            )
+        result = _folder_with_rank(
+            conn,
+            conn.execute("SELECT * FROM ws_folders WHERE id = ?", (folder_id,)).fetchone(),
+        )
+        if renamed:
+            result.name = cleaned
+    return result, audit_id
 
 
 def delete_folder(db: Database, folder_id: int) -> tuple[int, int]:
@@ -300,24 +402,28 @@ def delete_folder(db: Database, folder_id: int) -> tuple[int, int]:
                 item[0]
                 for item in conn.execute("SELECT id FROM ws_items WHERE folder_id = ?", (child,))
             ]
-        folders: list[dict[str, Any]] = []
-        for chunk in chunked(subtree):
-            placeholders = ",".join("?" * len(chunk))
-            found = conn.execute(
-                f"SELECT * FROM ws_folders WHERE id IN ({placeholders}) ORDER BY id", chunk
+        by_id = {
+            int(item["id"]): dict(item)
+            for chunk in chunked(subtree)
+            for item in conn.execute(
+                f"SELECT * FROM ws_folders WHERE id IN ({','.join('?' * len(chunk))})", chunk
             )
-            folders += [dict(item) for item in found]
+        }
+        # Parent before child, as ``_ids_under`` walked them: undo must insert a folder
+        # only after the parent it points at exists again.
+        folders = [by_id[folder_id] for folder_id in subtree if folder_id in by_id]
         items = delete_item_rows(conn, item_ids)
         conn.executemany(
             "DELETE FROM ws_folders WHERE id = ?", [(child,) for child in reversed(subtree)]
         )
-        _resequence(conn, "ws_folders", "parent_id", folder["parent_id"])
+        _resequence_parent(conn, folder["parent_id"])
         resources = gc_orphan_resources(conn)
         audit_id = record(
             conn,
             action="ws_folder.delete",
             label=f"删除目录 {folder['name']}（{len(items)} 条）",
             undo={
+                "version": UNDO_VERSION,
                 "folders": folders,
                 "items": items,
                 "resources": [asdict(resource) for resource in resources],
@@ -343,9 +449,7 @@ def insert_item(conn: sqlite3.Connection, resource_id: int, folder_id: int = 0) 
     _require_parent(conn, folder_id)
     if _resource_in_folder(conn, folder_id, resource_id):
         raise conflict("already_in_folder", "这个网址已经在这个目录里了")
-    position = conn.execute(
-        "SELECT COUNT(*) FROM ws_items WHERE folder_id = ?", (folder_id,)
-    ).fetchone()[0]
+    position = _child_count(conn, folder_id)
     row = conn.execute(_INSERT_ITEM_SQL, (folder_id, resource_id, resource_id, position))
     return dict(row.fetchone())
 
@@ -362,7 +466,7 @@ def add_item(db: Database, resource_id: int, folder_id: int = 0) -> tuple[WsItem
             conn,
             action="ws_item.add",
             label=f"复制 1 条到{_folder_path(conn, folder_id)}",
-            undo={"item_ids": [item_id], "folder_ids": []},
+            undo={"version": UNDO_VERSION, "item_ids": [item_id], "folder_ids": []},
         )
         added = _item_rows(conn, _select_items(conn, [item_id]))
     return added[0], audit_id
@@ -394,12 +498,12 @@ def copy_resources(
             run.item_ids.append(int(insert_item(conn, resource_id, target_folder_id)["id"]))
             present.add(resource_id)
         if run.item_ids:
-            _resequence(conn, "ws_items", "folder_id", target_folder_id)
+            _resequence_parent(conn, target_folder_id)
             record(
                 conn,
                 action="ws_item.copy",
                 label=f"复制 {len(run.item_ids)} 条到{_folder_path(conn, target_folder_id)}",
-                undo={"item_ids": run.item_ids, "folder_ids": []},
+                undo={"version": UNDO_VERSION, "item_ids": run.item_ids, "folder_ids": []},
             )
         added = _item_rows(conn, _select_items(conn, run.item_ids))
     return CopyResult(added=added, skipped_existing=run.skipped)
@@ -416,7 +520,8 @@ def copy_source_folder(
     ``folder_id`` None takes the whole source, 0 only the items loose in its root,
     any other id that folder (see ``collect_source_nodes``). A subfolder goes into
     the workspace folder of the same name, which is created when missing (empty
-    folders too). Items follow ``add_item``: one the folder holds already is counted
+    folders too); several folders of that name raise 409 ``folder_conflict`` instead
+    of picking one. Items follow ``add_item``: one the folder holds already is counted
     in ``skipped_existing``. One request leaves one audit entry.
     """
     nodes = collect_source_nodes(db, source_id, folder_id)
@@ -427,8 +532,8 @@ def copy_source_folder(
         _require_parent(conn, target_folder_id)
         run = _CopyRun()
         _copy_nodes(conn, nodes, target_folder_id, run)
-        for folder in sorted(run.folders_with_items):
-            _resequence(conn, "ws_items", "folder_id", folder)
+        for folder in sorted({target_folder_id, *run.folder_ids, *run.folders_with_items}):
+            _resequence_parent(conn, folder)
         if run.item_ids or run.folder_ids:
             record(
                 conn,
@@ -437,10 +542,176 @@ def copy_source_folder(
                     f"从来源 {source['name']} 复制 {len(run.item_ids)} 条"
                     f"到{_folder_path(conn, target_folder_id)}"
                 ),
-                undo={"item_ids": run.item_ids, "folder_ids": run.folder_ids},
+                undo={
+                    "version": UNDO_VERSION,
+                    "item_ids": run.item_ids,
+                    "folder_ids": run.folder_ids,
+                },
             )
         added = _item_rows(conn, _select_items(conn, run.item_ids))
     return CopyResult(added=added, skipped_existing=run.skipped)
+
+
+def copy_source_structure(
+    db: Database,
+    source_id: int,
+    source_ref: NodeRef | None,
+    target_parent_id: int = 0,
+    *,
+    expected_revision: int,
+) -> StructureCopyResult:
+    """Copy a source snapshot faithfully: same names, duplicates, empty folders, order.
+
+    ``source_ref`` None copies the whole source content, a folder reference copies that
+    folder itself plus its contents, a bookmark reference copies that one occurrence.
+    Every node gets a new workspace id; items reuse the source's ``resource_id`` and its
+    own title/address snapshots, never a lookup by URL. ``expected_revision`` is checked
+    in the same transaction: a stale or unknown (NULL) revision raises 409
+    ``source_snapshot_changed`` and adds no workspace rows. A copied empty folder is
+    returned in ``folder_ids``. One request leaves one audit entry, none when the
+    source had nothing to copy.
+    """
+    scope = NodeScope(kind="source", source_id=source_id)
+    with db.transaction() as conn:
+        _require_parent(conn, target_parent_id)
+        source = conn.execute(
+            "SELECT name, revision FROM sources WHERE id = ?", (source_id,)
+        ).fetchone()
+        if source is None:
+            raise not_found(f"来源不存在（id = {source_id}）", code="source_not_found")
+        if source["revision"] != expected_revision:
+            raise conflict(
+                "source_snapshot_changed",
+                f"来源快照已经变化（当前修订号 {source['revision']}），请重新读取后再试",
+            )
+        item_ids: list[int] = []
+        folder_ids: list[int] = []
+        if source_ref is None:
+            _copy_exact_nodes(
+                conn, ordered_nodes.read_subtree(conn, scope, 0), target_parent_id,
+                item_ids, folder_ids,
+            )
+        elif source_ref.kind == "folder":
+            row = ordered_nodes.get_node(conn, scope, source_ref)
+            root_id = _insert_folder_at(
+                conn,
+                target_parent_id,
+                _checked_name(row.title),
+                _child_count(conn, target_parent_id),
+            )
+            folder_ids.append(root_id)
+            _copy_exact_nodes(
+                conn, ordered_nodes.read_subtree(conn, scope, source_ref.id), root_id,
+                item_ids, folder_ids,
+            )
+        else:
+            row = ordered_nodes.get_node(conn, scope, source_ref)
+            if row.resource_id is not None:
+                item_ids.append(
+                    _insert_snapshot_item(
+                        conn,
+                        target_parent_id,
+                        row.resource_id,
+                        _checked_item_title(row.original_title or "", 0),
+                        row.original_url,
+                        row.added_at,
+                        _child_count(conn, target_parent_id),
+                    )
+                )
+        for folder_id in sorted({target_parent_id, *folder_ids}):
+            _resequence_parent(conn, folder_id)
+        audit_id: int | None = None
+        if item_ids or folder_ids:
+            audit_id = record(
+                conn,
+                action="ws_item.copy",
+                label=(
+                    f"从来源 {source['name']} 按结构复制 {len(item_ids)} 条"
+                    f"到{_folder_path(conn, target_parent_id)}"
+                ),
+                undo={
+                    "version": UNDO_VERSION,
+                    "item_ids": item_ids,
+                    "folder_ids": folder_ids,
+                },
+            )
+        added = _item_rows(conn, _select_items(conn, item_ids))
+    return StructureCopyResult(added=added, folder_ids=folder_ids, audit_id=audit_id)
+
+
+def move_node(
+    db: Database,
+    node: NodeRef,
+    *,
+    destination: Literal["before", "after", "inside"],
+    anchor: NodeRef | None,
+    expected_parent_id: int,
+    target_parent_id: int,
+) -> int | None:
+    """Move one workspace node relative to an anchor, keeping its id; ``audit_id`` or None.
+
+    ``before``/``after`` put the node next to ``anchor`` inside ``target_parent_id``; the
+    anchor must still live in that folder. ``inside`` appends to the target folder: for
+    a real folder the anchor is that folder itself, while the virtual root (``0``) takes
+    no anchor. The node must still be under ``expected_parent_id`` and the anchor under
+    ``target_parent_id``, else 409 ``workspace_order_changed`` (nothing changed). A
+    folder may not enter its own subtree (409 ``workspace_cycle``). A move that leaves
+    the visible order as it was records nothing and returns None.
+    """
+    with db.transaction() as conn:
+        row = ordered_nodes.get_node(conn, NodeScope(kind="workspace"), node)
+        if row.parent_id != expected_parent_id:
+            raise conflict("workspace_order_changed", "节点已经不在原来的位置，请刷新后再试")
+        _require_parent(conn, target_parent_id)
+        if node.kind == "folder" and _is_inside(conn, node.id, target_parent_id):
+            raise conflict("workspace_cycle", "不能把目录移进它自己或它的子目录")
+        me = (node.kind, node.id)
+        current = _mixed_order(conn, target_parent_id)
+        rest = [child for child in current if child != me]
+        if destination in ("before", "after"):
+            if anchor is None:
+                raise invalid("invalid_anchor", "before/after 需要一个锚点节点")
+            anchor_row = ordered_nodes.get_node(conn, NodeScope(kind="workspace"), anchor)
+            if anchor_row.parent_id != target_parent_id:
+                raise conflict("workspace_order_changed", "锚点节点已经不在目标目录里")
+            anchor_key = (anchor.kind, anchor.id)
+            if anchor_key == me:
+                return None
+            index = rest.index(anchor_key) + (1 if destination == "after" else 0)
+        else:
+            if anchor is None:
+                if target_parent_id != 0:
+                    raise invalid("invalid_anchor", "放入目录时锚点必须是目标目录本身")
+            elif anchor.kind != "folder" or anchor.id != target_parent_id:
+                raise invalid("invalid_anchor", "inside 的锚点必须是目标目录本身")
+            index = len(rest)
+        final = [*rest[:index], me, *rest[index:]]
+        if target_parent_id == row.parent_id and final == current:
+            return None
+        if node.kind == "folder":
+            if target_parent_id != row.parent_id:
+                conn.execute(
+                    "UPDATE ws_folders SET parent_id = ? WHERE id = ?", (target_parent_id, node.id)
+                )
+        elif target_parent_id != row.parent_id:
+            conn.execute(
+                "UPDATE ws_items SET folder_id = ? WHERE id = ?", (target_parent_id, node.id)
+            )
+        _write_mixed_order(conn, final)
+        if target_parent_id != row.parent_id:
+            _resequence_parent(conn, row.parent_id)
+        return record(
+            conn,
+            action="ws_node.move",
+            label=f"移动{'目录' if node.kind == 'folder' else '书签'} {row.title}",
+            undo={
+                "version": UNDO_VERSION,
+                "kind": node.kind,
+                "id": node.id,
+                "prev_parent_id": row.parent_id,
+                "prev_position": row.position,
+            },
+        )
 
 
 def move_items(db: Database, item_ids: list[int], target_folder_id: int = 0) -> MoveResult:
@@ -484,9 +755,7 @@ def move_items(db: Database, item_ids: list[int], target_folder_id: int = 0) -> 
             )
             moved_ids.append(row["id"])
             target_resources.add(row["resource_id"])
-        position = conn.execute(
-            "SELECT COUNT(*) FROM ws_items WHERE folder_id = ?", (target_folder_id,)
-        ).fetchone()[0]
+        position = _child_count(conn, target_folder_id)
         for item_id in moved_ids:
             conn.execute(
                 "UPDATE ws_items SET folder_id = ?, position = ? WHERE id = ?",
@@ -494,13 +763,16 @@ def move_items(db: Database, item_ids: list[int], target_folder_id: int = 0) -> 
             )
             position += 1
         for folder_id in sorted(touched):
-            _resequence(conn, "ws_items", "folder_id", folder_id)
+            _resequence_parent(conn, folder_id)
         if moves or merged:
             label = f"移动 {len(moved_ids)} 条到{_folder_path(conn, target_folder_id)}"
             if merged:
                 label += f"（{len(merged)} 条与目录里已有的重复，已合并）"
             record(
-                conn, action="ws_item.move", label=label, undo={"moves": moves, "merged": merged}
+                conn,
+                action="ws_item.move",
+                label=label,
+                undo={"version": UNDO_VERSION, "moves": moves, "merged": merged},
             )
         moved = _item_rows(conn, _select_items(conn, moved_ids))
     return MoveResult(moved=moved, merged=len(merged))
@@ -527,7 +799,11 @@ def remove_items(db: Database, item_ids: list[int]) -> RemoveResult:
             conn,
             action="ws_item.remove",
             label=f"移出工作区 {len(items)} 条",
-            undo={"items": items, "resources": [asdict(resource) for resource in resources]},
+            undo={
+                "version": UNDO_VERSION,
+                "items": items,
+                "resources": [asdict(resource) for resource in resources],
+            },
         )
     return RemoveResult(removed=len(items), audit_id=audit_id)
 
@@ -539,32 +815,39 @@ def list_items(
     limit: int = 50,
     offset: int = 0,
 ) -> Page[WsItemRow]:
-    """A page of workspace items by folder, position and id.
+    """A page of workspace items by folder, legacy position and id.
 
     ``folder_id`` None takes the whole workspace, 0 only the items loose in its
-    root, any other id that folder (404 ``folder_not_found``). Every word of ``q``
-    must occur in the title or the address of the item's resource.
+    root, any other id that folder (404 ``folder_not_found``). ``position`` is the
+    item's rank among the items of its folder, before ``q`` and the page. Every
+    word of ``q`` must occur in the title or the address of the item's resource.
     """
     limit, offset = clamp_page(limit, offset)
     clauses: list[str] = []
     params: list[object] = []
     conn = db.connect()
     try:
+        cte_where = ""
+        cte_params: list[object] = []
         if folder_id is not None:
             _require_parent(conn, folder_id)
             clauses.append("w.folder_id = ?")
             params.append(folder_id)
+            cte_where = " WHERE w.folder_id = ?"
+            cte_params = [folder_id]
         term_clauses, term_params = match_terms(split_terms(q))
         clauses += term_clauses
         params += term_params
         where = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+        outer_where = f" WHERE {' AND '.join(term_clauses)}" if term_clauses else ""
         total = conn.execute(
             f"SELECT COUNT(*) FROM ws_items w JOIN resources r ON r.id = w.resource_id{where}",
             params,
         ).fetchone()[0]
         rows = conn.execute(
-            f"{_ITEM_SELECT}{where} ORDER BY w.folder_id, w.position, w.id LIMIT ? OFFSET ?",
-            [*params, limit, offset],
+            f"{_ITEM_PAGE.format(cte_where=cte_where)}{outer_where} "
+            "ORDER BY w.folder_id, w.position, w.item_id LIMIT ? OFFSET ?",
+            [*cte_params, *term_params, limit, offset],
         ).fetchall()
         items = _item_rows(conn, rows)
     finally:
@@ -587,7 +870,7 @@ def delete_item_rows(
         rows += [dict(item) for item in found]
     conn.executemany("DELETE FROM ws_items WHERE id = ?", [(row["id"],) for row in rows])
     for folder_id in sorted({row["folder_id"] for row in rows}):
-        _resequence(conn, "ws_items", "folder_id", folder_id)
+        _resequence_parent(conn, folder_id)
     return sorted(rows, key=lambda row: row["id"])
 
 
@@ -604,39 +887,74 @@ def undo_create_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
     if not _is_empty_folder(conn, row["id"]):
         raise conflict("undo_blocked", "目录里已经有内容，无法撤销新建")
     conn.execute("DELETE FROM ws_folders WHERE id = ?", (row["id"],))
-    _resequence(conn, "ws_folders", "parent_id", row["parent_id"])
+    _resequence_parent(conn, row["parent_id"])
 
 
 def undo_rename_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
-    """Inverse of ``ws_folder.rename``: give the folder its previous name back."""
+    """Inverse of ``ws_folder.rename``: give the folder its previous name back.
+
+    A same-named sibling is allowed: faithful copies legitimately leave duplicates,
+    so only a missing folder blocks the undo.
+    """
     row = _undo_folder(conn, data["folder_id"])
-    _require_free_name(conn, row["parent_id"], data["prev_name"], exclude=row["id"], undoing=True)
     conn.execute(
         "UPDATE ws_folders SET name = ? WHERE id = ?", (data["prev_name"], row["id"])
     )
 
 
 def undo_move_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
-    """Inverse of ``ws_folder.move``: back under the previous parent, at the previous index."""
+    """Inverse of ``ws_folder.move``: back under the previous parent, at the previous slot."""
     row = _undo_folder(conn, data["folder_id"])
+    current_parent = row["parent_id"]
     previous = data["prev_parent_id"]
-    if previous == row["parent_id"]:
-        rest = [
-            child
-            for child in _child_ids(conn, "ws_folders", "parent_id", previous)
-            if child != row["id"]
-        ]
-    else:
-        _require_undo_folder(conn, previous)
-        _require_free_name(conn, previous, row["name"], undoing=True)
-        rest = _child_ids(conn, "ws_folders", "parent_id", previous)
-    index = max(0, min(data["prev_position"], len(rest)))
-    conn.execute(
-        "UPDATE ws_folders SET parent_id = ? WHERE id = ?", (previous, row["id"])
+    _require_undo_folder(conn, previous)
+    if previous != current_parent:
+        conn.execute("UPDATE ws_folders SET parent_id = ? WHERE id = ?", (previous, row["id"]))
+    _refill_mixed(conn, previous, {("folder", row["id"]): data["prev_position"]})
+    if previous != current_parent:
+        _resequence_parent(conn, current_parent)
+
+
+def undo_update_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    """Inverse of ``ws_folder.update``: previous name, previous parent, previous slot.
+
+    Duplicate names are restored as they were: only a missing folder or parent
+    blocks the undo.
+    """
+    row = _undo_folder(conn, data["folder_id"])
+    current_parent = row["parent_id"]
+    previous = data["prev_parent_id"]
+    _require_undo_folder(conn, previous)
+    conn.execute("UPDATE ws_folders SET name = ? WHERE id = ?", (data["prev_name"], row["id"]))
+    if previous != current_parent:
+        conn.execute("UPDATE ws_folders SET parent_id = ? WHERE id = ?", (previous, row["id"]))
+    _refill_mixed(conn, previous, {("folder", row["id"]): data["prev_position"]})
+    if previous != current_parent:
+        _resequence_parent(conn, current_parent)
+
+
+def undo_move_node(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
+    """Inverse of ``ws_node.move``: the node back into its previous parent and slot."""
+    kind = str(data["kind"])
+    node_id = int(data["id"])
+    table, column = (
+        ("ws_folders", "parent_id") if kind == "folder" else ("ws_items", "folder_id")
     )
-    _write_positions(conn, "ws_folders", [*rest[:index], row["id"], *rest[index:]])
-    if previous != row["parent_id"]:
-        _resequence(conn, "ws_folders", "parent_id", row["parent_id"])
+    row = conn.execute(
+        f"SELECT {column} AS parent_id FROM {table} WHERE id = ?", (node_id,)
+    ).fetchone()
+    if row is None:
+        raise conflict("undo_blocked", "节点已经被删除，无法撤销移动")
+    current_parent = row["parent_id"]
+    previous = data["prev_parent_id"]
+    _require_undo_folder(conn, previous)
+    if previous != current_parent:
+        conn.execute(
+            f"UPDATE {table} SET {column} = ? WHERE id = ?", (previous, node_id)
+        )
+    _refill_mixed(conn, previous, {(kind, node_id): data["prev_position"]})
+    if previous != current_parent:
+        _resequence_parent(conn, current_parent)
 
 
 def undo_delete_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
@@ -644,9 +962,11 @@ def undo_delete_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
     resources collected with them, each under its original id."""
     folders = data["folders"]
     rebuilt = {folder["id"] for folder in folders}
-    for folder in sorted(folders, key=lambda folder: folder["id"]):
+    # The payload is parent before child, so every parent exists before its children.
+    for folder in folders:
         _require_undo_folder(conn, folder["parent_id"])
-        _require_free_name(conn, folder["parent_id"], folder["name"], undoing=True)
+        if conn.execute("SELECT 1 FROM ws_folders WHERE id = ?", (folder["id"],)).fetchone():
+            raise conflict("undo_blocked", "目录 ID 已被其他目录占用，无法撤销删除")
         conn.execute(
             "INSERT INTO ws_folders (id, parent_id, name, position, created_at) "
             "VALUES (?, ?, ?, ?, ?)",
@@ -659,11 +979,17 @@ def undo_delete_folder(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
             ),
         )
     # The siblings that stayed were renumbered after the delete: give the deleted
-    # folders their slots back.
-    # The siblings that stayed were renumbered after the delete: give the deleted
-    # folders their slots back.
+    # folders their slots back in the one mixed sequence of each surviving parent.
     for parent_id in {folder["parent_id"] for folder in folders} - rebuilt:
-        _refill(conn, "ws_folders", "parent_id", parent_id, _slots(folders, "parent_id", parent_id))
+        _refill_mixed(
+            conn,
+            parent_id,
+            {
+                ("folder", folder["id"]): folder["position"]
+                for folder in folders
+                if folder["parent_id"] == parent_id
+            },
+        )
     _restore_items(conn, data["items"], data["resources"])
 
 
@@ -674,14 +1000,15 @@ def undo_add_items(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
     are empty, children first. Resources are left alone.
     """
     delete_item_rows(conn, data["item_ids"])
-    for folder_id in sorted(data["folder_ids"], reverse=True):
+    # Folders were created parent before child, so the reverse order empties children first.
+    for folder_id in reversed(data["folder_ids"]):
         row = conn.execute(
             "SELECT parent_id FROM ws_folders WHERE id = ?", (folder_id,)
         ).fetchone()
         if row is None or not _is_empty_folder(conn, folder_id):
             continue
         conn.execute("DELETE FROM ws_folders WHERE id = ?", (folder_id,))
-        _resequence(conn, "ws_folders", "parent_id", row["parent_id"])
+        _resequence_parent(conn, row["parent_id"])
 
 
 def undo_move_items(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
@@ -704,25 +1031,36 @@ def undo_move_items(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
         )
     for row in merged:
         plan.append((row["id"], row["folder_id"], row["resource_id"], row["position"]))
-    for item_id, folder_id, resource_id, _ in plan:
+    # Restore by exact id: a duplicate resource in the folder is legitimate (faithful
+    # copies create them), so only a missing folder blocks the undo.
+    for _, folder_id, _, _ in plan:
         _require_undo_folder(conn, folder_id)
-        if _resource_in_folder(conn, folder_id, resource_id, exclude=item_id):
-            raise conflict("undo_blocked", "原来的目录里已经有同一网址的条目，无法撤销移动")
     for item_id, folder_id, _, _ in plan[: len(moves)]:
         conn.execute("UPDATE ws_items SET folder_id = ? WHERE id = ?", (folder_id, item_id))
     for row in merged:
         conn.execute(
-            "INSERT INTO ws_items (id, folder_id, resource_id, added_at, position) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (row["id"], row["folder_id"], row["resource_id"], row["added_at"], row["position"]),
+            "INSERT INTO ws_items "
+            "(id, folder_id, resource_id, added_at, position, original_title, original_url) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row["folder_id"],
+                row["resource_id"],
+                row["added_at"],
+                row["position"],
+                row.get("original_title"),
+                row.get("original_url"),
+            ),
         )
     for folder_id in sources | {folder_id for _, folder_id, _, _ in plan}:
-        _refill(
+        _refill_mixed(
             conn,
-            "ws_items",
-            "folder_id",
             folder_id,
-            {item_id: position for item_id, parent, _, position in plan if parent == folder_id},
+            {
+                ("bookmark", item_id): position
+                for item_id, parent, _, position in plan
+                if parent == folder_id
+            },
         )
 
 
@@ -734,39 +1072,147 @@ def undo_remove_items(conn: sqlite3.Connection, data: dict[str, Any]) -> None:
 # ---------------------------------------------------------------- private helpers
 
 
+def _copy_exact_nodes(
+    conn: sqlite3.Connection,
+    nodes: list[ParsedNode],
+    parent_id: int,
+    item_ids: list[int],
+    folder_ids: list[int],
+) -> None:
+    """Copy ``nodes`` into ``parent_id`` in their order, keeping names and duplicates.
+
+    Unlike ``_copy_nodes`` (the legacy merge copy) nothing is merged or skipped: each
+    folder becomes a new folder, each bookmark a new item that keeps its resource and
+    its own title/address snapshot.
+    """
+    position = _child_count(conn, parent_id)
+    # Validate every name and title first, before any write, so a bad one leaves no
+    # partial copy behind.
+    for node in nodes:
+        if isinstance(node, ParsedFolder):
+            _checked_name(node.name)
+            continue
+        if node.resource_id is not None:
+            _checked_item_title(node.title, position)
+        position += 1
+    position = _child_count(conn, parent_id)
+    for node in nodes:
+        if isinstance(node, ParsedFolder):
+            folder_id = _insert_folder_at(conn, parent_id, node.name, position)
+            position += 1
+            folder_ids.append(folder_id)
+            _copy_exact_nodes(conn, node.children, folder_id, item_ids, folder_ids)
+            continue
+        if node.resource_id is None:
+            continue
+        item_ids.append(
+            _insert_snapshot_item(
+                conn,
+                parent_id,
+                node.resource_id,
+                node.title,
+                node.original_url,
+                node.added_at,
+                position,
+            )
+        )
+        position += 1
+
+
+def _checked_item_title(title: str, position: int) -> str:
+    """``title`` for a copied bookmark: 422 ``invalid_name`` when it is unusable."""
+    if title is None or not title.strip():
+        raise ApiError(422, "invalid_name", f"第 {position} 个书签的标题不能为空")
+    if len(title) > MAX_NAME_LENGTH:
+        raise ApiError(422, "invalid_name", f"书签标题不能超过 {MAX_NAME_LENGTH} 个字符")
+    return title
+
+
+def _insert_folder_at(
+    conn: sqlite3.Connection, parent_id: int, name: str, position: int
+) -> int:
+    return int(
+        conn.execute(
+            f"INSERT INTO ws_folders (parent_id, name, position, created_at) "
+            f"VALUES (?, ?, ?, {_NOW}) RETURNING id",
+            (parent_id, name, position),
+        ).fetchone()["id"]
+    )
+
+
+def _insert_snapshot_item(
+    conn: sqlite3.Connection,
+    folder_id: int,
+    resource_id: int,
+    original_title: str | None,
+    original_url: str | None,
+    added_at: str | None,
+    position: int,
+) -> int:
+    """A faithful copy's item: reuses the resource but keeps the input's own fields."""
+    return int(
+        conn.execute(
+            "INSERT INTO ws_items "
+            "(folder_id, resource_id, added_at, position, original_title, original_url) "
+            "VALUES (?, ?, ?, ?, ?, ?) RETURNING id",
+            (folder_id, resource_id, added_at, position, original_title, original_url),
+        ).fetchone()["id"]
+    )
+
+
 def _copy_nodes(
     conn: sqlite3.Connection, nodes: list[ParsedNode], folder_id: int, run: _CopyRun
 ) -> None:
-    """Copy ``nodes`` into workspace folder ``folder_id``: items in order, then subfolders.
+    """Copy ``nodes`` into workspace folder ``folder_id`` in their stored mixed order.
 
     A subfolder goes into the child of ``folder_id`` with the same name, which is
-    created when missing and remembered in ``run.folder_ids``.
+    created when missing and remembered in ``run.folder_ids``; its own children
+    follow at the point the subfolder appears.
     """
     present = _resources_in(conn, folder_id)
+    # Resolve the merge target for every folder first: several same-named source
+    # siblings, or several same-named target folders, must fail before anything is
+    # written instead of silently merging into whichever was created first.
+    counts: dict[str, int] = {}
     for node in nodes:
         if isinstance(node, ParsedFolder):
-            target = conn.execute(
-                "SELECT id FROM ws_folders WHERE parent_id = ? AND name = ? "
-                "ORDER BY position, id LIMIT 1",
-                (folder_id, node.name),
-            ).fetchone()
-            if target is None:
+            counts[node.name] = counts.get(node.name, 0) + 1
+    target_ids: dict[str, int | None] = {}
+    for name, count in counts.items():
+        if count > 1:
+            raise conflict(
+                "folder_conflict",
+                f"来源里有 {count} 个名为「{name}」的同级目录，无法确定合并目标",
+            )
+        targets = conn.execute(
+            "SELECT id FROM ws_folders WHERE parent_id = ? AND name = ? ORDER BY position, id",
+            (folder_id, name),
+        ).fetchall()
+        if len(targets) > 1:
+            # A faithful copy may leave several folders of one name here: picking one
+            # of them would silently merge into an arbitrary place.
+            raise conflict(
+                "folder_conflict",
+                f"目标目录里有多个名为「{name}」的目录，无法确定合并目标",
+            )
+        target_ids[name] = int(targets[0]["id"]) if targets else None
+    for node in nodes:
+        if isinstance(node, ParsedFolder):
+            if target_ids[node.name] is None:
                 target_id = int(
-                    conn.execute(_INSERT_FOLDER_SQL, (folder_id, node.name, folder_id))
+                    conn.execute(_INSERT_FOLDER_SQL, (folder_id, node.name, folder_id, folder_id))
                     .fetchone()["id"]
                 )
                 run.folder_ids.append(target_id)
+                target_ids[node.name] = target_id
             else:
-                target_id = int(target["id"])
+                target_id = target_ids[node.name]
             _copy_nodes(conn, node.children, target_id, run)
             continue
-        # A mirror item always has its resource; it is found by normalized address.
-        found = conn.execute(
-            "SELECT id FROM resources WHERE url_norm = ?", (normalize_url(node.url),)
-        ).fetchone()
-        if found is None:
+        # A mirror item carries its resource id; never derive it from the address.
+        if node.resource_id is None:
             continue
-        resource_id = int(found["id"])
+        resource_id = node.resource_id
         if resource_id in present:
             run.skipped += 1
             continue
@@ -790,22 +1236,44 @@ def _restore_items(
         _require_undo_folder(conn, folder_id)
     for row in sorted(items, key=lambda row: row["id"]):
         conn.execute(
-            "INSERT INTO ws_items (id, folder_id, resource_id, added_at, position) "
-            "VALUES (?, ?, ?, ?, ?)",
-            (row["id"], row["folder_id"], row["resource_id"], row["added_at"], row["position"]),
+            "INSERT INTO ws_items "
+            "(id, folder_id, resource_id, added_at, position, original_title, original_url) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (
+                row["id"],
+                row["folder_id"],
+                row["resource_id"],
+                row["added_at"],
+                row["position"],
+                row["original_title"],
+                row["original_url"],
+            ),
         )
     for folder_id in sorted(folders):
-        _refill(conn, "ws_items", "folder_id", folder_id, _slots(items, "folder_id", folder_id))
+        _refill_mixed(
+            conn,
+            folder_id,
+            {
+                ("bookmark", row["id"]): row["position"]
+                for row in items
+                if row["folder_id"] == folder_id
+            },
+        )
 
 
-def _slots(rows: list[dict[str, Any]], column: str, parent_id: int) -> dict[int, int]:
-    """``{id: position}`` for the rows whose parent column ``column`` holds ``parent_id``."""
-    return {row["id"]: row["position"] for row in rows if row[column] == parent_id}
+def _folder_with_rank(conn: sqlite3.Connection, row: sqlite3.Row) -> WsFolder:
+    """``WsFolder`` whose ``position`` is the folder's rank among its siblings.
 
-
-def _folder(row: sqlite3.Row) -> WsFolder:
+    The stored ``position`` is the mixed folder-and-bookmark index; the legacy
+    ``position`` counts folders only, the same projection ``get_workspace_tree`` uses.
+    """
+    rank = conn.execute(
+        "SELECT COUNT(*) FROM ws_folders WHERE parent_id = ? "
+        "AND (position < ? OR (position = ? AND id < ?))",
+        (row["parent_id"], row["position"], row["position"], row["id"]),
+    ).fetchone()[0]
     return WsFolder(
-        id=row["id"], parent_id=row["parent_id"], name=row["name"], position=row["position"]
+        id=row["id"], parent_id=row["parent_id"], name=row["name"], position=rank
     )
 
 
@@ -870,20 +1338,13 @@ def _require_free_name(
     parent_id: int,
     name: str,
     exclude: int = 0,
-    *,
-    undoing: bool = False,
 ) -> None:
-    """No sibling of ``exclude`` may be called ``name``.
-
-    Raises 409 ``folder_exists``, or 409 ``undo_blocked`` while undoing.
-    """
+    """No sibling of ``exclude`` may be called ``name``; 409 ``folder_exists`` otherwise."""
     found = conn.execute(
         "SELECT 1 FROM ws_folders WHERE parent_id = ? AND name = ? AND id != ?",
         (parent_id, name, exclude),
     ).fetchone()
     if found is not None:
-        if undoing:
-            raise conflict("undo_blocked", f"同级已经有名为「{name}」的目录，无法撤销")
         raise conflict("folder_exists", f"同级已经有名为「{name}」的目录")
 
 
@@ -990,38 +1451,107 @@ def _child_ids(
     return [row[0] for row in rows]
 
 
-def _write_positions(conn: sqlite3.Connection, table: str, ids: list[int]) -> None:
-    """Number the rows of ``table`` named in ``ids`` 0, 1, 2, ... in that order."""
+def _mixed_children(
+    conn: sqlite3.Connection, parent_id: int
+) -> list[tuple[str, int, int]]:
+    """Folders and bookmarks under one parent as ``(kind, id, position)`` in stored order."""
+    rows = conn.execute(
+        "SELECT 'bookmark' AS kind, id, position FROM ws_items WHERE folder_id = ? "
+        "UNION ALL "
+        "SELECT 'folder' AS kind, id, position FROM ws_folders WHERE parent_id = ? "
+        "ORDER BY position, kind, id",
+        (parent_id, parent_id),
+    )
+    return [(str(row["kind"]), int(row["id"]), int(row["position"])) for row in rows]
+
+
+def _mixed_order(conn: sqlite3.Connection, parent_id: int) -> list[tuple[str, int]]:
+    """``(kind, id)`` of every child of ``parent_id`` in stored order."""
+    return [(kind, node_id) for kind, node_id, _ in _mixed_children(conn, parent_id)]
+
+
+def _write_mixed_order(conn: sqlite3.Connection, order: Sequence[tuple[str, int]]) -> None:
+    """Number the two node tables 0, 1, 2, ... in the given mixed order."""
     conn.executemany(
-        f"UPDATE {table} SET position = ? WHERE id = ?", list(enumerate(ids))
+        "UPDATE ws_items SET position = ? WHERE id = ?",
+        [
+            (position, node_id)
+            for position, (kind, node_id) in enumerate(order)
+            if kind == "bookmark"
+        ],
+    )
+    conn.executemany(
+        "UPDATE ws_folders SET position = ? WHERE id = ?",
+        [(position, node_id) for position, (kind, node_id) in enumerate(order) if kind == "folder"],
     )
 
 
-def _resequence(conn: sqlite3.Connection, table: str, parent_column: str, parent_id: int) -> None:
-    """Number the children of ``parent_id`` 0, 1, 2, ... in their stored order."""
-    _write_positions(conn, table, _child_ids(conn, table, parent_column, parent_id))
+def _resequence_parent(conn: sqlite3.Connection, parent_id: int) -> None:
+    """Number every child of ``parent_id``, folders and bookmarks together, 0, 1, 2, ..."""
+    _write_mixed_order(conn, _mixed_order(conn, parent_id))
 
 
-def _refill(
+def _child_count(conn: sqlite3.Connection, parent_id: int) -> int:
+    """How many children (both kinds) ``parent_id`` has; the next position to append at."""
+    return conn.execute(
+        "SELECT (SELECT COUNT(*) FROM ws_items WHERE folder_id = ?) "
+        "+ (SELECT COUNT(*) FROM ws_folders WHERE parent_id = ?)",
+        (parent_id, parent_id),
+    ).fetchone()[0]
+
+
+def _folder_place_order(
     conn: sqlite3.Connection,
-    table: str,
-    parent_column: str,
+    folder_id: int,
+    current_parent: int,
+    target_parent: int,
+    position: int | None,
+) -> list[tuple[str, int]] | None:
+    """The mixed order of ``target_parent`` after a legacy same-type folder move.
+
+    ``position`` counts folders only: the folder goes before the folder that will take
+    that index once it has left its old place (or to the end). The other nodes keep
+    their relative order. None means the visible order would not change.
+    """
+    current = _mixed_order(conn, target_parent)
+    same_parent = current_parent == target_parent
+    if same_parent and position is None:
+        return None
+    rest = [child for child in current if child != ("folder", folder_id)]
+    folders = [child for child in rest if child[0] == "folder"]
+    if same_parent:
+        now = [child for child in current if child[0] == "folder"].index(
+            ("folder", folder_id)
+        )
+        assert position is not None  # handled above
+        index = max(0, min(position, len(folders)))
+        if index == now:
+            return None
+    else:
+        index = len(folders) if position is None else max(0, min(position, len(folders)))
+    at = rest.index(folders[index]) if index < len(folders) else len(rest)
+    final = [*rest[:at], ("folder", folder_id), *rest[at:]]
+    return None if same_parent and final == current else final
+
+
+def _refill_mixed(
+    conn: sqlite3.Connection,
     parent_id: int,
-    returning: dict[int, int],
+    returning: dict[tuple[str, int], int],
 ) -> None:
-    """Number the children of ``parent_id``, ``returning`` {id: position} back in their slots.
+    """Number the children of ``parent_id``, ``returning`` {node: position} back in slots.
 
     The other children keep their relative order and take the slots that remain.
     """
     staying = [
-        child
-        for child in _child_ids(conn, table, parent_column, parent_id)
-        if child not in returning
+        (kind, node_id)
+        for kind, node_id, _ in _mixed_children(conn, parent_id)
+        if (kind, node_id) not in returning
     ]
-    slots: list[int | None] = [None] * (len(staying) + len(returning))
-    for child_id, position in returning.items():
+    slots: list[tuple[str, int] | None] = [None] * (len(staying) + len(returning))
+    for node, position in returning.items():
         if not 0 <= position < len(slots) or slots[position] is not None:
             raise conflict("undo_blocked", "目录里的顺序与撤销记录对不上，库没有改动")
-        slots[position] = child_id
+        slots[position] = node
     rest = iter(staying)
-    _write_positions(conn, table, [slot if slot is not None else next(rest) for slot in slots])
+    _write_mixed_order(conn, [slot if slot is not None else next(rest) for slot in slots])

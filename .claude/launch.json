@@ -6,6 +6,10 @@
       "runtimeExecutable": "powershell",
       "runtimeArgs": ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "scripts/start.ps1", "-NoBrowser"],
       "port": 8000
+    },
+    {
+      "name": "bookmarkflow-isolated",
+      "url": "http://localhost:8012"
     }
   ]
 }

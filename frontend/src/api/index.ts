@@ -2,9 +2,12 @@ import { http } from './client'
 import type {
   AddItemIn,
   BackupInfo,
+  ChildrenPage,
+  ChildrenParams,
   CopyIn,
   CopyResult,
   CopySourceIn,
+  CopySourceStructureIn,
   CreateFolderIn,
   CreateResourceIn,
   DeleteFolderOut,
@@ -18,6 +21,8 @@ import type {
   ImportReport,
   ItemRow,
   MoveIn,
+  MoveNodeIn,
+  MoveNodeOut,
   MoveResult,
   Page,
   RemoveIn,
@@ -30,6 +35,7 @@ import type {
   SourceInfo,
   SourceItemsParams,
   StatsOut,
+  StructureCopyOut,
   UndoResult,
   UpdateFolderIn,
   UpdateResourceIn,
@@ -71,17 +77,28 @@ export const api = {
   sources: {
     list: (): Promise<SourceInfo[]> => http.get<SourceInfo[]>('/api/sources').then((r) => r.data),
     discover: (): Promise<DiscoverOut> => http.get<DiscoverOut>('/api/sources/discover').then((r) => r.data),
-    importHtml: (files: File[]): Promise<ImportReport[]> => {
+    importHtml: (files: File[], allowEmptyReplace = false): Promise<ImportReport[]> => {
       const form = new FormData()
       for (const file of files) form.append('files', file, file.name)
+      // A boolean form field: FastAPI reads `true`/`false` as the flag.
+      form.append('allow_empty_replace', String(allowEmptyReplace))
       return http.post<ReportsOut>('/api/sources/import-html', form).then((r) => r.data.reports)
     },
-    scan: (targets: ScanIn['targets']): Promise<ImportReport[]> =>
-      http.post<ReportsOut>('/api/sources/scan', { targets } satisfies ScanIn).then((r) => r.data.reports),
+    scan: (targets: ScanIn['targets'], allowEmptyReplace = false): Promise<ImportReport[]> =>
+      http
+        .post<ReportsOut>('/api/sources/scan', {
+          targets,
+          allow_empty_replace: allowEmptyReplace,
+        } satisfies ScanIn)
+        .then((r) => r.data.reports),
     tree: (sourceId: number): Promise<FolderNode[]> =>
       http.get<FolderNode[]>(`/api/sources/${sourceId}/tree`).then((r) => r.data),
     items: (sourceId: number, params: SourceItemsParams): Promise<Page<ItemRow>> =>
       http.get<Page<ItemRow>>(`/api/sources/${sourceId}/items`, { params }).then((r) => r.data),
+    children: (sourceId: number, params: ChildrenParams = {}): Promise<ChildrenPage> =>
+      http
+        .get<ChildrenPage>(`/api/sources/${sourceId}/children`, { params })
+        .then((r) => r.data),
     remove: (sourceId: number): Promise<DeleteSourceOut> =>
       http.delete<DeleteSourceOut>(`/api/sources/${sourceId}`).then((r) => r.data),
   },
@@ -97,6 +114,12 @@ export const api = {
       http.delete<DeleteFolderOut>(`/api/workspace/folders/${folderId}`).then((r) => r.data),
     items: (params: WorkspaceItemsParams): Promise<Page<WsItemRow>> =>
       http.get<Page<WsItemRow>>('/api/workspace/items', { params }).then((r) => r.data),
+    children: (params: ChildrenParams = {}): Promise<ChildrenPage> =>
+      http.get<ChildrenPage>('/api/workspace/children', { params }).then((r) => r.data),
+    moveNode: (body: MoveNodeIn): Promise<MoveNodeOut> =>
+      http.post<MoveNodeOut>('/api/workspace/nodes/move', body).then((r) => r.data),
+    copySourceStructure: (body: CopySourceStructureIn): Promise<StructureCopyOut> =>
+      http.post<StructureCopyOut>('/api/workspace/nodes/copy-source', body).then((r) => r.data),
     addItem: (body: AddItemIn): Promise<WsItemRow> =>
       http.post<WsItemRow>('/api/workspace/items', body).then((r) => r.data),
     copy: (body: CopyIn): Promise<CopyResult> =>
@@ -121,9 +144,18 @@ export const api = {
       http.patch<ResourceDetail>(`/api/resources/${resourceId}`, body).then((r) => r.data),
     remove: (resourceId: number): Promise<DeleteResult> =>
       http.delete<DeleteResult>(`/api/resources/${resourceId}`).then((r) => r.data),
-    exportHtml: async (body: ExportIn): Promise<{ blob: Blob; filename: string | null }> => {
+    exportHtml: async (
+      body: ExportIn,
+    ): Promise<{ blob: Blob; filename: string | null; missingOriginalUrlCount: number | null }> => {
       const res = await http.post<Blob>('/api/export/html', body, { responseType: 'blob' })
-      return { blob: res.data, filename: fileNameFromDisposition(res.headers['content-disposition']) }
+      // Sent for every source export; absent for the workspace scopes.
+      const missing = res.headers['x-bookmarkflow-original-url-missing']
+      const count = typeof missing === 'string' && missing.trim() !== '' ? Number(missing) : null
+      return {
+        blob: res.data,
+        filename: fileNameFromDisposition(res.headers['content-disposition']),
+        missingOriginalUrlCount: Number.isFinite(count) ? count : null,
+      }
     },
   },
 }

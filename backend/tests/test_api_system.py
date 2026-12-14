@@ -46,7 +46,7 @@ def test_health_answers_the_version_and_needs_no_database(tmp_path: Path) -> Non
     app = build_test_app(tmp_path)
     response = TestClient(app, base_url=BASE_URL).get("/api/health")  # never started: no schema
     assert response.status_code == 200
-    assert response.json() == {"status": "ok", "version": __version__, "schema_version": 2}
+    assert response.json() == {"status": "ok", "version": __version__, "schema_version": 3}
     assert not app.state.db.path.exists()
 
 

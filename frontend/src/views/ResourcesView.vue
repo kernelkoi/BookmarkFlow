@@ -6,14 +6,36 @@ import type {
   AllowDragFunction,
   AllowDropFunction,
   NodeDropType,
-  TableInstance,
   TreeNodeData,
   TreeInstance,
 } from 'element-plus'
-import { ArrowDown, Close, Delete, Download, EditPen, Files, FolderAdd, Monitor, Plus, Rank, Search, Upload } from '@element-plus/icons-vue'
+import {
+  ArrowDown,
+  ArrowLeft,
+  Close,
+  CopyDocument,
+  Delete,
+  Download,
+  EditPen,
+  Files,
+  Folder,
+  FolderAdd,
+  Monitor,
+  Plus,
+  Rank,
+  Search,
+  Upload,
+} from '@element-plus/icons-vue'
 import { api } from '../api'
-import type { ExportIn, FolderNode, ItemRow, ResourceRow, SourceInfo, WsFolderNode, WsItemRow } from '../api/types'
-import { resourceKey, useBasket, workspaceKey, type BasketContext, type BasketEntry } from '../composables/basket'
+import { ApiError } from '../api/client'
+import type {
+  ExportIn,
+  FolderNode,
+  NodeRef,
+  SourceInfo,
+  WsFolderNode,
+} from '../api/types'
+import { useBasket, workspaceKey, type BasketEntry } from '../composables/basket'
 import { useHistory } from '../composables/history'
 import AddBookmarkDialog from '../components/AddBookmarkDialog.vue'
 import FolderPicker from '../components/FolderPicker.vue'
@@ -21,6 +43,13 @@ import ImportDialog from '../components/ImportDialog.vue'
 import ResourceDrawer from '../components/ResourceDrawer.vue'
 import { formatCopyResult, formatTime, isWebUrl } from '../utils/format'
 import { reportError, saveBlob } from '../utils/ui'
+import {
+  dropZone,
+  rowFromNode,
+  rowFromResource,
+  type Row,
+  type RowContext,
+} from './resourceNodes'
 
 // ---- shapes -----------------------------------------------------------------
 
@@ -77,22 +106,18 @@ type View =
   | { kind: 'ws'; folderId: number | null }
   | { kind: 'source'; sourceId: number; folderId: number | null }
 
-/** One table row, whichever list it came from. */
-type Row = {
-  key: string
-  context: BasketContext
-  resource_id: number
-  item_id: number | null
-  url: string
-  title: string
-  source_names: string[]
-  source_count: number
-  added_at: string | null
+type SourceMeta = {
+  fidelity: 'original' | 'legacy'
+  revision: number | null
 }
+
+type DropMode = 'before' | 'after' | 'inside'
 
 type DragNode = Parameters<AllowDragFunction>[0]
 
 const PAGE_SIZES = [20, 50, 100, 200]
+/** The mixed children pages are read in chunks of this size; a larger total shows 加载更多. */
+const CHILD_LIMIT = 200
 const FILTER_DEBOUNCE_MS = 300
 
 const modelOf = (data: TreeNodeData): TreeNodeModel => data as TreeNodeModel
@@ -106,7 +131,7 @@ const route = useRoute()
 const router = useRouter()
 
 const treeRef = ref<TreeInstance>()
-const tableRef = ref<TableInstance>()
+const tableWrapRef = ref<HTMLElement>()
 const importRef = ref<InstanceType<typeof ImportDialog>>()
 const addRef = ref<InstanceType<typeof AddBookmarkDialog>>()
 const pickerRef = ref<InstanceType<typeof FolderPicker>>()
@@ -124,6 +149,8 @@ const dropKey = ref<string | null>(null)
 const parents = new Map<string, TreeNodeModel | null>()
 /** Folder trees of the sources that have been expanded. */
 const sourceTrees = new Map<number, TreeNodeModel[]>()
+/** Revision and order fidelity of sources read so far; a legacy source has no revision. */
+const sourceMeta = new Map<number, SourceMeta>()
 const loadingSources = new Set<number>()
 let sourceSignature: string | null = null
 /** Key to expand on the next rebuild: the parent of a folder that was just created. */
@@ -196,6 +223,7 @@ async function reloadSourceTree(sourceId: number): Promise<void> {
     sourceTrees.set(sourceId, sourceNodes(sourceId, await api.sources.tree(sourceId)))
   } catch {
     sourceTrees.delete(sourceId)
+    sourceMeta.delete(sourceId)
   }
 }
 
@@ -213,6 +241,8 @@ async function loadTree(): Promise<void> {
   const signature = sourceList.map((s) => `${s.id}:${s.imported_at}:${s.item_count}:${s.folder_count}`).join('|')
   if (signature !== sourceSignature) {
     sourceSignature = signature
+    // A re-import may change the snapshot revision; do not reuse a stale one for structure copies.
+    sourceMeta.clear()
     await Promise.all([...sourceTrees.keys()].map(reloadSourceTree))
   }
   if (seq !== treeSeq) return
@@ -268,6 +298,11 @@ async function loadSourceTree(sourceId: number): Promise<void> {
   }
 }
 
+async function ensureSourceTree(sourceId: number): Promise<void> {
+  if (sourceTrees.has(sourceId)) return
+  await loadSourceTree(sourceId)
+}
+
 function onNodeExpand(data: TreeNodeData): void {
   const node = modelOf(data)
   if (node.kind === 'source' && !sourceTrees.has(node.sourceId)) void loadSourceTree(node.sourceId)
@@ -301,7 +336,13 @@ function select(node: TreeNodeModel): void {
   currentKey.value = node.key
   view.value = viewOf(node)
   resetFilter()
-  void loadRows()
+  if (node.kind === 'source' || node.kind === 'source-folder') {
+    // Do not let the previous source's fidelity or revision decide the next list's actions.
+    orderFidelity.value = null
+    sourceRevision.value = null
+  }
+  if (node.kind === 'source') void ensureSourceTree(node.sourceId)
+  void loadRows(true)
 }
 
 /** The node being viewed is gone (its folder was deleted): fall back to the workspace root. */
@@ -323,6 +364,8 @@ async function applySourceQuery(): Promise<boolean> {
   currentKey.value = node.key
   view.value = { kind: 'source', sourceId: node.sourceId, folderId: null }
   resetFilter()
+  orderFidelity.value = null
+  sourceRevision.value = null
   if (!sourceTrees.has(node.sourceId)) void loadSourceTree(node.sourceId)
   await nextTick()
   treeRef.value?.setCurrentKey(node.key)
@@ -356,6 +399,46 @@ function onNodeClick(data: TreeNodeData): void {
   if (node.key !== currentKey.value) select(node)
 }
 
+// ---- breadcrumb -------------------------------------------------------------
+
+/** The tree path of the list on screen; it comes from the left tree already loaded. */
+const crumbPath = computed<TreeNodeModel[]>(() => {
+  const node = index.value.get(currentKey.value)
+  if (!node) return []
+  const path: TreeNodeModel[] = []
+  let current: TreeNodeModel | null = node
+  while (current) {
+    path.unshift(current)
+    current = parents.get(current.key) ?? null
+  }
+  return path
+})
+
+const crumbs = computed(() =>
+  crumbPath.value.filter((node) => node.kind === 'all' || node.kind === 'ws' || node.kind === 'ws-folder' || node.kind === 'source' || node.kind === 'source-folder'),
+)
+
+const canGoUp = computed(() => {
+  const node = index.value.get(currentKey.value)
+  return Boolean(node && parents.get(node.key))
+})
+
+function goUp(): void {
+  const node = index.value.get(currentKey.value)
+  const parent = node ? parents.get(node.key) : null
+  if (parent) select(parent)
+}
+
+function goCrumb(node: TreeNodeModel): void {
+  if (node.key !== currentKey.value) select(node)
+}
+
+/** Source name of the list on screen, for the export menu and the fidelity tag. */
+const currentSourceName = computed(() => {
+  if (view.value.kind !== 'source') return ''
+  return index.value.get(`src-${view.value.sourceId}`)?.label ?? `来源 ${view.value.sourceId}`
+})
+
 // ---- table ------------------------------------------------------------------
 
 const rows = ref<Row[]>([])
@@ -366,13 +449,32 @@ const limit = ref(50)
 const keyword = ref('')
 /** The filter behind the rows on screen. */
 const query = ref('')
+/** How the children of the current parent were ordered; null for the flat resource list. */
+const orderFidelity = ref<'original' | 'legacy' | 'workspace' | null>(null)
+/** Snapshot revision of the source on screen; null for a legacy source or a workspace folder. */
+const sourceRevision = ref<number | null>(null)
+const activeRowKey = ref<string | null>(null)
+const dropIndicator = ref<{ key: string; mode: DropMode } | null>(null)
 let requestSeq = 0
 let filterTimer: ReturnType<typeof setTimeout> | undefined
 
-const rowContext = computed<BasketContext>(() => {
+const rowContext = computed<RowContext>(() => {
   if (view.value.kind === 'all') return 'all'
   return view.value.kind === 'source' ? 'source' : 'workspace'
 })
+
+const isChildrenView = computed(() => view.value.kind !== 'all')
+const currentParentId = computed(() => {
+  if (view.value.kind === 'all') return 0
+  return view.value.folderId ?? 0
+})
+const fullyLoaded = computed(() => !isChildrenView.value || rows.value.length >= total.value)
+const canLoadMore = computed(() => isChildrenView.value && rows.value.length < total.value)
+
+/** Relative ordering is only meaningful on the complete, unfiltered workspace list. */
+const relativeReorderAllowed = computed(
+  () => view.value.kind === 'ws' && !query.value && fullyLoaded.value && !loading.value,
+)
 
 const currentFolder = computed<WsFolderNodeModel | null>(() => {
   const node = index.value.get(currentKey.value)
@@ -393,87 +495,115 @@ const removeHint = computed(() => {
   return '来源是只读镜像，不能移除'
 })
 
-function fromItem(item: ItemRow): Row {
-  return {
-    key: resourceKey(item.resource_id),
-    context: 'source',
-    resource_id: item.resource_id,
-    item_id: null,
-    url: item.url,
-    title: item.display_title || item.title || item.url,
-    source_names: [],
-    source_count: 1 + item.other_source_count,
-    added_at: item.added_at,
+const noticeList = computed(() => {
+  const notices: { type: 'warning' | 'info'; title: string; desc: string }[] = []
+  if (view.value.kind === 'source' && orderFidelity.value === 'legacy') {
+    notices.push({
+      type: 'warning',
+      title: '原始顺序未知',
+      desc: '该来源由旧版镜像投影而来，文件夹与书签的原始次序不可知。按结构复制不可用；普通复制不保留顺序，导出会用资源当前地址替代缺失的原地址。',
+    })
   }
-}
-
-function fromWsItem(item: WsItemRow): Row {
-  return {
-    key: workspaceKey(item.item_id),
-    context: 'workspace',
-    resource_id: item.resource_id,
-    item_id: item.item_id,
-    url: item.url,
-    title: item.display_title || item.title || item.url,
-    source_names: item.source_names ?? [],
-    source_count: item.source_names?.length ?? 0,
-    added_at: item.added_at,
+  if (isChildrenView.value && !fullyLoaded.value) {
+    notices.push({
+      type: 'info',
+      title: `目录尚未全部加载（${rows.value.length} / ${total.value}）`,
+      desc: '加载更多之前，相对前后顺序无法确定：只能把节点拖入目录，不能调整前后顺序。',
+    })
   }
-}
-
-function fromResource(resource: ResourceRow): Row {
-  return {
-    key: resourceKey(resource.id),
-    context: 'all',
-    resource_id: resource.id,
-    item_id: null,
-    url: resource.url,
-    title: resource.display_title || resource.title || resource.url,
-    source_names: resource.source_names ?? [],
-    source_count: resource.source_count,
-    added_at: resource.created_at,
+  if (isChildrenView.value && query.value) {
+    notices.push({
+      type: 'info',
+      title: '筛选结果不能调整前后顺序',
+      desc: '当前列表不是完整存储顺序；清空筛选后可拖动调整前后顺序。',
+    })
   }
-}
+  return notices
+})
 
-async function fetchRows(): Promise<{ rows: Row[]; total: number }> {
-  const params = { q: query.value || undefined, limit: limit.value, offset: (page.value - 1) * limit.value }
+async function fetchChildPage(offset: number): Promise<{
+  rows: Row[]
+  total: number
+  fidelity: 'original' | 'legacy' | 'workspace'
+  revision: number | null
+}> {
   const current = view.value
-  switch (current.kind) {
-    case 'all': {
-      const result = await api.resources.list(params)
-      return { rows: result.items.map(fromResource), total: result.total }
+  if (current.kind === 'all') return { rows: [], total: 0, fidelity: 'workspace', revision: null }
+  const params = {
+    parent_id: current.folderId ?? 0,
+    q: query.value || undefined,
+    limit: CHILD_LIMIT,
+    offset,
+  }
+  if (current.kind === 'ws') {
+    const result = await api.workspace.children(params)
+    return {
+      rows: result.items.map((node) => rowFromNode(node, 'workspace')),
+      total: result.total,
+      fidelity: result.order_fidelity,
+      revision: result.revision,
     }
-    case 'ws': {
-      const result = await api.workspace.items({ ...params, folder: current.folderId ?? 'root' })
-      return { rows: result.items.map(fromWsItem), total: result.total }
-    }
-    case 'source': {
-      // The source root lists the whole source; a folder lists its direct entries.
-      const result = await api.sources.items(
-        current.sourceId,
-        current.folderId === null ? params : { ...params, folder: current.folderId },
-      )
-      return { rows: result.items.map(fromItem), total: result.total }
-    }
+  }
+  const result = await api.sources.children(current.sourceId, params)
+  return {
+    rows: result.items.map((node) => rowFromNode(node, 'source', current.sourceId)),
+    total: result.total,
+    fidelity: result.order_fidelity,
+    revision: result.revision,
   }
 }
 
-async function loadRows(): Promise<void> {
+async function loadRows(reset = true): Promise<void> {
   const seq = ++requestSeq
   loading.value = true
+  const current = view.value
+  if (reset) {
+    if (current.kind !== 'source') {
+      orderFidelity.value = current.kind === 'ws' ? 'workspace' : null
+      sourceRevision.value = null
+    }
+  }
   try {
-    const result = await fetchRows()
-    if (seq !== requestSeq) return
-    rows.value = result.rows
-    total.value = result.total
-    // el-table has to know the new rows before the ones in the basket can be ticked.
+    if (current.kind === 'all') {
+      const result = await api.resources.list({
+        q: query.value || undefined,
+        limit: limit.value,
+        offset: (page.value - 1) * limit.value,
+      })
+      if (seq !== requestSeq) return
+      rows.value = result.items.map(rowFromResource)
+      total.value = result.total
+    } else {
+      const result = await fetchChildPage(reset ? 0 : rows.value.length)
+      if (seq !== requestSeq) return
+      rows.value = reset ? result.rows : [...rows.value, ...result.rows]
+      total.value = result.total
+      orderFidelity.value = result.fidelity
+      sourceRevision.value = result.revision
+      if (current.kind === 'source') {
+        sourceMeta.set(current.sourceId, {
+          fidelity: result.fidelity === 'original' ? 'original' : 'legacy',
+          revision: result.revision,
+        })
+      }
+    }
     await nextTick()
-    if (seq === requestSeq) syncSelection()
   } catch (error) {
-    if (seq === requestSeq) reportError(error)
+    if (seq !== requestSeq) return
+    if (error instanceof ApiError && error.code === 'source_not_found') {
+      selectDefault()
+      await loadRows(true)
+      return
+    }
+    reportError(error)
   } finally {
     if (seq === requestSeq) loading.value = false
   }
+}
+
+async function loadMore(): Promise<void> {
+  if (loading.value || !canLoadMore.value) return
+  await loadRows(false)
 }
 
 function onFilterInput(): void {
@@ -481,7 +611,7 @@ function onFilterInput(): void {
   filterTimer = setTimeout(() => {
     query.value = keyword.value.trim()
     page.value = 1
-    void loadRows()
+    void loadRows(true)
   }, FILTER_DEBOUNCE_MS)
 }
 
@@ -489,66 +619,140 @@ function onFilterClear(): void {
   clearTimeout(filterTimer)
   query.value = ''
   page.value = 1
-  void loadRows()
+  void loadRows(true)
 }
 
 function onPageChange(): void {
-  void loadRows()
+  void loadRows(true)
 }
 
 function onPageSize(size: number): void {
   limit.value = size
   page.value = 1
-  void loadRows()
+  void loadRows(true)
 }
 
 async function refreshAll(): Promise<void> {
   await loadTree()
   await applySourceQuery()
-  await loadRows()
+  await loadRows(true)
+}
+
+// ---- opening folders and keyboard ------------------------------------------
+
+function focusTable(): void {
+  tableWrapRef.value?.focus()
+}
+
+function onRowClick(row: Row): void {
+  activeRowKey.value = row.key
+  focusTable()
+}
+
+async function openFolder(row: Row): Promise<void> {
+  if (row.kind !== 'folder' || !row.ref) return
+  if (row.context === 'workspace') {
+    const node = index.value.get(`ws-${row.node_id}`)
+    if (node) {
+      select(node)
+      return
+    }
+    view.value = { kind: 'ws', folderId: row.node_id }
+    currentKey.value = 'ws'
+  } else {
+    const sourceId = view.value.kind === 'source' ? view.value.sourceId : 0
+    if (!sourceId) return
+    await ensureSourceTree(sourceId)
+    const node = index.value.get(`src-${sourceId}-${row.node_id}`)
+    if (node) {
+      select(node)
+      return
+    }
+    view.value = { kind: 'source', sourceId, folderId: row.node_id }
+    currentKey.value = `src-${sourceId}`
+    orderFidelity.value = null
+    sourceRevision.value = null
+  }
+  resetFilter()
+  void loadRows(true)
+}
+
+function onRowDblclick(row: Row): void {
+  if (row.kind === 'folder') void openFolder(row)
+}
+
+function onTableEnter(): void {
+  const row = rows.value.find((item) => item.key === activeRowKey.value)
+  if (row?.kind === 'folder') void openFolder(row)
 }
 
 // ---- selection basket -------------------------------------------------------
 
 function entryOf(row: Row): BasketEntry {
-  const entry: BasketEntry = { context: row.context, resource_id: row.resource_id, title: row.title, url: row.url }
-  if (row.item_id !== null) entry.item_id = row.item_id
+  const entry: BasketEntry = {
+    context: row.context,
+    resource_id: row.resource_id ?? -1,
+    node_key: row.key,
+    title: row.title,
+    url: row.url,
+  }
+  if (row.context === 'workspace' && row.item_id !== null) entry.item_id = row.item_id
   return entry
 }
 
-function onSelect(_selection: Row[], row: Row): void {
+function toggleRow(row: Row): void {
+  if (row.kind !== 'bookmark') return
   if (basket.has(row.key)) basket.remove([row.key])
   else basket.add([entryOf(row)])
 }
 
-/** The header checkbox: tick every row of the current list, or clear them if all are ticked. */
+const loadedBookmarks = computed(() => rows.value.filter((row) => row.kind === 'bookmark'))
+const loadedSelectedCount = computed(() => loadedBookmarks.value.filter((row) => basket.has(row.key)).length)
+const allLoadedSelected = computed(
+  () => loadedBookmarks.value.length > 0 && loadedSelectedCount.value === loadedBookmarks.value.length,
+)
+const someLoadedSelected = computed(
+  () => loadedSelectedCount.value > 0 && loadedSelectedCount.value < loadedBookmarks.value.length,
+)
+const selectAllHint = computed(() =>
+  fullyLoaded.value
+    ? '全选当前列表的书签'
+    : `目录只加载了 ${rows.value.length} / ${total.value} 项，先点「加载更多」再全选`,
+)
+
+/** The header checkbox: tick every loaded bookmark of the current list, or clear them. */
 function onSelectAll(): void {
-  const unchecked = rows.value.filter((row) => !basket.has(row.key))
+  if (!fullyLoaded.value) return
+  const selectable = loadedBookmarks.value
+  const unchecked = selectable.filter((row) => !basket.has(row.key))
   if (unchecked.length) basket.add(unchecked.map(entryOf))
-  else basket.remove(rows.value.map((row) => row.key))
+  else basket.remove(selectable.map((row) => row.key))
 }
-
-/** Make el-table's checkboxes match the basket for the rows on screen. */
-function syncSelection(): void {
-  const table = tableRef.value
-  if (!table) return
-  table.clearSelection()
-  for (const row of rows.value) {
-    if (basket.has(row.key)) table.toggleRowSelection(row, true)
-  }
-}
-
-watch(basket.items, () => {
-  void nextTick().then(syncSelection)
-})
 
 // ---- toolbar actions --------------------------------------------------------
 
 const acting = ref(false)
 const exporting = ref(false)
 
-async function copyToWorkspace(resourceIds: number[]): Promise<void> {
-  const target = await pickerRef.value?.open()
+/** Name of a known workspace folder, 0 being the root; null means it is not a folder we know. */
+function workspaceFolderName(folderId: number): string | null {
+  if (folderId === 0) return '未整理'
+  const node = index.value.get(`ws-${folderId}`)
+  return node?.kind === 'ws-folder' ? node.label : null
+}
+
+async function copyToWorkspace(resourceIds: number[], targetFolderId?: number): Promise<void> {
+  let target: { id: number; name: string } | null
+  if (targetFolderId !== undefined) {
+    const name = workspaceFolderName(targetFolderId)
+    if (name === null) {
+      ElMessage.warning('目标目录不存在或不是文件夹，未执行复制')
+      return
+    }
+    target = { id: targetFolderId, name }
+  } else {
+    target = (await pickerRef.value?.open()) ?? null
+  }
   if (!target || acting.value) return
   acting.value = true
   try {
@@ -556,7 +760,8 @@ async function copyToWorkspace(resourceIds: number[]): Promise<void> {
       resource_ids: [...new Set(resourceIds)],
       target_folder_id: target.id,
     })
-    ElMessage.success(formatCopyResult(result, target.name))
+    const suffix = rowContext.value === 'source' ? '（普通复制，不保留来源顺序）' : ''
+    ElMessage.success(formatCopyResult(result, target.name) + suffix)
     await invalidate()
   } catch (error) {
     reportError(error)
@@ -654,13 +859,22 @@ function onRowRemove(row: Row): void {
   if (row.item_id !== null) void removeWorkspaceItems([row.item_id])
 }
 
+// ---- export -----------------------------------------------------------------
+
 type ExportScope = ExportIn['scope']
 
 function onExportCommand(command: string | number | object): void {
-  if (command === 'workspace' || command === 'folder' || command === 'items') void exportScope(command)
+  if (command === 'workspace' || command === 'folder' || command === 'items' || command === 'source') {
+    void exportScope(command)
+  }
 }
 
-async function exportScope(scope: ExportScope): Promise<void> {
+function download(blob: Blob, filename: string | null, fallback: string): void {
+  saveBlob(blob, filename ?? fallback)
+}
+
+/** Export the workspace, one workspace folder, or the chosen workspace items. */
+async function exportWorkspaceScope(scope: 'workspace' | 'folder' | 'items'): Promise<void> {
   const body: ExportIn = { scope }
   let fallbackName = 'bookmarkflow-工作区.html'
   if (scope === 'folder') {
@@ -674,12 +888,66 @@ async function exportScope(scope: ExportScope): Promise<void> {
     body.item_ids = itemIds
     fallbackName = 'bookmarkflow-所选.html'
   }
+  const { blob, filename } = await api.resources.exportHtml(body)
+  download(blob, filename, fallbackName)
+}
+
+async function confirmExport(message: string): Promise<boolean> {
+  try {
+    await ElMessageBox.confirm(message, '导出降级确认', {
+      type: 'warning',
+      confirmButtonText: '接受并导出',
+      cancelButtonText: '取消',
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+/** Export the source on screen; missing original addresses ask for an explicit degradation first. */
+async function exportSource(): Promise<{ blob: Blob; filename: string | null; missing: number | null }> {
+  const current = view.value
+  if (current.kind !== 'source') throw new Error('当前列表不是来源')
+  const body: ExportIn = { scope: 'source', source_id: current.sourceId }
+  if (current.folderId !== null) body.folder_id = current.folderId
+  if (sourceRevision.value !== null) body.expected_revision = sourceRevision.value
+
+  // Ask only when the server reports that some original addresses are actually missing.
+  try {
+    const result = await api.resources.exportHtml(body)
+    return { blob: result.blob, filename: result.filename, missing: result.missingOriginalUrlCount }
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'source_fields_unknown') {
+      const count = Number(error.detail?.missing_url_count ?? 0)
+      const ok = await confirmExport(
+        `来源里有 ${count} 条书签没有原地址，导出会改用资源当前地址。接受这一降级并继续？`,
+      )
+      if (ok) {
+        body.allow_incomplete = true
+        const result = await api.resources.exportHtml(body)
+        return { blob: result.blob, filename: result.filename, missing: result.missingOriginalUrlCount }
+      }
+      throw new Error('__cancelled__')
+    }
+    throw error
+  }
+}
+
+async function exportScope(scope: ExportScope): Promise<void> {
   exporting.value = true
   try {
-    const { blob, filename } = await api.resources.exportHtml(body)
-    saveBlob(blob, filename ?? fallbackName)
+    if (scope === 'source') {
+      const { blob, filename, missing } = await exportSource()
+      download(blob, filename, `bookmarkflow-${currentSourceName.value}.html`)
+      if (missing && missing > 0) {
+        ElMessage.info(`导出完成；其中 ${missing} 条使用了资源当前地址`)
+      }
+    } else {
+      await exportWorkspaceScope(scope)
+    }
   } catch (error) {
-    reportError(error)
+    if (!(error instanceof Error && error.message === '__cancelled__')) reportError(error)
   } finally {
     exporting.value = false
   }
@@ -687,6 +955,134 @@ async function exportScope(scope: ExportScope): Promise<void> {
 
 function openResource(resourceId: number): void {
   drawerRef.value?.open(resourceId)
+}
+
+function openRow(row: Row): void {
+  if (row.resource_id !== null) openResource(row.resource_id)
+}
+
+function addRowToWorkspace(row: Row): void {
+  if (row.resource_id !== null) void copyToWorkspace([row.resource_id])
+}
+
+function deleteRow(row: Row): void {
+  if (row.resource_id !== null) void deleteResources([row.resource_id])
+}
+
+// ---- source copies ----------------------------------------------------------
+
+/** Revision and fidelity of a source; read from its root children page and cached. */
+async function resolveSourceMeta(sourceId: number): Promise<SourceMeta> {
+  const cached = sourceMeta.get(sourceId)
+  if (cached) return cached
+  const page = await api.sources.children(sourceId, { parent_id: 0, limit: 1 })
+  const meta: SourceMeta = {
+    fidelity: page.order_fidelity === 'original' ? 'original' : 'legacy',
+    revision: page.revision,
+  }
+  sourceMeta.set(sourceId, meta)
+  if (view.value.kind === 'source' && view.value.sourceId === sourceId) {
+    orderFidelity.value = meta.fidelity
+    sourceRevision.value = meta.revision
+  }
+  return meta
+}
+
+function formatStructureCopy(result: { added: unknown[]; folder_ids: number[] }, targetName: string): string {
+  return `已按结构复制到「${targetName}」：${result.added.length} 条书签、${result.folder_ids.length} 个目录`
+}
+
+/** Copy one source node (null = whole source) with its names, empty folders and order. */
+async function copyStructureRef(
+  sourceId: number,
+  ref: NodeRef | null,
+  targetId: number,
+  targetName: string,
+): Promise<void> {
+  const meta = await resolveSourceMeta(sourceId)
+  if (meta.revision === null) {
+    if (ref === null || ref.kind === 'folder') {
+      await plainCopySource(sourceId, ref?.id ?? null, targetId, targetName)
+    } else {
+      ElMessage.warning('该来源来自旧版镜像，无法按结构复制单个书签；请用「普通复制」，或复制整个来源/目录')
+    }
+    return
+  }
+  const result = await api.workspace.copySourceStructure({
+    source_id: sourceId,
+    source_ref: ref,
+    target_parent_id: targetId,
+    expected_revision: meta.revision,
+  })
+  ElMessage.success(formatStructureCopy(result, targetName))
+  await invalidate()
+}
+
+/** The old merge copy: keeps folders but not the source's mixed order. */
+async function plainCopySource(
+  sourceId: number,
+  folderId: number | null,
+  targetId: number,
+  targetName: string,
+): Promise<void> {
+  const result = await api.workspace.copySource({
+    source_id: sourceId,
+    source_folder_id: folderId,
+    target_folder_id: targetId,
+  })
+  ElMessage.success(`${formatCopyResult(result, targetName)}（普通复制，不保留来源顺序）`)
+  await invalidate()
+}
+
+async function copyStructureRow(row: Row): Promise<void> {
+  if (!row.ref || view.value.kind !== 'source') return
+  const sourceId = view.value.sourceId
+  const target = await pickerRef.value?.open()
+  if (!target || acting.value) return
+  acting.value = true
+  try {
+    await copyStructureRef(sourceId, row.ref, target.id, target.name)
+  } catch (error) {
+    reportError(error)
+  } finally {
+    acting.value = false
+  }
+}
+
+async function copyPlainRow(row: Row): Promise<void> {
+  if (!row.resource_id) return
+  await copyToWorkspace([row.resource_id])
+}
+
+async function copyPlainFolder(row: Row): Promise<void> {
+  if (!row.ref || view.value.kind !== 'source') return
+  const target = await pickerRef.value?.open()
+  if (!target || acting.value) return
+  acting.value = true
+  try {
+    await plainCopySource(view.value.sourceId, row.node_id, target.id, target.name)
+  } catch (error) {
+    reportError(error)
+  } finally {
+    acting.value = false
+  }
+}
+
+/** Toolbar copy of the source (or source folder) on screen; structure copy when the snapshot allows. */
+async function copyCurrentSource(): Promise<void> {
+  const current = view.value
+  if (current.kind !== 'source') return
+  const target = await pickerRef.value?.open()
+  if (!target || acting.value) return
+  acting.value = true
+  try {
+    const ref: NodeRef | null = current.folderId === null ? null : { kind: 'folder', id: current.folderId }
+    await copyStructureRef(current.sourceId, ref, target.id, target.name)
+  } catch (error) {
+    reportError(error)
+  } finally {
+    acting.value = false
+  }
 }
 
 // ---- workspace folders ------------------------------------------------------
@@ -759,24 +1155,32 @@ async function deleteFolder(data: TreeNodeData): Promise<void> {
 let draggedRow: Row | null = null
 
 /** Only the workspace root and workspace folders accept drops; `0` is the root. */
-function folderIdOf(node: TreeNodeModel): number | null {
+function folderIdOf(node: TreeNodeModel | null | undefined): number | null {
+  if (!node) return null
   if (node.kind === 'ws') return 0
   return node.kind === 'ws-folder' ? node.folderId : null
+}
+
+function parentFolderIdOf(key: string): number {
+  const parent = parents.get(key) ?? null
+  return folderIdOf(parent) ?? 0
 }
 
 // --- table rows onto the tree (native HTML5 drag and drop) ---
 
 function onRowDragStart(row: Row, event: DragEvent): void {
   draggedRow = row
+  dropIndicator.value = null
   if (!event.dataTransfer) return
   event.dataTransfer.effectAllowed = row.context === 'workspace' ? 'move' : 'copy'
   // Firefox does not start a drag unless data is set.
-  event.dataTransfer.setData('text/plain', row.url)
+  event.dataTransfer.setData('text/plain', row.url || row.title)
 }
 
 function onRowDragEnd(): void {
   draggedRow = null
   dropKey.value = null
+  dropIndicator.value = null
 }
 
 function rowDropTarget(event: DragEvent): TreeNodeModel | null {
@@ -822,20 +1226,146 @@ function onPanelDrop(event: DragEvent): void {
   const target = rowDropTarget(event)
   draggedRow = null
   dropKey.value = null
-  if (target && acceptsRow(target, row)) void dropRow(row, folderIdOf(target) as number)
+  if (!target || !acceptsRow(target, row)) return
+  const targetFolderId = folderIdOf(target)
+  if (targetFolderId === null) return
+  void dropRow(row, targetFolderId)
 }
 
+/** A row dropped on a workspace folder: move a workspace node, copy a source node, add a resource. */
 async function dropRow(row: Row, targetFolderId: number): Promise<void> {
   try {
-    if (row.context === 'workspace' && row.item_id !== null) {
-      await api.workspace.move({ item_ids: [row.item_id], target_folder_id: targetFolderId })
-    } else {
-      await api.workspace.copy({ resource_ids: [row.resource_id], target_folder_id: targetFolderId })
+    if (row.context === 'workspace' && row.ref) {
+      await api.workspace.moveNode({
+        node: row.ref,
+        destination: 'inside',
+        anchor: targetFolderId === 0 ? undefined : { kind: 'folder', id: targetFolderId },
+        expected_parent_id: currentParentId.value,
+        target_parent_id: targetFolderId,
+      })
+      ElMessage.success(`已移动「${row.title}」`)
+      await invalidate()
+      return
     }
-    await invalidate()
+    if (row.context === 'source' && view.value.kind === 'source') {
+      const sourceId = view.value.sourceId
+      const meta = await resolveSourceMeta(sourceId)
+      if (meta.revision === null) {
+        // A legacy source has no reliable structure; keep the old merge copy.
+        if (row.kind === 'bookmark' && row.resource_id !== null) await copyToWorkspace([row.resource_id], targetFolderId)
+        else if (row.kind === 'folder') await plainCopySource(sourceId, row.node_id, targetFolderId, folderName(targetFolderId))
+        return
+      }
+      if (row.ref) await copyStructureRef(sourceId, row.ref, targetFolderId, folderName(targetFolderId))
+      return
+    }
+    if (row.resource_id) await copyToWorkspace([row.resource_id], targetFolderId)
   } catch (error) {
     reportError(error)
   }
+}
+
+function folderName(folderId: number): string {
+  if (folderId === 0) return '未整理'
+  return index.value.get(`ws-${folderId}`)?.label ?? '目标目录'
+}
+
+// --- table rows reordered inside the workspace list ---
+
+function tableDropTarget(event: DragEvent): { row: Row; element: HTMLElement } | null {
+  const element = (event.target as Element | null)?.closest('tr.el-table__row') as HTMLElement | null
+  if (!element) return null
+  const body = element.parentElement
+  if (!body) return null
+  const index = Array.from(body.children).indexOf(element)
+  const row = rows.value[index]
+  return row ? { row, element } : null
+}
+
+function onTableDragOver(event: DragEvent): void {
+  if (!draggedRow) return
+  const current = view.value
+  const target = tableDropTarget(event)
+  if (
+    current.kind !== 'ws' ||
+    draggedRow.context !== 'workspace' ||
+    !draggedRow.ref ||
+    !target ||
+    target.row.context !== 'workspace' ||
+    !target.row.ref ||
+    target.row.key === draggedRow.key
+  ) {
+    dropIndicator.value = null
+    return
+  }
+  const mode = dropZone(target.element.getBoundingClientRect(), event.clientY, target.row.kind)
+  const allowed = mode === 'inside' ? target.row.kind === 'folder' : relativeReorderAllowed.value
+  if (!allowed) {
+    dropIndicator.value = null
+    return
+  }
+  event.preventDefault()
+  event.stopPropagation()
+  if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+  dropIndicator.value = { key: target.row.key, mode }
+}
+
+function onTableDragLeave(event: DragEvent): void {
+  if (!(event.currentTarget as Element).contains(event.relatedTarget as Node | null)) {
+    dropIndicator.value = null
+  }
+}
+
+function onTableDrop(event: DragEvent): void {
+  const indicator = dropIndicator.value
+  const drag = draggedRow
+  dropIndicator.value = null
+  if (!indicator || !drag) return
+  const target = rows.value.find((row) => row.key === indicator.key)
+  if (!target || !target.ref) return
+  event.preventDefault()
+  event.stopPropagation()
+  void moveRow(drag, target, indicator.mode)
+}
+
+/**
+ * Move one workspace node next to a target row or into a target folder.
+ * `before`/`after` use the target as the anchor; `inside` uses the target folder itself.
+ */
+async function moveRow(drag: Row, target: Row, mode: DropMode): Promise<void> {
+  if (!drag.ref || !target.ref) return
+  const targetParent = mode === 'inside' ? target.node_id : target.parent_id
+  const anchor: NodeRef | undefined =
+    mode === 'inside' ? { kind: 'folder', id: target.node_id } : target.ref
+  try {
+    await api.workspace.moveNode({
+      node: drag.ref,
+      destination: mode,
+      anchor,
+      expected_parent_id: currentParentId.value,
+      target_parent_id: targetParent,
+    })
+    ElMessage.success('顺序已更新')
+    await invalidate()
+  } catch (error) {
+    if (error instanceof ApiError && error.code === 'workspace_cycle') {
+      ElMessage.warning('不能把目录移进它自己或它的子目录')
+      return
+    }
+    if (error instanceof ApiError && error.code === 'workspace_order_changed') {
+      ElMessage.warning('内容已经变化，已刷新列表，请重新拖动')
+      await loadRows(true)
+      return
+    }
+    reportError(error)
+  }
+}
+
+function rowClassName({ row }: { row: Row }): string {
+  const classes: string[] = []
+  if (row.kind === 'folder') classes.push('is-folder')
+  if (dropIndicator.value?.key === row.key) classes.push(`drop-${dropIndicator.value.mode}`)
+  return classes.join(' ')
 }
 
 // --- tree nodes (el-tree's own dragging) ---
@@ -868,44 +1398,51 @@ const allowDrop: AllowDropFunction = (dragging, dropNode, type) => {
   return type === 'inner'
 }
 
-/**
- * `position` of a folder dropped before or after another one; left out for anything else, so
- * that the server appends it. el-tree has already moved the folder among its new siblings, and
- * the server numbers each folder's children from its first one, so the folder's index is where
- * it must land.
- */
-function dropPosition(drag: WsFolderNodeModel, parent: TreeNodeModel | undefined): { position?: number } {
-  const siblings = parent && 'children' in parent ? parent.children ?? [] : []
-  const index = siblings.indexOf(drag)
-  const first = siblings[0]
-  if (index < 0 || !first || first.kind !== 'ws-folder') return {}
-  return { position: first.position + index }
-}
-
 function onNodeDrop(draggingNode: DragNode, dropNode: DragNode, dropType: NodeDropType): void {
+  if (dropType === 'none') return
   // el-tree hands out reactive copies of the nodes; the tree model keeps the plain objects.
   const drag = toRaw(modelOf(draggingNode.data))
   const target = toRaw(modelOf(dropNode.data))
-  // Dropped inside a node, or next to a folder, which means into that folder's parent.
-  const parent = dropType === 'inner' ? target : (parents.get(target.key) ?? undefined)
-  const targetFolderId = parent ? folderIdOf(parent) : null
+  const targetFolderId = dropType === 'inner' ? folderIdOf(target) : folderIdOf(parents.get(target.key) ?? null)
   if (targetFolderId === null) return
   void (async () => {
     try {
       if (drag.kind === 'ws-folder') {
-        await api.workspace.updateFolder(drag.folderId, {
-          parent_id: targetFolderId,
-          ...(dropType === 'inner' ? {} : dropPosition(drag, parent)),
+        const destination: DropMode = dropType === 'inner' ? 'inside' : dropType
+        const anchor: NodeRef | undefined =
+          destination === 'inside'
+            ? target.kind === 'ws-folder'
+              ? { kind: 'folder', id: target.folderId }
+              : undefined
+            : { kind: 'folder', id: (target as WsFolderNodeModel).folderId }
+        await api.workspace.moveNode({
+          node: { kind: 'folder', id: drag.folderId },
+          destination,
+          anchor,
+          expected_parent_id: parentFolderIdOf(drag.key),
+          target_parent_id: targetFolderId,
         })
       } else if (drag.kind === 'source' || drag.kind === 'source-folder') {
-        await api.workspace.copySource({
-          source_id: drag.sourceId,
-          source_folder_id: drag.kind === 'source-folder' ? drag.sourceFolderId : null,
-          target_folder_id: targetFolderId,
-        })
+        const ref: NodeRef | null = drag.kind === 'source-folder' ? { kind: 'folder', id: drag.sourceFolderId } : null
+        // copyStructureRef refreshes through invalidate itself; nothing more to do.
+        await copyStructureRef(
+          drag.sourceId,
+          ref,
+          targetFolderId,
+          target.kind === 'ws' ? '未整理' : target.label,
+        )
+        return
       }
     } catch (error) {
-      reportError(error)
+      if (error instanceof ApiError && error.code === 'workspace_cycle') {
+        ElMessage.warning('不能把目录移进它自己或它的子目录')
+        await loadRows(true)
+      } else if (error instanceof ApiError && error.code === 'workspace_order_changed') {
+        ElMessage.warning('内容已经变化，已刷新列表，请重新拖动')
+        await loadRows(true)
+      } else {
+        reportError(error)
+      }
     }
     // el-tree has already moved the node on screen; rebuild it from the server either way.
     await invalidate()
@@ -997,7 +1534,22 @@ watch(
         <el-button :icon="Upload" @click="importRef?.open()">导入</el-button>
         <el-button :icon="FolderAdd" @click="createFolder">新建文件夹</el-button>
         <span class="res-sep" aria-hidden="true"></span>
-        <el-button :disabled="!pickedResources.length || acting" @click="copyToWorkspace(pickedResources)">复制到…</el-button>
+        <el-button
+          :disabled="!pickedResources.length || acting"
+          :title="rowContext === 'source' ? '只复制资源，不保留来源顺序' : ''"
+          @click="copyToWorkspace(pickedResources)"
+        >
+          {{ rowContext === 'source' ? '复制资源到…' : '复制到…' }}
+        </el-button>
+        <el-button
+          v-if="rowContext === 'source' && (sourceRevision !== null || orderFidelity === 'legacy')"
+          :icon="CopyDocument"
+          :disabled="acting"
+          :title="sourceRevision !== null ? '保留目录、同名项、空目录和原始顺序' : '旧来源只能普通复制，不保留顺序'"
+          @click="copyCurrentSource"
+        >
+          {{ sourceRevision !== null ? '按结构复制当前目录' : '普通复制当前目录' }}
+        </el-button>
         <el-button :disabled="!pickedItems.length || acting" @click="moveSelectionTo">移动到…</el-button>
         <el-button :disabled="!removableCount || acting" :title="removeHint" @click="removeSelection">移除</el-button>
         <el-dropdown trigger="click" @command="onExportCommand">
@@ -1008,7 +1560,12 @@ watch(
           <template #dropdown>
             <el-dropdown-menu>
               <el-dropdown-item command="workspace">整个工作区</el-dropdown-item>
-              <el-dropdown-item command="folder" :disabled="!currentFolder">当前目录</el-dropdown-item>
+              <el-dropdown-item command="folder" :disabled="view.kind !== 'ws' || !currentFolder">
+                当前工作区目录
+              </el-dropdown-item>
+              <el-dropdown-item v-if="view.kind === 'source'" command="source">
+                {{ view.folderId === null ? '当前来源' : '当前来源目录' }}
+              </el-dropdown-item>
               <el-dropdown-item command="items" :disabled="!pickedItems.length" divided>
                 所选（{{ pickedItems.length }}）
               </el-dropdown-item>
@@ -1030,23 +1587,97 @@ watch(
         />
       </div>
 
-      <div class="res-table-wrap">
+      <div class="res-crumbs">
+        <el-button
+          class="res-back"
+          link
+          :icon="ArrowLeft"
+          :disabled="!canGoUp"
+          title="返回上级目录"
+          @click="goUp"
+        />
+        <div class="res-crumb-path">
+          <template v-for="(crumb, position) in crumbs" :key="crumb.key">
+            <span v-if="position > 0" class="res-crumb-sep">/</span>
+            <el-button
+              link
+              class="res-crumb"
+              :class="{ 'is-current': crumb.key === currentKey }"
+              :title="crumb.label"
+              @click="goCrumb(crumb)"
+            >
+              {{ crumb.label }}
+            </el-button>
+          </template>
+        </div>
+        <el-tag
+          v-if="view.kind === 'source' && orderFidelity !== null"
+          size="small"
+          :type="orderFidelity === 'legacy' ? 'warning' : 'info'"
+          effect="plain"
+          class="res-fidelity"
+        >
+          {{ orderFidelity === 'legacy' ? '原始顺序未知' : '原始顺序' }}
+        </el-tag>
+      </div>
+
+      <div v-if="noticeList.length" class="res-notices">
+        <el-alert
+          v-for="notice in noticeList"
+          :key="notice.title"
+          :type="notice.type"
+          :title="notice.title"
+          :description="notice.desc"
+          :closable="false"
+          show-icon
+        />
+      </div>
+
+      <div
+        ref="tableWrapRef"
+        class="res-table-wrap"
+        tabindex="0"
+        aria-label="书签列表，按 Enter 打开当前目录"
+        @keydown.enter.stop.prevent="onTableEnter"
+        @dragover.capture="onTableDragOver"
+        @dragleave="onTableDragLeave"
+        @drop.capture="onTableDrop"
+      >
         <el-table
-          ref="tableRef"
           v-loading="loading"
           :data="rows"
           row-key="key"
           height="100%"
-          @select="onSelect"
-          @select-all="onSelectAll"
+          :row-class-name="rowClassName"
+          @row-click="onRowClick"
+          @row-dblclick="onRowDblclick"
         >
-          <el-table-column type="selection" width="36" reserve-selection />
+          <el-table-column width="36" class-name="res-select-col">
+            <template #header>
+              <el-checkbox
+                :model-value="allLoadedSelected"
+                :indeterminate="someLoadedSelected"
+                :disabled="!fullyLoaded"
+                :title="selectAllHint"
+                aria-label="全选已加载的书签"
+                @change="onSelectAll"
+              />
+            </template>
+            <template #default="{ row }: { row: Row }">
+              <el-checkbox
+                :model-value="basket.has(row.key)"
+                :disabled="row.kind !== 'bookmark'"
+                :aria-label="`选择「${row.title}」`"
+                @change="toggleRow(row)"
+              />
+            </template>
+          </el-table-column>
           <el-table-column width="36">
             <template #default="{ row }: { row: Row }">
               <span
                 class="res-handle"
                 draggable="true"
-                title="拖到左侧的工作区目录"
+                :title="row.context === 'workspace' ? '拖到左侧目录，或在列表中调整顺序' : '拖到左侧的工作区目录'"
                 @dragstart="onRowDragStart(row, $event)"
                 @dragend="onRowDragEnd"
               >
@@ -1056,15 +1687,31 @@ watch(
           </el-table-column>
           <el-table-column label="标题" min-width="195">
             <template #default="{ row }: { row: Row }">
-              <el-button link class="res-title" :title="row.title" @click="openResource(row.resource_id)">
+              <el-button
+                v-if="row.kind === 'folder'"
+                link
+                class="res-title res-folder-title"
+                :title="row.title"
+                @click="openFolder(row)"
+              >
+                <el-icon class="res-folder-icon"><Folder /></el-icon>
+                <span class="res-ellipsis">{{ row.title }}</span>
+              </el-button>
+              <el-button v-else link class="res-title" :title="row.title" @click="openRow(row)">
                 <span class="res-ellipsis">{{ row.title }}</span>
               </el-button>
             </template>
           </el-table-column>
-          <el-table-column label="地址" min-width="190">
+          <el-table-column
+            label="地址"
+            min-width="190"
+            class-name="res-address-col"
+            label-class-name="res-address-col"
+          >
             <template #default="{ row }: { row: Row }">
+              <span v-if="row.kind === 'folder'" class="res-folder-hint">目录</span>
               <a
-                v-if="isWebUrl(row.url)"
+                v-else-if="isWebUrl(row.url)"
                 class="res-ellipsis res-url"
                 :href="row.url"
                 target="_blank"
@@ -1076,7 +1723,7 @@ watch(
               <span v-else class="res-ellipsis" :title="row.url">{{ row.url }}</span>
             </template>
           </el-table-column>
-          <el-table-column v-if="rowContext !== 'source'" label="来源" min-width="105">
+          <el-table-column v-if="rowContext === 'all'" label="来源" min-width="105">
             <template #default="{ row }: { row: Row }">
               <span class="res-source">
                 <span class="res-ellipsis" :title="namesOf(row)">{{ namesOf(row) }}</span>
@@ -1084,22 +1731,39 @@ watch(
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="添加时间" width="148" class-name="res-time">
+          <el-table-column
+            label="添加时间"
+            width="148"
+            class-name="res-time"
+            label-class-name="res-time-col"
+          >
             <template #default="{ row }: { row: Row }">{{ formatTime(row.added_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" :width="rowContext === 'all' ? 132 : 96" fixed="right">
+          <el-table-column label="操作" :width="rowContext === 'all' ? 132 : 154" fixed="right">
             <template #default="{ row }: { row: Row }">
+              <template v-if="row.context === 'source'">
+                <el-button
+                  v-if="sourceRevision !== null"
+                  link
+                  type="primary"
+                  :disabled="acting"
+                  @click="copyStructureRow(row)"
+                >
+                  按结构复制
+                </el-button>
+                <el-button
+                  v-else
+                  link
+                  type="primary"
+                  :disabled="acting"
+                  :title="row.kind === 'folder' ? '普通复制目录，不保留来源顺序' : '普通复制资源，不保留来源顺序'"
+                  @click="row.kind === 'folder' ? copyPlainFolder(row) : copyPlainRow(row)"
+                >
+                  普通复制
+                </el-button>
+              </template>
               <el-button
-                v-if="rowContext === 'source' || rowContext === 'all'"
-                link
-                type="primary"
-                :disabled="acting"
-                @click="copyToWorkspace([row.resource_id])"
-              >
-                {{ rowContext === 'source' ? '复制到工作区' : '加入工作区' }}
-              </el-button>
-              <el-button
-                v-if="rowContext === 'workspace'"
+                v-if="row.context === 'workspace' && row.kind === 'bookmark'"
                 link
                 type="primary"
                 :disabled="acting"
@@ -1107,15 +1771,14 @@ watch(
               >
                 移出工作区
               </el-button>
-              <el-button
-                v-if="rowContext === 'all'"
-                link
-                type="danger"
-                :disabled="acting"
-                @click="deleteResources([row.resource_id])"
-              >
-                删除
-              </el-button>
+              <template v-if="row.context === 'all'">
+                <el-button link type="primary" :disabled="acting" @click="addRowToWorkspace(row)">
+                  加入工作区
+                </el-button>
+                <el-button link type="danger" :disabled="acting" @click="deleteRow(row)">
+                  删除
+                </el-button>
+              </template>
             </template>
           </el-table-column>
           <template #empty>
@@ -1132,7 +1795,12 @@ watch(
         </el-table>
       </div>
 
+      <div v-if="isChildrenView" class="res-child-footer">
+        <span class="res-child-total">已显示 {{ rows.length }} / 共 {{ total }} 项</span>
+        <el-button v-if="canLoadMore" size="small" :loading="loading" @click="loadMore">加载更多</el-button>
+      </div>
       <el-pagination
+        v-else
         v-model:current-page="page"
         class="res-pagination"
         :page-size="limit"
@@ -1315,14 +1983,100 @@ watch(
   margin-left: var(--space-1);
 }
 
+/* breadcrumb */
+
+.res-crumbs {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-1);
+  min-width: 0;
+  margin-bottom: var(--space-2);
+}
+
+.res-back {
+  flex: none;
+}
+
+.res-crumb-path {
+  display: flex;
+  flex: 1;
+  align-items: center;
+  min-width: 0;
+  overflow: hidden;
+}
+
+.res-crumb {
+  max-width: 220px;
+  overflow: hidden;
+  color: var(--text-2);
+  font-size: var(--text-12);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.res-crumb.is-current {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.res-crumb-sep {
+  flex: none;
+  margin: 0 var(--space-1);
+  color: var(--text-4);
+  font-size: var(--text-11);
+}
+
+.res-fidelity {
+  flex: none;
+}
+
+.res-notices {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--space-1);
+  margin-bottom: var(--space-2);
+}
+
+.res-notices :deep(.el-alert) {
+  padding: var(--space-2) var(--space-3);
+}
+
+.res-notices :deep(.el-alert__title) {
+  font-size: var(--text-12);
+}
+
+.res-notices :deep(.el-alert__description) {
+  margin-top: 2px;
+  font-size: var(--text-12);
+  line-height: 1.5;
+}
+
 .res-table-wrap {
   flex: 1 1 0;
   min-height: 0;
+  outline: none;
 }
 
 .res-pagination {
   margin-top: var(--space-2);
   justify-content: flex-end;
+}
+
+.res-child-footer {
+  display: flex;
+  flex: none;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--space-3);
+  margin-top: var(--space-2);
+}
+
+.res-child-total {
+  color: var(--text-3);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
 }
 
 /* table cells */
@@ -1365,6 +2119,20 @@ watch(
   min-width: 0;
 }
 
+.res-folder-title {
+  gap: var(--space-1);
+}
+
+.res-folder-icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.res-folder-hint {
+  color: var(--text-4);
+  font-size: var(--text-12);
+}
+
 .res-url {
   color: var(--brand-strong);
   text-decoration: none;
@@ -1382,6 +2150,20 @@ watch(
 
 .res-table-wrap :deep(.res-time .cell) {
   white-space: nowrap;
+}
+
+/* drop indicators for table reordering */
+
+.res-table-wrap :deep(.el-table__row.drop-before > td) {
+  box-shadow: inset 0 2px 0 var(--brand);
+}
+
+.res-table-wrap :deep(.el-table__row.drop-after > td) {
+  box-shadow: inset 0 -2px 0 var(--brand);
+}
+
+.res-table-wrap :deep(.el-table__row.drop-inside > td) {
+  background: var(--tint-brand);
 }
 
 /* empty state */
@@ -1414,5 +2196,27 @@ watch(
 
 .res-empty :deep(.el-button) {
   margin-top: var(--space-3);
+}
+
+@media (max-width: 900px) {
+  .res-crumb {
+    max-width: 120px;
+  }
+
+  .res-filter {
+    width: 150px;
+  }
+
+  /* The fixed action column would otherwise sit on top of the address and time cells. */
+  .res-table-wrap :deep(.res-address-col),
+  .res-table-wrap :deep(.res-time),
+  .res-table-wrap :deep(.res-time-col) {
+    display: none;
+  }
+
+  .res-table-wrap :deep(.el-table__cell .cell) {
+    padding-right: var(--space-2);
+    padding-left: var(--space-2);
+  }
 }
 </style>

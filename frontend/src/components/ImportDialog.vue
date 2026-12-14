@@ -5,7 +5,7 @@ import type { UploadUserFile } from 'element-plus'
 import { Check, Monitor, UploadFilled } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
-import { messageOf } from '../api/client'
+import { ApiError, messageOf } from '../api/client'
 import type { BrowserProfile, DiscoveredBrowser, ImportReport, ScanTarget, SourceInfo } from '../api/types'
 import { formatSkipReason, formatTime, skippedTotal } from '../utils/format'
 import { reportError } from '../utils/ui'
@@ -84,16 +84,38 @@ async function open(): Promise<void> {
   }
 }
 
-/** Run one step; its failure is reported as text instead of hiding the other step's result. */
+/**
+ * Run one step; its failure is reported as text instead of hiding the other step's result.
+ *
+ * An empty import that would replace an existing mirror is refused with
+ * `empty_replace_requires_confirmation`. Only after the user confirms is the same step retried
+ * with `allow_empty_replace: true`; the backend then replaces the mirror (after its own backup).
+ */
 async function runStep(
   name: string,
-  step: () => Promise<ImportReport[]>,
+  step: (allowEmptyReplace: boolean) => Promise<ImportReport[]>,
   expected?: number,
 ): Promise<StepOutcome> {
   try {
-    return { name, reports: await step(), error: '', expected }
+    return { name, reports: await step(false), error: '', expected }
   } catch (error) {
-    return { name, reports: [], error: messageOf(error) }
+    if (error instanceof ApiError && error.code === 'empty_replace_requires_confirmation') {
+      try {
+        await ElMessageBox.confirm(
+          '这次导入没有产生任何目录或书签，继续会用空镜像替换同名来源（工作区不受影响，替换前自动备份，之前的撤销历史会清空）。确认替换？',
+          '确认空导入',
+          { type: 'warning', confirmButtonText: '清空并替换', cancelButtonText: '取消' },
+        )
+      } catch {
+        return { name, reports: [], error: '已取消：空导入会清空来源镜像，未做改动', expected }
+      }
+      try {
+        return { name, reports: await step(true), error: '', expected }
+      } catch (retryError) {
+        return { name, reports: [], error: messageOf(retryError), expected }
+      }
+    }
+    return { name, reports: [], error: messageOf(error), expected }
   }
 }
 
@@ -122,8 +144,12 @@ async function runImport(): Promise<void> {
   importing.value = true
   try {
     const results: StepOutcome[] = []
-    if (targets.length) results.push(await runStep('本机浏览器', () => api.sources.scan(targets), expected))
-    if (picked.length) results.push(await runStep('书签 HTML 文件', () => api.sources.importHtml(picked)))
+    if (targets.length) {
+      results.push(await runStep('本机浏览器', (allow) => api.sources.scan(targets, allow), expected))
+    }
+    if (picked.length) {
+      results.push(await runStep('书签 HTML 文件', (allow) => api.sources.importHtml(picked, allow)))
+    }
     outcomes.value = results
     // The selections are consumed; the "已导入" marks are re-read from the server.
     profiles.value.forEach((p) => {

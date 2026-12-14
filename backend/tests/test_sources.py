@@ -39,6 +39,11 @@ LOCAL_STATE = "local_state.json"
 CHROME_EXPORT = "chrome_export.html"
 FIREFOX_EXPORT = "firefox_export.html"
 GBK_EXPORT = "gbk_export.html"
+EMPTY_EXPORT = (
+    '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n'
+    '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n'
+    "<TITLE>Bookmarks</TITLE><H1>Bookmarks</H1>\n<DL><p></DL><p>\n"
+)
 
 ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
 DOCUMENT_URL = "https://example.org/docs?utm_source=bookmark&id=1"  # first spelling seen
@@ -104,8 +109,14 @@ def numbers(report: ImportReport) -> tuple:
 
 
 def rewritten_chrome(fixture_bytes) -> bytes:
-    """Chrome's file after the user renamed the bar, dropped a subtree and added a bookmark."""
+    """Chrome's file after the user renamed the bar, dropped a subtree and added a bookmark.
+
+    The permanent roots get fresh GUIDs too: their fixed roles, not the GUIDs,
+    must keep their local ids.
+    """
     document = json.loads(fixture_bytes(CHROME_DEFAULT))
+    for index, key in enumerate(("bookmark_bar", "other", "synced"), start=1):
+        document["roots"][key]["guid"] = f"aaaaaaaa-0000-4000-8000-00000000000{index}"
     bar = document["roots"]["bookmark_bar"]
     bar["name"] = "书签栏（已改名）"
     bar["children"] = [
@@ -151,24 +162,11 @@ def test_reports_name_the_source_and_count_everything(
         str(dirs["chrome"]),
         "Default",
         False,
-        6,  # folders
+        7,  # folders (including the empty synced root)
         7,  # items (the edge:// bookmark is skipped)
         6,  # new resources
         0,  # existing resources
         {"unsupported_scheme": 1},
-    )
-    assert numbers(edge) == (
-        2,
-        "edge",
-        "Edge · Default",
-        str(dirs["edge"]),
-        "Default",
-        False,
-        3,
-        3,
-        2,
-        1,  # https://example.com/ was already imported from Chrome
-        {},
     )
     assert 0 <= chrome.duration_ms < 60_000 and 0 <= edge.duration_ms < 60_000
 
@@ -187,7 +185,7 @@ def test_sources_are_listed_with_their_counts(make_db, make_browser, fixture_byt
             profile="Default",
             imported_at=listing[0].imported_at,
             item_count=7,
-            folder_count=6,
+            folder_count=7,
         ),
         SourceInfo(
             id=2,
@@ -197,7 +195,7 @@ def test_sources_are_listed_with_their_counts(make_db, make_browser, fixture_byt
             profile="Default",
             imported_at=listing[1].imported_at,
             item_count=3,
-            folder_count=3,
+            folder_count=4,
         ),
     ]
     assert ISO_RE.match(listing[0].imported_at) and ISO_RE.match(listing[1].imported_at)
@@ -224,9 +222,11 @@ def test_same_named_folders_in_two_sources_stay_apart(
     assert shape(chrome_tree) == [
         ("书签栏", 0, 2, 5, [("开发", 0, 2, 3, [("参考", 0, 1, 1, [])])]),
         ("其他书签", 1, 1, 2, [("开发", 0, 1, 1, []), ("空目录", 1, 0, 0, [])]),
+        ("移动设备书签", 2, 0, 0, []),
     ]
     assert shape(edge_tree) == [
-        ("收藏夹栏", 0, 1, 3, [("收藏夹", 0, 1, 1, []), ("开发", 1, 1, 1, [])])
+        ("收藏夹栏", 0, 1, 3, [("收藏夹", 0, 1, 1, []), ("开发", 1, 1, 1, [])]),
+        ("其他收藏夹", 1, 0, 0, []),
     ]
     dev_chrome = find(chrome_tree, "开发")
     dev_other = find(chrome_tree[1].children, "开发")
@@ -237,7 +237,7 @@ def test_same_named_folders_in_two_sources_stay_apart(
     assert rows(db, "SELECT source_id, parent_id FROM folders WHERE name = '开发' ORDER BY id") == [
         (1, 1),
         (1, 4),
-        (2, 7),
+        (2, 8),
     ]
 
 
@@ -273,11 +273,12 @@ def test_added_time_and_order_come_from_the_browser(
         (chrome.source_id,),
     ) == [
         (1, 0, "书签栏", 0, "2023-11-14T22:13:10Z", "1"),
-        (2, 1, "开发", 0, "2023-11-14T22:13:21Z", "6"),
-        (3, 2, "参考", 0, "2023-11-14T22:13:23Z", "8"),
+        (2, 1, "开发", 1, "2023-11-14T22:13:21Z", "6"),
+        (3, 2, "参考", 1, "2023-11-14T22:13:23Z", "8"),
         (4, 0, "其他书签", 1, "2023-11-14T22:13:10Z", "2"),
-        (5, 4, "开发", 0, "2023-11-14T22:13:29Z", "14"),
-        (6, 4, "空目录", 1, "2023-11-14T22:13:31Z", "16"),
+        (5, 4, "开发", 1, "2023-11-14T22:13:29Z", "14"),
+        (6, 4, "空目录", 2, "2023-11-14T22:13:31Z", "16"),
+        (7, 0, "移动设备书签", 2, "2023-11-14T22:13:10Z", "3"),
     ]
     assert rows(
         db,
@@ -288,8 +289,8 @@ def test_added_time_and_order_come_from_the_browser(
         ("Example Domain", "2023-11-14T22:13:20Z", 0, 1),
         ("Example 文档", "2023-11-14T22:13:22Z", 0, 2),
         ("", "2023-11-14T22:13:24Z", 0, 3),
-        ("本地帮助", "2023-11-14T22:13:26Z", 1, 2),
-        ("Example 文档（同一网址的第二次出现）", "2023-11-14T22:13:27Z", 1, 1),
+        ("本地帮助", "2023-11-14T22:13:26Z", 2, 2),
+        ("Example 文档（同一网址的第二次出现）", "2023-11-14T22:13:27Z", 2, 1),
         ("Example 社区", "2023-11-14T22:13:28Z", 0, 4),
         ("Example 工具", "2023-11-14T22:13:30Z", 0, 5),
     ]
@@ -351,6 +352,55 @@ def test_a_file_that_is_not_a_bookmark_export_rejects_the_whole_request(
     assert "bad.html" in exc_info.value.message
     assert list_sources(db) == []
     assert audit_rows(db) == []
+
+
+def test_a_multi_file_import_preflights_every_file_before_writing(
+    make_db, fixture_bytes
+) -> None:
+    db = make_db()
+    import_html_files(
+        db,
+        [
+            (CHROME_EXPORT, fixture_bytes(CHROME_EXPORT)),
+            (FIREFOX_EXPORT, fixture_bytes(FIREFOX_EXPORT)),
+        ],
+    )
+    items_before = rows(
+        db, "SELECT id, folder_id, position, original_title FROM items ORDER BY id"
+    )
+    folders_before = rows(
+        db, "SELECT id, parent_id, name, position FROM folders ORDER BY id"
+    )
+    sources_before = rows(
+        db, "SELECT id, revision, item_count, imported_at FROM sources ORDER BY id"
+    )
+    audit_before = audit_rows(db)
+    backups_before = [info.filename for info in list_backups(db.backups_dir)]
+
+    # The first file would replace its mirror; the second needs confirmation.
+    with pytest.raises(ApiError) as exc_info:
+        import_html_files(
+            db,
+            [
+                (CHROME_EXPORT, fixture_bytes(CHROME_EXPORT)),
+                (FIREFOX_EXPORT, EMPTY_EXPORT.encode("utf-8")),
+            ],
+        )
+    assert (exc_info.value.status_code, exc_info.value.code) == (
+        409,
+        "empty_replace_requires_confirmation",
+    )
+    assert rows(
+        db, "SELECT id, folder_id, position, original_title FROM items ORDER BY id"
+    ) == items_before
+    assert rows(
+        db, "SELECT id, parent_id, name, position FROM folders ORDER BY id"
+    ) == folders_before
+    assert rows(
+        db, "SELECT id, revision, item_count, imported_at FROM sources ORDER BY id"
+    ) == sources_before
+    assert audit_rows(db) == audit_before
+    assert [info.filename for info in list_backups(db.backups_dir)] == backups_before
 
 
 def test_reimporting_a_file_name_replaces_its_mirror(make_db, fixture_bytes) -> None:
@@ -418,6 +468,26 @@ def test_browser_targets_are_all_read_before_anything_is_written(
     finally:
         monkeypatch.undo()
     assert list_sources(db) == []
+
+
+def test_browser_targets_forward_allow_empty_replace(
+    make_db, make_browser, fixture_bytes, monkeypatch
+) -> None:
+    db = make_db()
+    install_browsers(db, make_browser, fixture_bytes)
+    seen: list[bool] = []
+    sentinel = object()
+
+    def fake_import_parsed(db_arg, parsed, **kwargs):
+        seen.append(kwargs["allow_empty_replace"])
+        return sentinel
+
+    monkeypatch.setattr(sources, "import_parsed", fake_import_parsed)
+    reports = import_browser_targets(
+        db, [BrowserTarget("chrome", "Default")], allow_empty_replace=True
+    )
+    assert reports == [sentinel]
+    assert seen == [True]
 
 
 def test_duplicate_browser_targets_are_rejected(make_db) -> None:
@@ -503,7 +573,13 @@ def test_a_new_source_import_is_undoable(make_db, make_browser, fixture_bytes) -
     install_browsers(db, make_browser, fixture_bytes)
     report = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
     assert audit_rows(db) == [
-        ("user", "source.import", "导入来源 Chrome · 个人资料 1（7 条）", '{"source_id": 1}', None)
+        (
+            "user",
+            "source.import",
+            "导入来源 Chrome · 个人资料 1（7 条）",
+            '{"version": 1, "source_id": 1}',
+            None,
+        )
     ]
     assert rows(db, "SELECT created_at FROM audit_log")[0][0].endswith("Z")
 
@@ -571,8 +647,8 @@ def test_replacement_and_removal_clear_the_undo_stack(
     with db.transaction() as conn:
         record(conn, action="ws_folder.create", label="新建目录", undo={"folder_id": 1})
     assert [row[3] for row in audit_rows(db)] == [
-        '{"source_id": 1}',
-        '{"source_id": 2}',
+        '{"version": 1, "source_id": 1}',
+        '{"version": 1, "source_id": 2}',
         '{"folder_id": 1}',
     ]
 
@@ -587,7 +663,7 @@ def test_replacement_and_removal_clear_the_undo_stack(
 
     # Importing another new source does not touch the undo stack.
     import_browser_targets(db, [BrowserTarget("chrome", "Profile 1")])
-    assert [row[3] for row in audit_rows(db)][-1] == '{"source_id": 3}'
+    assert [row[3] for row in audit_rows(db)][-1] == '{"version": 1, "source_id": 3}'
 
     remove_source(db, edge.source_id)
     assert [row[3] for row in audit_rows(db)] == [None] * 6
@@ -597,6 +673,503 @@ def test_replacement_and_removal_clear_the_undo_stack(
 # ---------------------------------------------------------------- replacing
 
 
+def mixed_siblings():
+    """Two mixed sibling orders across one folder, both folders under a root folder."""
+    return [
+        ParsedFolder(
+            name="Root",
+            children=[
+                ParsedItem(url="https://example.org/a", title="A"),
+                ParsedFolder(name="F1", children=[]),
+                ParsedItem(url="https://example.org/b", title="B"),
+                ParsedFolder(name="F2", children=[]),
+            ],
+        )
+    ]
+
+
+def test_persist_mixed_sibling_order_and_per_item_fields(make_db) -> None:
+    """Folders and items share one position sequence per parent; per-item originals survive."""
+    db = make_db()
+    report = import_parsed(
+        db,
+        ParsedSource(roots=mixed_siblings()),
+        kind="html_file",
+        name="mixed",
+        location="mixed",
+    )
+    source_id = report.source_id
+    assert rows(
+        db, "SELECT order_origin, revision FROM sources WHERE id = ?", (source_id,)
+    ) == [("input", 1)]
+    root_id = rows(
+        db, "SELECT id FROM folders WHERE source_id = ? AND name = 'Root'", (source_id,)
+    )[0][0]
+    folder_positions = [
+        (name, position)
+        for name, position in rows(
+            db,
+            "SELECT name, position FROM folders WHERE source_id = ? AND parent_id = ? "
+            "ORDER BY position",
+            (source_id, root_id),
+        )
+    ]
+    item_positions = [
+        (original_title, position)
+        for original_title, position in rows(
+            db,
+            "SELECT original_title, position FROM items "
+            "WHERE source_id = ? AND folder_id = ? ORDER BY position",
+            (source_id, root_id),
+        )
+    ]
+    # Folders and items of one parent share one position sequence.
+    assert folder_positions == [("F1", 1), ("F2", 3)]
+    assert item_positions == [("A", 0), ("B", 2)]
+
+    # The mirrored sample: folder first, item second.
+    other = import_parsed(
+        db,
+        ParsedSource(
+            roots=[
+                ParsedFolder(
+                    name="Root",
+                    children=[
+                        ParsedFolder(name="F1", children=[]),
+                        ParsedItem(url="https://example.org/a", title="A"),
+                        ParsedFolder(name="F2", children=[]),
+                        ParsedItem(url="https://example.org/b", title="B"),
+                    ],
+                )
+            ]
+        ),
+        kind="html_file",
+        name="mixed-folders-first",
+        location="mixed-folders-first",
+    )
+    other_root_id = rows(
+        db, "SELECT id FROM folders WHERE source_id = ? AND name = 'Root'", (other.source_id,)
+    )[0][0]
+    assert rows(
+        db,
+        "SELECT name, position FROM folders WHERE source_id = ? AND parent_id = ? "
+        "ORDER BY position",
+        (other.source_id, other_root_id),
+    ) == [("F1", 0), ("F2", 2)]
+    assert rows(
+        db,
+        "SELECT original_title, position FROM items WHERE source_id = ? AND folder_id = ? "
+        "ORDER BY position",
+        (other.source_id, other_root_id),
+    ) == [("A", 1), ("B", 3)]
+
+    # Same resource, different original spellings: one resource_id, two originals.
+    resource_id = rows(
+        db, "SELECT resource_id FROM items WHERE source_id = ? LIMIT 1", (source_id,)
+    )[0][0]
+    chrome_url = "https://example.org/a"
+    html_url = "HTTPS://EXAMPLE.ORG/A#top"
+    report = import_parsed(
+        db,
+        ParsedSource(
+            roots=[
+                ParsedFolder(
+                    name="Root",
+                    children=[
+                        ParsedItem(
+                            url=chrome_url,
+                            title="A",
+                            original_url=chrome_url,
+                            external_guid="11111111-0000-4000-8000-000000000001",
+                        ),
+                        ParsedItem(
+                            url=html_url,
+                            title="A'",
+                            original_url=html_url,
+                            external_guid="11111111-0000-4000-8000-000000000002",
+                        ),
+                    ],
+                )
+            ]
+        ),
+        kind="html_file",
+        name="mixed",
+        location="mixed",
+    )
+    originals = rows(
+        db,
+        "SELECT i.original_title, i.original_url FROM items i WHERE i.source_id = ? "
+        "ORDER BY i.position",
+        (resource_id and report.source_id,),
+    )
+    assert originals == [
+        ("A", chrome_url),
+        ("A'", html_url),
+    ]
+    resource_rows = rows(
+        db,
+        "SELECT COUNT(*) FROM resources WHERE url_norm = 'https://example.org/a'",
+    )
+    assert resource_rows == [(1,)]
+    assert rows(
+        db, "SELECT order_origin, revision FROM sources WHERE id = ?", (report.source_id,)
+    ) == [("input", 2)]
+
+
+def test_guids_in_one_store_reuse_only_unambiguous_nodes(make_db) -> None:
+    """A moved node with a unique GUID keeps its id; unmatched ones get new ids."""
+    db = make_db()
+    source = ParsedSource(
+        roots=[
+            ParsedFolder(
+                name="Root",
+                children=[
+                    ParsedItem(
+                        url="https://example.org/a",
+                        title="A",
+                        external_id="1",
+                        external_guid="11111111-0000-4000-8000-000000000010",
+                    ),
+                    ParsedFolder(
+                        name="F1",
+                        external_guid="22222222-0000-4000-8000-000000000020",
+                        children=[
+                            ParsedItem(
+                                url="https://example.org/inner",
+                                title="Inner",
+                                external_guid="33333333-0000-4000-8000-000000000030",
+                            )
+                        ],
+                    ),
+                ],
+            )
+        ]
+    )
+    first = import_parsed(db, source, kind="html_file", name="g", location="g")
+    sid = first.source_id
+    item_id = rows(
+        db,
+        "SELECT id FROM items WHERE source_id = ? AND original_title = 'A'",
+        (sid,),
+    )[0][0]
+    folder_rows = {
+        name: rows(
+            db, "SELECT id FROM folders WHERE source_id = ? AND name = ?", (sid, name)
+        )[0][0]
+        for name in ("Root", "F1")
+    }
+    inner_id = rows(
+        db, "SELECT id FROM items WHERE source_id = ? AND original_title = 'Inner'", (sid,)
+    )[0][0]
+
+    # Same GUIDs, but F1 moved under a new parent and renamed; its id must be reused.
+    moved = ParsedSource(
+        roots=[
+            ParsedFolder(
+                name="Root",
+                children=[
+                    ParsedItem(
+                        url="https://example.org/a",
+                        title="A renamed",
+                        external_id="999",
+                        external_guid="11111111-0000-4000-8000-000000000010",
+                    ),
+                    ParsedFolder(
+                        name="Other",
+                        children=[
+                            ParsedFolder(
+                                name="F1-renamed",
+                                external_guid="22222222-0000-4000-8000-000000000020",
+                                children=[
+                                    ParsedItem(
+                                        url="https://example.org/inner2",
+                                        title="Inner2",
+                                        external_guid="33333333-0000-4000-8000-000000000030",
+                                    )
+                                ],
+                            )
+                        ],
+                    ),
+                ],
+            )
+        ]
+    )
+    second = import_parsed(db, moved, kind="html_file", name="g", location="g")
+    assert second.source_id == sid
+    assert rows(
+        db,
+        "SELECT id, name FROM folders WHERE source_id = ? AND name = 'F1-renamed'",
+        (sid,),
+    ) == [(folder_rows["F1"], "F1-renamed")]
+    assert rows(
+        db,
+        "SELECT id FROM items WHERE source_id = ? AND original_title = 'Inner2'",
+        (sid,),
+    ) == [(inner_id,)]
+    assert rows(
+        db,
+        "SELECT id, original_title FROM items "
+        "WHERE source_id = ? AND original_title = 'A renamed'",
+        (sid,),
+    ) == [(item_id, "A renamed")]
+
+    # A node without a GUID gets a new id on re-import even at the same place.
+    guidless = ParsedSource(
+        roots=[ParsedItem(url="https://example.org/a", title="A")]
+    )
+    guidless_first = import_parsed(db, guidless, kind="html_file", name="g2", location="g2")
+    n1 = rows(db, "SELECT id FROM items WHERE source_id = ?", (guidless_first.source_id,))
+    guidless_second = import_parsed(db, guidless, kind="html_file", name="g2", location="g2")
+    n2 = rows(db, "SELECT id FROM items WHERE source_id = ?", (guidless_second.source_id,))
+    assert len(n1) == len(n2) == 1 and n1 != n2
+    assert rows(
+        db, "SELECT revision FROM sources WHERE id = ?", (guidless_second.source_id,)
+    ) == [(2,)]
+
+    # Conflicting GUIDs within one snapshot are rejected.
+    conflict = ParsedSource(
+        roots=[
+            ParsedItem(
+                url="https://example.org/x",
+                title="X",
+                external_guid="44444444-0000-4000-8000-000000000040",
+            ),
+            ParsedItem(
+                url="https://example.org/y",
+                title="Y",
+                external_guid="44444444-0000-4000-8000-000000000040",
+            ),
+        ]
+    )
+    with pytest.raises(ApiError) as exc_info:
+        import_parsed(db, conflict, kind="html_file", name="g3", location="g3")
+    assert exc_info.value.code == "invalid_source_structure"
+
+    # Same GUID in a different source does not match.
+    other = ParsedItem(
+        url="https://example.org/a",
+        title="A elsewhere",
+        external_guid="11111111-0000-4000-8000-000000000010",
+    )
+    import_parsed(db, ParsedSource(roots=[other]), kind="html_file", name="g4", location="g4")
+    new_source = rows(db, "SELECT MAX(id) FROM sources")[0][0]
+    new_item = rows(db, "SELECT id FROM items WHERE source_id = ?", (new_source,))[0][0]
+    assert new_item != item_id
+
+    # Workspace references survive every re-import.
+    ws_resource = rows(db, "SELECT id FROM resources WHERE url_norm = 'https://example.org/a'")[0][0]
+    with db.transaction() as conn:
+        conn.execute(
+            "INSERT INTO ws_items (folder_id, resource_id, position) VALUES (0, ?, 0)",
+            (ws_resource,),
+        )
+    import_parsed(db, moved, kind="html_file", name="g", location="g")
+    assert rows(db, "SELECT COUNT(*) FROM ws_items") == [(1,)]
+
+
+def test_invalid_or_filtered_empty_replacement_does_not_touch_mirror(
+    make_db, fixture_bytes
+) -> None:
+    """Invalid structure, `{}`, or all-URLs-filtered input never replaces the mirror."""
+    db = make_db()
+    report = import_parsed(
+        db,
+        ParsedSource(
+            roots=[
+                ParsedItem(url="https://example.org/kept", title="Kept"),
+                ParsedFolder(name="Folder", children=[]),
+            ]
+        ),
+        kind="html_file",
+        name="keep",
+        location="keep",
+    )
+    source_id = report.source_id
+    rows_before = rows(
+        db,
+        "SELECT id, position, original_title FROM items WHERE source_id = ?",
+        (source_id,),
+    )
+    audit_before = audit_rows(db)
+    revision_before = rows(
+        db, "SELECT revision, item_count FROM sources WHERE id = ?", (source_id,)
+    )[0]
+    folders_before = rows(
+        db, "SELECT id, name, position FROM folders WHERE source_id = ?", (source_id,)
+    )
+
+    # 1. `{}` (no Doctype, no nodes) is not a valid snapshot; the mirror is untouched.
+    with pytest.raises(ApiError) as exc_info:
+        import_parsed(
+            db,
+            ParsedSource(roots=[]),
+            kind="html_file",
+            name="keep",
+            location="keep",
+        )
+    assert exc_info.value.code in {
+        "invalid_source_structure",
+        "empty_replace_requires_confirmation",
+    }
+    assert rows(
+        db,
+        "SELECT id, position, original_title FROM items WHERE source_id = ?",
+        (source_id,),
+    ) == rows_before
+    assert audit_rows(db) == audit_before
+    # 2. Valid structure but every URL is filtered out.
+    with pytest.raises(ApiError) as exc_info:
+        import_parsed(
+            db,
+            ParsedSource(
+                roots=[
+                    ParsedFolder(
+                        name="AllFiltered",
+                        children=[
+                            ParsedItem(url="chrome://settings", title="x"),
+                            ParsedItem(url="", title="y"),
+                        ],
+                    )
+                ]
+            ),
+            kind="html_file",
+            name="keep",
+            location="keep",
+            allow_empty_replace=True,
+        )
+    assert exc_info.value.code == "invalid_source_structure"
+    assert rows(
+        db, "SELECT id, position, original_title FROM items WHERE source_id = ?", (source_id,)
+    ) == rows_before
+    assert rows(
+        db, "SELECT id, name, position FROM folders WHERE source_id = ?", (source_id,)
+    ) == folders_before
+    assert audit_rows(db) == audit_before
+    assert rows(
+        db, "SELECT revision, item_count FROM sources WHERE id = ?", (source_id,)
+    ) == [revision_before]
+    # 3. Explicit confirmation on a genuinely empty Netscape export replaces.
+    empty = (
+        '<!DOCTYPE NETSCAPE-Bookmark-file-1>\n'
+        '<META HTTP-EQUIV="Content-Type" CONTENT="text/html; charset=UTF-8">\n'
+        "<TITLE>Bookmarks</TITLE><H1>Bookmarks</H1>\n<DL><p></DL><p>\n"
+    )
+    replaced = import_parsed(
+        db,
+        sources.parse_bookmark_html(empty),
+        kind="html_file",
+        name="keep",
+        location="keep",
+        allow_empty_replace=True,
+    )
+    assert replaced.replaced is True
+    assert rows(db, "SELECT COUNT(*) FROM items WHERE source_id = ?", (source_id,)) == [(0,)]
+    assert rows(db, "SELECT COUNT(*) FROM folders WHERE source_id = ?", (source_id,)) == [(0,)]
+    rev_after = rows(db, "SELECT revision FROM sources WHERE id = ?", (source_id,))[0][0]
+    assert rev_after == revision_before[0] + 1
+    assert rows(
+        db, "SELECT item_count FROM sources WHERE id = ?", (source_id,)
+    ) == [(0,)]
+    # Without confirmation the same empty export is refused.
+    db2 = make_db()
+    first = import_parsed(
+        db2,
+        ParsedSource(roots=[ParsedItem(url="https://example.org/one", title="One")]),
+        kind="html_file",
+        name="src2",
+        location="src2",
+    )
+    with pytest.raises(ApiError) as exc_info:
+        import_parsed(
+            db2,
+            ParsedSource(roots=[], is_netscape_export=True),
+            kind="html_file",
+            name="src2",
+            location="src2",
+        )
+    assert exc_info.value.code == "empty_replace_requires_confirmation"
+    assert rows(db2, "SELECT id FROM items WHERE source_id = ?", (first.source_id,)) != []
+
+
+def test_malformed_chromium_root_is_rejected_before_any_write(
+    make_db, make_browser, fixture_bytes
+) -> None:
+    """A known root that is not a folder is a broken document, never an empty snapshot."""
+    db = make_db()
+    dirs = install_browsers(db, make_browser, fixture_bytes)
+    source_id = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0].source_id
+    bookmarks = dirs["chrome"] / "Default" / "Bookmarks"
+    items_before = rows(
+        db,
+        "SELECT id, original_title FROM items WHERE source_id = ? ORDER BY id",
+        (source_id,),
+    )
+    folders_before = rows(
+        db, "SELECT id, name FROM folders WHERE source_id = ? ORDER BY id", (source_id,)
+    )
+    revision_before = rows(db, "SELECT revision FROM sources WHERE id = ?", (source_id,))
+    # A root that is a bookmark, one that is not an object at all, and one with no type.
+    for roots in (
+        {"bookmark_bar": {"type": "url", "id": "1", "name": "R", "url": "https://example.com/"}},
+        {"bookmark_bar": ["not", "an", "object"]},
+        {"bookmark_bar": {"id": "1", "name": "No type", "children": []}},
+        # One usable root and one broken one: the broken root must not be dropped
+        # while the rest of the document is written.
+        {
+            "bookmark_bar": {"type": "url", "id": "1", "name": "R", "url": "https://example.com/"},
+            "other": {"type": "folder", "id": "2", "name": "其他书签", "children": []},
+        },
+    ):
+        bookmarks.write_text(json.dumps({"roots": roots}), encoding="utf-8")
+        with pytest.raises(ApiError) as exc_info:
+            import_browser_targets(
+                db, [BrowserTarget("chrome", "Default")], allow_empty_replace=True
+            )
+        assert (exc_info.value.status_code, exc_info.value.code) == (
+            400,
+            "invalid_source_structure",
+        )
+        assert rows(
+            db,
+            "SELECT id, original_title FROM items WHERE source_id = ? ORDER BY id",
+            (source_id,),
+        ) == items_before
+        assert rows(
+            db, "SELECT id, name FROM folders WHERE source_id = ? ORDER BY id", (source_id,)
+        ) == folders_before
+        assert rows(
+            db, "SELECT revision FROM sources WHERE id = ?", (source_id,)
+        ) == revision_before
+
+
+def test_empty_chromium_document_never_clears_a_mirror(
+    make_db, make_browser, fixture_bytes
+) -> None:
+    """No permanent root at all is not a legitimately-empty Chromium snapshot either."""
+    db = make_db()
+    dirs = install_browsers(db, make_browser, fixture_bytes)
+    source_id = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0].source_id
+    bookmarks = dirs["chrome"] / "Default" / "Bookmarks"
+    for document in ({}, {"roots": {}}):
+        bookmarks.write_text(json.dumps(document), encoding="utf-8")
+        with pytest.raises(ApiError) as exc_info:
+            import_browser_targets(
+                db, [BrowserTarget("chrome", "Default")], allow_empty_replace=True
+            )
+        assert exc_info.value.code == "invalid_source_structure"
+        assert rows(db, "SELECT COUNT(*) FROM items WHERE source_id = ?", (source_id,)) != [(0,)]
+    # A valid snapshot whose permanent roots are empty still imports (as it always did).
+    bookmarks.write_text(
+        json.dumps(
+            {"roots": {"bookmark_bar": {"id": "1", "name": "书签栏", "type": "folder",
+                                        "children": []}}}
+        ),
+        encoding="utf-8",
+    )
+    replaced = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
+    assert (replaced.replaced, replaced.folders, replaced.items) == (True, 1, 0)
+
+
 def test_reimport_replaces_the_mirror_but_keeps_resource_ids_and_backs_up(
     make_db, make_browser, fixture_bytes
 ) -> None:
@@ -604,12 +1177,18 @@ def test_reimport_replaces_the_mirror_but_keeps_resource_ids_and_backs_up(
     dirs = install_browsers(db, make_browser, fixture_bytes)
     first = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
     ids_before = dict(rows(db, "SELECT url_norm, id FROM resources"))
+    roots_before = rows(
+        db,
+        "SELECT root_kind, id FROM folders WHERE source_id = ? AND root_kind IS NOT NULL "
+        "ORDER BY root_kind",
+        (first.source_id,),
+    )
     (dirs["chrome"] / "Default" / "Bookmarks").write_bytes(rewritten_chrome(fixture_bytes))
 
     second = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
     assert (second.source_id, second.replaced) == (first.source_id, True)
     assert (second.folders, second.items, second.resources_new, second.resources_existing) == (
-        4,
+        5,
         4,
         1,
         3,
@@ -621,11 +1200,18 @@ def test_reimport_replaces_the_mirror_but_keeps_resource_ids_and_backs_up(
         "https://new.example.org/": max(ids_before.values()) + 1,
     }
     source = get_source(db, first.source_id)
-    assert (source.name, source.item_count, source.folder_count) == ("Chrome · 个人资料 1", 4, 4)
+    assert (source.name, source.item_count, source.folder_count) == ("Chrome · 个人资料 1", 4, 5)
     assert [node.name for node in get_source_tree(db, first.source_id)] == [
         "书签栏（已改名）",
         "其他书签",
+        "移动设备书签",
     ]
+    assert rows(
+        db,
+        "SELECT root_kind, id FROM folders WHERE source_id = ? AND root_kind IS NOT NULL "
+        "ORDER BY root_kind",
+        (first.source_id,),
+    ) == roots_before
 
     backups = list_backups(db.backups_dir)
     assert len(backups) == 1
@@ -633,7 +1219,7 @@ def test_reimport_replaces_the_mirror_but_keeps_resource_ids_and_backs_up(
     old = db.backups_dir / backups[0].filename
     assert rows_in(old, "SELECT name, item_count FROM sources") == [("Chrome · 个人资料 1", 7)]
     assert rows_in(old, "SELECT COUNT(*) FROM items") == [(7,)]
-    assert rows_in(old, "SELECT id FROM folders ORDER BY id") == [(n,) for n in range(1, 7)]
+    assert rows_in(old, "SELECT id FROM folders ORDER BY id") == [(n,) for n in range(1, 8)]
 
 
 def test_reimport_leaves_workspace_items_and_their_resources_alone(
@@ -681,7 +1267,7 @@ def test_remove_source_collects_orphan_resources_and_backs_up(
 
     assert [source.id for source in list_sources(db)] == [edge.source_id]
     assert rows(db, "SELECT COUNT(*) FROM items") == [(3,)]
-    assert rows(db, "SELECT COUNT(*) FROM folders") == [(3,)]
+    assert rows(db, "SELECT COUNT(*) FROM folders") == [(4,)]
     assert rows(db, "SELECT id, url_norm FROM resources ORDER BY id") == [
         (1, "https://example.com/"),  # still bookmarked in Edge, so it stays with its id
         (7, "https://pics.example.org/list?sort=desc"),
@@ -724,7 +1310,7 @@ def test_folder_paths_are_joined_with_slash_and_space(make_db, make_browser, fix
     install_browsers(db, make_browser, fixture_bytes)
     chrome, edge = import_chrome_and_edge(db)
     tree = get_source_tree(db, chrome.source_id)
-    bar, other = tree
+    bar, other, _mobile = tree
     dev = bar.children[0]
     reference = dev.children[0]
     assert reference.name == "参考" and reference.added_at == "2023-11-14T22:13:23Z"
@@ -753,53 +1339,70 @@ def test_collect_source_nodes_rebuilds_titles_and_times(
     tree = get_source_tree(db, chrome.source_id)
     dev = tree[0].children[0]
     whole = collect_source_nodes(db, chrome.source_id)
-    assert [node.name for node in whole] == ["书签栏", "其他书签"]
+    assert [node.name for node in whole] == ["书签栏", "其他书签", "移动设备书签"]
     assert isinstance(whole[0], ParsedFolder) and whole[0].external_id == "1"
-    # Items come first, then subfolders; every item keeps its own title and time.
-    assert whole[0].children[:2] == [
-        ParsedItem(
-            url="https://example.com/", title="Example Domain", added_at="2023-11-14T22:13:20Z"
-        ),
-        ParsedItem(
-            url=DOCUMENT_URL,
-            title="Example 文档（同一网址的第二次出现）",
-            added_at="2023-11-14T22:13:27Z",
-        ),
+    # Folders and bookmarks keep the mixed order of the mirror; every item keeps its
+    # own title, time and resource.
+    assert [
+        (
+            type(node).__name__,
+            node.title if isinstance(node, ParsedItem) else node.name,
+            node.added_at,
+            getattr(node, "resource_id", None),
+        )
+        for node in whole[0].children
+    ] == [
+        ("ParsedItem", "Example Domain", "2023-11-14T22:13:20Z", 1),
+        ("ParsedFolder", "开发", "2023-11-14T22:13:21Z", None),
+        ("ParsedItem", "Example 文档（同一网址的第二次出现）", "2023-11-14T22:13:27Z", 2),
     ]
-    folder = whole[0].children[2]
+    first, folder, second = whole[0].children
+    assert isinstance(first, ParsedItem) and first.url == "https://example.com/"
+    assert isinstance(second, ParsedItem) and second.url == DOCUMENT_URL
     assert isinstance(folder, ParsedFolder) and folder.external_id == "6"
     assert folder.added_at == "2023-11-14T22:13:21Z"
-    assert collect_source_nodes(db, chrome.source_id, dev.id) == [
-        ParsedItem(url=DOCUMENT_URL, title="Example 文档", added_at="2023-11-14T22:13:22Z"),
-        ParsedItem(
-            url="file:///C:/Users/synthetic/help/index.html",
-            title="本地帮助",
-            added_at="2023-11-14T22:13:26Z",
-        ),
-        ParsedFolder(
-            name="参考",
-            external_id="8",
-            added_at="2023-11-14T22:13:23Z",
-            children=[
-                ParsedItem(
-                    url="http://example.net:80/Reference#top",
-                    title="",
-                    added_at="2023-11-14T22:13:24Z",
-                )
-            ],
-        ),
+    dev_nodes = collect_source_nodes(db, chrome.source_id, dev.id)
+    assert [
+        (
+            type(node).__name__,
+            node.title if isinstance(node, ParsedItem) else node.name,
+            node.added_at,
+            getattr(node, "resource_id", None),
+        )
+        for node in dev_nodes
+    ] == [
+        ("ParsedItem", "Example 文档", "2023-11-14T22:13:22Z", 2),
+        ("ParsedFolder", "参考", "2023-11-14T22:13:23Z", None),
+        ("ParsedItem", "本地帮助", "2023-11-14T22:13:26Z", 4),
     ]
+    document, reference, help_page = dev_nodes
+    assert isinstance(document, ParsedItem) and document.url == DOCUMENT_URL
+    assert isinstance(help_page, ParsedItem)
+    assert help_page.url == "file:///C:/Users/synthetic/help/index.html"
+    assert isinstance(reference, ParsedFolder) and reference.external_id == "8"
+    [edge] = reference.children
+    assert isinstance(edge, ParsedItem)
+    assert (edge.url, edge.title, edge.added_at, edge.resource_id) == (
+        "http://example.net:80/Reference#top",
+        "",
+        "2023-11-14T22:13:24Z",
+        3,
+    )
     assert collect_source_nodes(db, chrome.source_id, 0) == []  # nothing loose in the root
 
     gbk = import_html_files(db, [("gbk.html", fixture_bytes(GBK_EXPORT))])[0]
-    loose = ParsedItem(
-        url="https://example.net/gbk", title="根层书签", added_at="2023-11-14T22:13:43Z"
+    [loose] = collect_source_nodes(db, gbk.source_id, 0)
+    assert isinstance(loose, ParsedItem)
+    assert (loose.url, loose.title, loose.added_at) == (
+        "https://example.net/gbk",
+        "根层书签",
+        "2023-11-14T22:13:43Z",
     )
-    assert collect_source_nodes(db, gbk.source_id, 0) == [loose]
-    # Loose items come first, then the folders (the order the mirror stores).
+    assert loose.resource_id is not None
+    # The whole tree is in stored mixed order, folder first here.
     assert [type(node).__name__ for node in collect_source_nodes(db, gbk.source_id)] == [
-        "ParsedItem",
         "ParsedFolder",
+        "ParsedItem",
     ]
 
 

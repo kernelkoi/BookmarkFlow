@@ -21,7 +21,7 @@ from app.services.library.chrome_reader import (
     resolve_target,
     webkit_time_to_iso,
 )
-from app.services.library.types import ParsedFolder, ParsedItem, ParsedNode
+from app.services.library.types import ParsedFolder, ParsedNode
 
 CHROME_DEFAULT = "chrome_default.json"
 CHROME_PROFILE1 = "chrome_profile1.json"
@@ -83,33 +83,34 @@ def test_webkit_time_conversion(value: object, expected: str | None) -> None:
     assert webkit_time_to_iso(value) == expected
 
 
-def test_roots_keep_bar_other_synced_order_and_empty_roots_are_dropped(fixture_bytes) -> None:
+def test_roots_keep_bar_other_synced_order_and_empty_roots_are_kept(fixture_bytes) -> None:
     source = read_bookmarks_json(fixture_bytes(CHROME_PROFILE1).decode("utf-8"))
-    assert [root.name for root in source.roots] == ["Bookmarks bar", "Mobile bookmarks"]
+    assert [root.name for root in source.roots] == [
+        "Bookmarks bar",
+        "Other bookmarks",
+        "Mobile bookmarks",
+    ]
     assert source.skipped == {}
-    bar, mobile = source.roots
+    bar, other, mobile = source.roots
+    assert other.name == "Other bookmarks" and not other.children
     assert isinstance(bar, ParsedFolder)
     assert bar.external_id == "20"
+    assert bar.root_kind == "bookmark_bar"
     # The root is ten seconds older than its first bookmark.
     assert bar.added_at == "2023-11-14T22:13:10Z"
-    assert bar.children == [
-        ParsedItem(
-            url="https://EXAMPLE.com/#top",
-            title="Example Domain",
-            added_at="2023-11-14T22:13:32Z",
-        ),
-        ParsedItem(
-            url="https://workboard.example.net/queue",
-            title="工作看板",
-            added_at="2023-11-14T22:13:33Z",
-        ),
+    assert [(child.url, child.title, child.added_at) for child in bar.children] == [
+        ("https://EXAMPLE.com/#top", "Example Domain", "2023-11-14T22:13:32Z"),
+        ("https://workboard.example.net/queue", "工作看板", "2023-11-14T22:13:33Z"),
     ]
     assert isinstance(mobile, ParsedFolder)
     assert mobile.external_id == "24"
+    assert mobile.root_kind == "synced"
     assert urls([mobile]) == [("https://m.example.org/", "2023-11-14T22:13:34Z")]
 
     source = read_bookmarks_json('{"roots": {"bookmark_bar": {"children": [], "type": "folder"}}}')
-    assert source.roots == []
+    # An empty permanent root is kept (with its role), not dropped.
+    assert [root.name for root in source.roots] == ["bookmark_bar"]
+    assert source.roots[0].root_kind == "bookmark_bar"
 
 
 def test_roots_come_out_in_bar_other_synced_order_whatever_the_file_order() -> None:
@@ -135,8 +136,8 @@ def test_roots_come_out_in_bar_other_synced_order_whatever_the_file_order() -> N
 
 def test_nodes_are_converted_in_file_order_with_times(fixture_bytes) -> None:
     source = read_bookmarks_json(fixture_bytes(CHROME_DEFAULT).decode("utf-8"))
-    assert [root.name for root in source.roots] == ["书签栏", "其他书签"]
-    bar, other = source.roots
+    assert [root.name for root in source.roots] == ["书签栏", "其他书签", "移动设备书签"]
+    bar, other, synced = source.roots
     assert isinstance(bar, ParsedFolder)
     assert bar.external_id == "1"
     assert describe(bar.children) == [
@@ -147,23 +148,21 @@ def test_nodes_are_converted_in_file_order_with_times(fixture_bytes) -> None:
     dev = bar.children[1]
     assert isinstance(dev, ParsedFolder)
     doc, reference, local_help = dev.children
-    assert doc == ParsedItem(
-        url="https://example.org/docs?utm_source=bookmark&id=1",
-        title="Example 文档",
-        added_at="2023-11-14T22:13:22Z",
+    assert (doc.url, doc.title, doc.added_at) == (
+        "https://example.org/docs?utm_source=bookmark&id=1",
+        "Example 文档",
+        "2023-11-14T22:13:22Z",
     )
     assert isinstance(reference, ParsedFolder)
     assert reference.name == "参考"
     # id 10 (edge://) sits between the two bookmarks below in the file and is skipped.
-    assert reference.children == [
-        ParsedItem(
-            url="http://example.net:80/Reference#top", title="", added_at="2023-11-14T22:13:24Z"
-        )
+    assert [(child.url, child.title) for child in reference.children] == [
+        ("http://example.net:80/Reference#top", "")
     ]
-    assert local_help == ParsedItem(
-        url="file:///C:/Users/synthetic/help/index.html",
-        title="本地帮助",
-        added_at="2023-11-14T22:13:26Z",
+    assert (local_help.url, local_help.title, local_help.added_at) == (
+        "file:///C:/Users/synthetic/help/index.html",
+        "本地帮助",
+        "2023-11-14T22:13:26Z",
     )
     assert urls([bar]) == [
         ("https://example.com/", "2023-11-14T22:13:20Z"),
@@ -178,6 +177,8 @@ def test_nodes_are_converted_in_file_order_with_times(fixture_bytes) -> None:
         "ParsedFolder:开发",
         "ParsedFolder:空目录",
     ]
+    assert isinstance(synced, ParsedFolder) and not synced.children
+    assert synced.root_kind == "synced"
     assert source.skipped == {"unsupported_scheme": 1}
 
 
@@ -369,7 +370,7 @@ def test_file_locked_by_another_process_raises_browser_busy(
     finally:
         kernel32.CloseHandle(handle)
     # Once the browser lets go, the same call succeeds.
-    assert len(read_browser_target(db, BrowserTarget("chrome", "Default")).roots) == 2
+    assert len(read_browser_target(db, BrowserTarget("chrome", "Default")).roots) == 3
 
 
 def test_incomplete_file_raises_browser_busy(make_db, make_browser) -> None:

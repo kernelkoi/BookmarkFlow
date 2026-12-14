@@ -3,6 +3,7 @@
 import re
 import shutil
 import sqlite3
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -43,7 +44,7 @@ def test_backup_is_an_openable_database_with_the_latest_data(make_db) -> None:
     assert labels_in(first) == ["first"]
     assert labels_in(second) == ["first", "second"]
     assert rows_in(second, "PRAGMA integrity_check") == [("ok",)]
-    assert rows_in(second, "PRAGMA user_version") == [(2,)]
+    assert rows_in(second, "PRAGMA user_version") == [(3,)]
     tables = {
         row[0] for row in rows_in(second, "SELECT name FROM sqlite_master WHERE type = 'table'")
     }
@@ -201,3 +202,57 @@ def test_backups_dir_follows_the_settings(make_db, tmp_path) -> None:
     assert db.backups_dir == db.settings.data_dir / "backups"
     other = Database(tmp_path / "other" / "bookmarkflow.db")
     assert other.backups_dir == tmp_path / "other" / "backups"
+
+
+def test_fixed_backup_reserves_a_unique_name_and_keeps_an_existing_file(
+    make_db, monkeypatch
+) -> None:
+    import app.services.backup as backup
+
+    db = make_db()
+    fixed = db.path.parent / "fixed"
+    fixed.mkdir()
+    frozen = datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC)
+    monkeypatch.setattr(backup, "_utcnow", lambda: frozen)
+    precious = fixed / "bookmarkflow-20300101-000000-v2.db"
+    precious.write_bytes(b"pre-existing backup")
+
+    target = backup.create_fixed_backup(db.path, fixed)
+    assert target.name != precious.name
+    assert precious.read_bytes() == b"pre-existing backup"
+    second = backup.create_fixed_backup(db.path, fixed)
+    assert second != target
+    assert precious.read_bytes() == b"pre-existing backup"
+
+
+def test_failed_fixed_backup_deletes_only_its_own_file(make_db, monkeypatch) -> None:
+    import app.services.backup as backup
+
+    db = make_db()
+    fixed = db.path.parent / "fixed-fail"
+    fixed.mkdir()
+    monkeypatch.setattr(
+        backup, "_utcnow", lambda: datetime(2030, 1, 1, 0, 0, 0, tzinfo=UTC)
+    )
+    precious = fixed / "bookmarkflow-20300101-000000-v2.db"
+    precious.write_bytes(b"keep me")
+
+    class BrokenSource:
+        def backup(self, target: sqlite3.Connection) -> None:
+            raise OSError(28, "No space left on the device")
+
+        def close(self) -> None:
+            pass
+
+    real_connect = sqlite3.connect
+
+    def connect(source: object, *args: object, **kwargs: object) -> object:
+        if Path(source) == db.path:
+            return BrokenSource()
+        return real_connect(source, *args, **kwargs)
+
+    monkeypatch.setattr(backup.sqlite3, "connect", connect)
+    with pytest.raises(OSError, match="No space left"):
+        backup.create_fixed_backup(db.path, fixed)
+    assert precious.read_bytes() == b"keep me"
+    assert [path.name for path in fixed.iterdir()] == [precious.name]

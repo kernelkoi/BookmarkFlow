@@ -1,28 +1,31 @@
 """MCP server: read-only tools over the service layer, the same one the REST API uses.
 
-Two tools browse the library (``list_sources``, ``list_folders``) and two look bookmarks up
-(``search_bookmarks``, ``get_bookmark``). Nothing here writes.
+Three tools browse the library (``list_sources``, ``list_folders``, ``list_children``) and two
+look bookmarks up (``search_bookmarks``, ``get_bookmark``). Nothing here writes.
 """
 
 import logging
+from dataclasses import asdict
 from typing import Any
 
 from anyio import BrokenResourceError, ClosedResourceError
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.exceptions import ToolError
+from mcp.types import ToolAnnotations
 from starlette.concurrency import run_in_threadpool
 
 from app.db import Database
 from app.errors import ApiError
 from app.services import search
-from app.services.library import resources, sources
+from app.services.library import ordered_nodes, resources, sources
 from app.services.library.resources import ResourceDetail
 from app.services.library.sources import FolderNode, SourceInfo
 
 INSTRUCTIONS = (
     "BookmarkFlow gives read-only access to the user's bookmarks. Call list_sources first to see "
     "which sources exist and to pick a source_id. list_folders then shows the folders of a source "
-    "with their paths and bookmark counts. search_bookmarks finds bookmarks by words in their "
+    "with their paths and bookmark counts, and list_children shows the folders and bookmarks "
+    "inside one folder in stored order. search_bookmarks finds bookmarks by words in their "
     "title or address; get_bookmark returns one bookmark in full by its address or id."
 )
 STREAM_LOG = "mcp.server.streamable_http"
@@ -60,6 +63,31 @@ Returns folders in display order, parents before their children, each with:
 - path: full path from the root folder of the source
 - bookmark_count: bookmarks in the folder and in all its subfolders
 - source_id, source_name: the source the folder belongs to
+"""
+
+
+LIST_CHILDREN_DESCRIPTION = """\
+List one page of the children of a source folder, folders and bookmarks mixed.
+
+Use it to walk a source mirror the way the browser stored it: every child carries its kind and
+id, its parent, and the position it holds among its siblings. A bookmark also carries its
+resource id, title and address; a folder has no resource fields. Take source_id from
+list_sources and pass the folder id as parent_id, or omit parent_id for the source root.
+
+Args:
+    source_id: the source whose nodes to list.
+    parent_id: the folder whose children to list; 0 (default) is the source root.
+    limit: how many children to return, 1 to 500 (default 50).
+    offset: how many children to skip (default 0).
+    expected_revision: list only while the source is still at this revision; a changed source
+        is an error.
+
+Returns:
+- items: one object per child, in stored order, with ref ({kind, id}), parent_id, position,
+  title, resource_id, original_title, original_url, url, added_at and root_kind
+- total, limit, offset: the count of all matching children and the page asked for
+- order_fidelity: "original" or "legacy", how the source's order was recorded
+- revision: the source snapshot revision, or null
 """
 
 
@@ -144,6 +172,31 @@ def build_mcp_server(db: Database) -> FastMCP:
             return await run_in_threadpool(_folder_rows, db, source_id)
         except ApiError as exc:
             raise ToolError(f"{exc.message} 先调用 list_sources 查看可用的来源 id。") from exc
+
+    @mcp.tool(
+        description=LIST_CHILDREN_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def list_children(
+        source_id: int,
+        parent_id: int = 0,
+        limit: int = 50,
+        offset: int = 0,
+        expected_revision: int | None = None,
+    ) -> dict[str, Any]:
+        try:
+            page = await run_in_threadpool(
+                ordered_nodes.list_children,
+                db,
+                ordered_nodes.NodeScope(kind="source", source_id=source_id),
+                parent_id,
+                limit=limit,
+                offset=offset,
+                expected_revision=expected_revision,
+            )
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        return asdict(page)
 
     # Task B2b: add search_bookmarks(query, limit=10) and get_bookmark(url_or_id) here, following
     # the same two steps as above (service call in a thread, then plain dicts).

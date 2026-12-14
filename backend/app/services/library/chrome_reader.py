@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from app.db import Database
-from app.errors import conflict, invalid, not_found
+from app.errors import ApiError, conflict, invalid, not_found
 from app.services.library.types import (
     ParsedFolder,
     ParsedItem,
@@ -74,7 +74,9 @@ def read_bookmarks_json(text: str) -> ParsedSource:
         document = json.loads(text)
     except ValueError as exc:
         raise conflict("browser_busy", _INCOMPLETE_MESSAGE) from exc
-    roots, skipped, _ = _convert(document)
+    roots, skipped, _, _, unusable_roots = _convert_shape(document)
+    if unusable_roots:
+        raise ApiError(400, "invalid_source_structure", "浏览器书签文件的根目录不是有效的目录结构")
     return ParsedSource(roots=roots, skipped=skipped)
 
 
@@ -127,9 +129,11 @@ def discover(db: Database) -> list[BrowserProfile]:
         info_cache = _read_info_cache(user_data_dir)
         for profile_dir in _profile_dirs(user_data_dir):
             try:
-                _, _, count = _convert(json.loads(_read_text(profile_dir / BOOKMARKS_FILENAME)))
-            except (OSError, ValueError):
-                continue  # Missing or being rewritten; it shows up on the next scan.
+                _, _, count, _, _ = _convert_shape(
+                    json.loads(_read_text(profile_dir / BOOKMARKS_FILENAME))
+                )
+            except (OSError, ValueError, ApiError):
+                continue  # Missing, being rewritten or structurally broken.
             if count == 0:
                 continue
             profiles.append(
@@ -145,28 +149,65 @@ def discover(db: Database) -> list[BrowserProfile]:
     return profiles
 
 
-def _convert(document: object) -> tuple[list[ParsedNode], dict[str, int], int]:
-    """Root nodes, skip counts and the number of url nodes in a ``Bookmarks`` document."""
+def _convert_shape(document: object) -> tuple[list[ParsedNode], dict[str, int], int, int, int]:
+    """Root nodes, skip counts, url nodes, roots declared and unusable roots.
+
+    Every recognized permanent root (bookmark_bar / other / synced) is kept in
+    bar, other, synced order, even when its body is empty; roots the file does
+    not declare are not invented. A folder always carries its ``root_kind`` so
+    the writer can match it on re-import. ``declared`` counts the roots the
+    document named and ``unusable`` those of them that are not a usable
+    folder: a declared-but-unusable root makes the document invalid, while a
+    document with no ``roots`` at all keeps the "no structure" path.
+    """
     roots_obj = document.get("roots") if isinstance(document, dict) else None
     root_nodes = roots_obj if isinstance(roots_obj, dict) else {}
     roots: list[ParsedNode] = []
     skipped: dict[str, int] = {}
     url_nodes = 0
+    declared_roots = 0
+    unusable_roots = 0
     for key in _ROOT_KEYS:
+        present = key in root_nodes
         node = root_nodes.get(key)
         if not isinstance(node, dict):
+            if present:
+                declared_roots += 1
+                unusable_roots += 1
             continue
-        converted, count = _convert_node(node, skipped, fallback_name=key)
+        declared_roots += 1
+        converted, count = _convert_node(node, skipped, fallback_name=key, root_kind=key)
         url_nodes += count
-        if isinstance(converted, ParsedFolder) and converted.children:
+        if isinstance(converted, ParsedFolder):
             roots.append(converted)
-    return roots, skipped, url_nodes
+        else:
+            # A declared permanent root that is not a usable folder is a broken
+            # document, not an absent or empty root.
+            unusable_roots += 1
+    return roots, skipped, url_nodes, declared_roots, unusable_roots
+
+
+def _convert(document: object) -> tuple[list[ParsedNode], dict[str, int], int, bool]:
+    """Root nodes, skip counts, url nodes and whether any root was declared.
+
+    Discovery only needs the node counts; ``read_bookmarks_json`` uses
+    ``_convert_shape`` so a broken document is rejected at parse time.
+    """
+    roots, skipped, url_nodes, declared_roots, _ = _convert_shape(document)
+    return roots, skipped, url_nodes, declared_roots > 0
 
 
 def _convert_node(
-    node: object, skipped: dict[str, int], fallback_name: str = ""
+    node: object,
+    skipped: dict[str, int],
+    fallback_name: str = "",
+    root_kind: str | None = None,
 ) -> tuple[ParsedNode | None, int]:
-    """Convert one node to ``(node or None when skipped, url nodes below it)``."""
+    """Convert one node to ``(node or None when skipped, url nodes below it)``.
+
+    ``root_kind`` marks the three known permanent roots; it is kept only for
+    those so the writer can match them by role on re-import.
+    """
     if not isinstance(node, dict):
         return None, 0  # an absent or unusable root
     added_at = webkit_time_to_iso(node.get("date_added"))
@@ -177,8 +218,16 @@ def _convert_node(
         name = node.get("name")
         if normalize_or_skip(url, skipped) is None:
             return None, 1
+        guid = node.get("guid")
+        external_id = node.get("id")
         return (
-            ParsedItem(url=url, title=name if isinstance(name, str) else "", added_at=added_at),
+            ParsedItem(
+                url=url,
+                title=name if isinstance(name, str) else "",
+                added_at=added_at,
+                external_id=str(external_id) if external_id is not None else None,
+                external_guid=guid if isinstance(guid, str) and guid else None,
+            ),
             1,
         )
     if kind == "folder":
@@ -195,12 +244,15 @@ def _convert_node(
                 children.append(converted)
         name = node.get("name")
         external_id = node.get("id")
+        guid = node.get("guid")
         return (
             ParsedFolder(
                 name=name if isinstance(name, str) else fallback_name,
                 children=children,
                 external_id=str(external_id) if external_id is not None else "",
                 added_at=added_at,
+                root_kind=root_kind,
+                external_guid=guid if isinstance(guid, str) and guid else None,
             ),
             count,
         )

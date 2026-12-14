@@ -4,28 +4,45 @@ import { computed, ref } from 'vue'
 export type BasketContext = 'source' | 'workspace' | 'all'
 
 /**
- * One selected entry. Rows from the source and all-resources lists are identified by `resource_id`;
- * workspace rows also carry `item_id`, which lives in a different id space than source items.
+ * One selected entry. Source rows carry `node_key` (source id + kind + node id), workspace rows
+ * also carry `item_id`, and only the flat 全部资源 list is identified by `resource_id`.
  */
 export interface BasketEntry {
   context: BasketContext
   resource_id: number
   item_id?: number
+  /** Identity of the node that was ticked, when the list knows one (see `nodeKey`). */
+  node_key?: string
   title: string
   url: string
 }
 
-type EntryKey = Pick<BasketEntry, 'context' | 'resource_id' | 'item_id'>
+type EntryKey = Pick<BasketEntry, 'context' | 'resource_id' | 'item_id' | 'node_key'>
 
-/** Basket key of a resource picked from a source folder or the all-resources list. */
+/** Basket key of a resource picked from the all-resources list. */
 export const resourceKey = (resourceId: number): string => `r${resourceId}`
 
-/** Basket key of a workspace item. */
-export const workspaceKey = (itemId: number): string => `w${itemId}`
+/** Key of one workspace node; the kind is part of the identity. */
+export const workspaceNodeKey = (kind: 'folder' | 'bookmark', id: number): string =>
+  `ws:${kind === 'folder' ? 'f' : 'b'}${id}`
 
-/** The same resource picked from two non-workspace lists stays one entry. */
+/** Key of one node inside a source; two sources may use the same numeric ids. */
+export const sourceNodeKey = (sourceId: number, kind: 'folder' | 'bookmark', id: number): string =>
+  `src${sourceId}:${kind === 'folder' ? 'f' : 'b'}${id}`
+
+/** Basket key of a workspace bookmark, kept for callers that only know its item id. */
+export const workspaceKey = (itemId: number): string => workspaceNodeKey('bookmark', itemId)
+
+/**
+ * The same resource picked from two non-workspace lists stays one entry only in 「全部资源」;
+ * source rows carry their source and node id, so two occurrences never share a key.
+ */
 export function basketKeyOf(entry: EntryKey): string {
-  return entry.context === 'workspace' ? workspaceKey(entry.item_id ?? -1) : resourceKey(entry.resource_id)
+  if (entry.node_key) return entry.node_key
+  if (entry.context === 'workspace') return workspaceKey(entry.item_id ?? -1)
+  // Source rows must carry `node_key`; without a source id, fall back to the resource so two
+  // sources can only merge, never collide under a key that names neither of them.
+  return resourceKey(entry.resource_id)
 }
 
 // Module-level state: one basket for the whole app, it survives route changes.
