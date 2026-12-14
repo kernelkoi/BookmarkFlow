@@ -56,6 +56,8 @@ joined with " / ", for example "书签栏 / 开发"). Take source_id from list_s
 Args:
     source_id: list only the folders of this source; omit it to list the folders of every
         source, in source order.
+    limit: at most this many folders (1 to 500); omit to list them all.
+    offset: skip this many folders first (default 0), for paging a large library.
 
 Returns folders in display order, parents before their children, each with:
 - id: the folder id
@@ -167,11 +169,19 @@ def build_mcp_server(db: Database) -> FastMCP:
         ]
 
     @mcp.tool(description=LIST_FOLDERS_DESCRIPTION)
-    async def list_folders(source_id: int | None = None) -> list[dict[str, Any]]:
+    async def list_folders(
+        source_id: int | None = None,
+        limit: int | None = None,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
         try:
-            return await run_in_threadpool(_folder_rows, db, source_id)
+            rows = await run_in_threadpool(_folder_rows, db, source_id)
         except ApiError as exc:
             raise ToolError(f"{exc.message} 先调用 list_sources 查看可用的来源 id。") from exc
+        start = max(0, offset)
+        if limit is None:
+            return rows[start:]
+        return rows[start : start + max(0, min(500, limit))]
 
     @mcp.tool(
         description=LIST_CHILDREN_DESCRIPTION,
@@ -254,9 +264,14 @@ def _flatten(nodes: list[FolderNode], out: list[FolderNode]) -> None:
 
 
 def _search_rows(db: Database, query: str, limit: int) -> list[dict[str, Any]]:
-    """Bookmarks matching ``query``, each with the sources and folders it comes from."""
+    """Bookmarks matching ``query``, each with the sources and folders it comes from.
+
+    The details of the whole page are fetched in one batch, so a search does not run one
+    detail query per hit (F09).
+    """
     page = search.search_resources(db, query, limit=limit)
-    return [_bookmark(resources.get_resource(db, row.id)) for row in page.items]
+    details = resources.get_resource_details(db, [row.id for row in page.items])
+    return [_bookmark(details[row.id]) for row in page.items if row.id in details]
 
 
 def _bookmark(detail: ResourceDetail) -> dict[str, Any]:

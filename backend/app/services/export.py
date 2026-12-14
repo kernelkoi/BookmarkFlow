@@ -8,14 +8,22 @@ from app.services.library import ordered_nodes
 from app.services.library.ordered_nodes import NodeScope
 from app.services.library.types import ParsedFolder, ParsedItem, ParsedNode, chunked
 
-# Ranges of the old workspace export; a source snapshot has its own entry point.
-SCOPES = ("workspace", "folder", "items")
+# Ranges of the old workspace export; a resource selection and a source snapshot have their own
+# entry points.
+SCOPES = ("workspace", "folder", "items", "resources")
 WORKSPACE = NodeScope(kind="workspace")
 
-# The title is the one the resource has now, not the one its source recorded.
+# A workspace item exports its own snapshot (the title and address the source recorded for
+# this very node), falling back to the resource's current fields only when it has none. This is
+# the same rule the whole-tree export applies, so one node reads the same everywhere.
 _ITEMS_SQL = """
-SELECT w.id, w.folder_id, r.url, r.title, w.added_at
+SELECT w.id, w.folder_id, COALESCE(w.original_url, r.url) AS url,
+       COALESCE(w.original_title, r.title) AS title, w.added_at
 FROM ws_items w JOIN resources r ON r.id = w.resource_id
+"""
+_RESOURCES_SQL = """
+SELECT id, url, title
+FROM resources
 """
 
 
@@ -25,13 +33,21 @@ def export_nodes(
     scope: str,
     folder_id: int | None = None,
     item_ids: list[int] | None = None,
+    resource_ids: list[int] | None = None,
 ) -> list[ParsedNode]:
     """Parts of the workspace as parsed nodes, ready for ``export_html``.
 
     ``scope`` is ``"workspace"`` (the whole tree in stored mixed order), ``"folder"``
-    (one node: the folder ``folder_id`` under its own name, 404 ``folder_not_found``)
-    or ``"items"`` (the workspace items ``item_ids`` as a flat list in the order given;
-    unknown ids are ignored). Anything else raises 400 ``invalid_scope``.
+    (one node: the folder ``folder_id`` under its own name, 404 ``folder_not_found``),
+    ``"items"`` (the workspace items ``item_ids`` as a flat list in the order given;
+    unknown ids are ignored) or ``"resources"`` (the resources ``resource_ids`` as a flat
+    list in the order given; unknown ids are ignored). Anything else raises 400
+    ``invalid_scope``.
+
+    ``"items"`` keeps each workspace node's own snapshot (the title and address its source
+    recorded), exactly like the whole-tree export, so one node reads the same in both. A node
+    without a snapshot uses the resource's current fields. ``"resources"`` is a different
+    thing: the selected deduplicated resources as they are now, with no workspace structure.
 
     A copied bookmark is written under its own recorded address; only one without a
     snapshot falls back to the resource's current address.
@@ -46,7 +62,9 @@ def export_nodes(
                 return _own_addresses(ordered_nodes.read_subtree(conn, WORKSPACE, 0))
             if scope == "folder":
                 return [_folder_node(conn, folder_id)]
-            return _selected(conn, item_ids or [])
+            if scope == "items":
+                return _selected(conn, item_ids or [])
+            return _selected_resources(conn, resource_ids or [])
         finally:
             conn.rollback()
     finally:
@@ -179,6 +197,18 @@ def _selected(conn: sqlite3.Connection, item_ids: list[int]) -> list[ParsedNode]
         for row in found:
             by_id[row["id"]] = _item(row)
     return [by_id[item_id] for item_id in wanted if item_id in by_id]
+
+
+def _selected_resources(conn: sqlite3.Connection, resource_ids: list[int]) -> list[ParsedNode]:
+    """The resources ``resource_ids`` as flat bookmarks, in the order of the ids."""
+    wanted = list(dict.fromkeys(resource_ids))
+    by_id: dict[int, ParsedItem] = {}
+    for chunk in chunked(wanted):
+        placeholders = ",".join("?" * len(chunk))
+        found = conn.execute(f"{_RESOURCES_SQL} WHERE id IN ({placeholders})", chunk)
+        for row in found:
+            by_id[row["id"]] = ParsedItem(url=row["url"], title=row["title"])
+    return [by_id[resource_id] for resource_id in wanted if resource_id in by_id]
 
 
 def _item(row: sqlite3.Row) -> ParsedItem:

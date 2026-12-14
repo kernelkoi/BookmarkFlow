@@ -151,6 +151,9 @@ class ImportReportOut(OutModel):
     resources_existing: int
     skipped: dict[str, int]
     duration_ms: int
+    ok: bool = True
+    error: str | None = None
+    error_code: str | None = None
 
 
 class ItemRowOut(OutModel):
@@ -476,14 +479,15 @@ class CreateResourceIn(BaseModel):
 
 class ExportIn(BaseModel):
     """What to export: the workspace, one workspace folder (``folder_id``), the chosen items,
-    or one read-only source snapshot (``source_id``; ``folder_id`` narrows it to a source
-    folder, ``expected_revision`` refuses a stale snapshot and ``allow_incomplete`` accepts
-    substituting the resource's current address for an unknown original one).
+    the chosen resources, or one read-only source snapshot (``source_id``; ``folder_id`` narrows
+    it to a source folder, ``expected_revision`` refuses a stale snapshot and ``allow_incomplete``
+    accepts substituting the resource's current address for an unknown original one).
     """
 
-    scope: Literal["workspace", "folder", "items", "source"]
+    scope: Literal["workspace", "folder", "items", "resources", "source"]
     source_id: int | None = None
     folder_id: int | None = None
     item_ids: list[int] | None = None
+    resource_ids: list[int] | None = None
     expected_revision: int | None = None
     allow_incomplete: bool = False

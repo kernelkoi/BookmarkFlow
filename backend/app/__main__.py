@@ -11,6 +11,7 @@ import uvicorn
 from app.db import Database
 from app.errors import ApiError
 from app.main import app
+from app.services.backup import restore_backup
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -31,6 +32,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         action="store_true",
         help="只把第 2 版数据库升级到第 3 版（先制作固定备份），完成后退出、不启动服务",
     )
+    parser.add_argument(
+        "--restore",
+        metavar="备份文件",
+        help="从备份恢复数据库：先为当前库留一份副本，校验备份完整性，再替换。请先停止服务。",
+    )
     return parser.parse_args(argv)
 
 
@@ -44,6 +50,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(startup_failure(db, exc), file=sys.stderr)
             return 1
         print(f"数据库已升级到第 3 版。升级前备份：{backup}")
+        return 0
+    if args.restore:
+        try:
+            safety = restore_backup(db.path, db.backups_dir, Path(args.restore))
+        except (FileNotFoundError, sqlite3.DatabaseError, RuntimeError, ValueError) as exc:
+            print(f"恢复失败：{exc}", file=sys.stderr)
+            return 1
+        print(f"已从备份恢复数据库：{args.restore}")
+        if safety is not None:
+            print(f"恢复前的数据库副本：{safety}")
         return 0
     try:
         db.init_schema()

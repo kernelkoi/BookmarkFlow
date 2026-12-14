@@ -59,6 +59,11 @@ class ImportReport:
     resources_existing: int
     skipped: dict[str, int]
     duration_ms: int
+    # A batch imports its sources one by one; one that fails reports ``ok=False`` with the
+    # reason instead of sinking the whole request. ``source_id`` is 0 when nothing was written.
+    ok: bool = True
+    error: str | None = None
+    error_code: str | None = None
 
 
 @dataclass
@@ -115,7 +120,7 @@ def import_html_files(
         allow_empty_replace=allow_empty_replace,
     )
     return [
-        import_parsed(
+        _import_or_report(
             db,
             source,
             kind=HTML_FILE_KIND,
@@ -161,7 +166,7 @@ def import_browser_targets(
         allow_empty_replace=allow_empty_replace,
     )
     return [
-        import_parsed(
+        _import_or_report(
             db,
             parsed,
             kind=target.kind,
@@ -172,6 +177,64 @@ def import_browser_targets(
         )
         for target, parsed, name, location in prepared
     ]
+
+
+def _import_or_report(
+    db: Database,
+    parsed: ParsedSource,
+    *,
+    kind: str,
+    name: str,
+    location: str,
+    profile: str = "",
+    allow_empty_replace: bool = False,
+) -> ImportReport:
+    """Import one source of a batch; a failure becomes a report, never a partial batch.
+
+    Each source writes in its own transaction (``import_parsed``), so a failure rolls back
+    only that source. The source identity ``(kind, location, profile)`` is unique, so retrying
+    a failed source replaces it rather than adding a duplicate, and the sources that already
+    succeeded keep their data.
+    """
+    try:
+        return import_parsed(
+            db,
+            parsed,
+            kind=kind,
+            name=name,
+            location=location,
+            profile=profile,
+            allow_empty_replace=allow_empty_replace,
+        )
+    except ApiError as exc:
+        return _failed_report(kind, name, location, profile, exc.message, exc.code)
+    except Exception as exc:  # a single write failure must not sink the whole batch
+        return _failed_report(
+            kind, name, location, profile, str(exc) or exc.__class__.__name__, "import_failed"
+        )
+
+
+def _failed_report(
+    kind: str, name: str, location: str, profile: str, message: str, code: str
+) -> ImportReport:
+    """The report of a source that could not be written; nothing of it remains."""
+    return ImportReport(
+        source_id=0,
+        kind=kind,
+        name=name,
+        location=location,
+        profile=profile,
+        replaced=False,
+        folders=0,
+        items=0,
+        resources_new=0,
+        resources_existing=0,
+        skipped={},
+        duration_ms=0,
+        ok=False,
+        error=message,
+        error_code=code,
+    )
 
 
 def _structure_error(message: str) -> ApiError:
@@ -615,6 +678,8 @@ def _write_mirror(conn: sqlite3.Connection, source_id: int, parsed: ParsedSource
     claimed_items: set[int] = set()
 
     existing_items = _items_guids(conn, source_id)
+    folder_guids = _folders_guids(conn, source_id)
+    root_kinds = _folders_root_kinds(conn, source_id)
     existing_folder_ids = {
         int(row["id"])
         for row in conn.execute("SELECT id FROM folders WHERE source_id = ?", (source_id,))
@@ -628,7 +693,9 @@ def _write_mirror(conn: sqlite3.Connection, source_id: int, parsed: ParsedSource
         position = 0
         for node in nodes:
             if isinstance(node, ParsedFolder):
-                folder_id = _add_folder(conn, source_id, node, parent_id, position)
+                folder_id = _add_folder(
+                    conn, source_id, node, parent_id, position, folder_guids, root_kinds
+                )
                 claimed_folders.add(folder_id)
                 mirror.folders += 1
                 position += 1
@@ -712,17 +779,21 @@ def _add_folder(
     node: ParsedFolder,
     parent_id: int,
     position: int,
+    folder_guids: dict[str, int],
+    root_kinds: dict[str, int],
 ) -> int:
-    """Insert one folder, or update the existing id when its GUID/role matches."""
-    existing = _folders_guids(conn, source_id)
-    root_kinds = _folders_root_kinds(conn, source_id)
+    """Insert one folder, or update the existing id when its GUID/role matches.
+
+    ``folder_guids`` and ``root_kinds`` are the source's identity maps, read once per import
+    and updated here as rows are added, so a tree of N folders costs O(N), not O(N²) scans.
+    """
     folder_id: int | None = None
     if node.root_kind and node.root_kind in root_kinds:
         # A recognized permanent root is matched by its fixed role, so a browser
         # that rewrites its GUIDs does not create a duplicate root.
         folder_id = root_kinds[node.root_kind]
-    elif node.external_guid and node.external_guid in existing:
-        folder_id = existing[node.external_guid]
+    elif node.external_guid and node.external_guid in folder_guids:
+        folder_id = folder_guids[node.external_guid]
     if folder_id is not None:
         conn.execute(
             "UPDATE folders SET parent_id = ?, name = ?, position = ?, added_at = ?, "
@@ -739,7 +810,7 @@ def _add_folder(
             ),
         )
         return folder_id
-    return int(
+    folder_id = int(
         conn.execute(
             "INSERT INTO folders "
             "(source_id, parent_id, name, position, added_at, external_id, "
@@ -757,6 +828,11 @@ def _add_folder(
             ),
         ).fetchone()[0]
     )
+    if node.external_guid:
+        folder_guids[node.external_guid] = folder_id
+    if node.root_kind:
+        root_kinds[node.root_kind] = folder_id
+    return folder_id
 
 
 def _require_source(conn: sqlite3.Connection, source_id: int) -> None:

@@ -5,11 +5,13 @@ import { CopyDocument, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { AuditEntry, SourceInfo, StatsOut } from '../api/types'
 import { useHistory } from '../composables/history'
+import { useBasket } from '../composables/basket'
 import ImportDialog from '../components/ImportDialog.vue'
 import { formatReport, formatTime } from '../utils/format'
 import { copyText, reportError } from '../utils/ui'
 
 const { items: historyItems, undoTopId, undoing, undo, revision, invalidate } = useHistory()
+const basket = useBasket()
 
 // Vite serves the app from another port in development, so the backend address is fixed there;
 // in production the backend serving this page is the MCP host.
@@ -92,6 +94,7 @@ async function removeSource(source: SourceInfo): Promise<void> {
   busySourceId.value = source.id
   try {
     const result = await api.sources.remove(source.id)
+    basket.removeSource(source.id)
     const backup = result.backup ? `，备份：${result.backup}` : ''
     ElMessage.success(`已移除来源「${source.name}」${backup}`)
     await invalidate()

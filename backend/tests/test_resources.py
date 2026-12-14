@@ -21,6 +21,7 @@ from app.services.library.resources import (
     create_resource,
     delete_resource,
     get_resource,
+    get_resource_details,
     list_resources,
     list_source_items,
     update_resource,
@@ -212,6 +213,26 @@ def test_get_resource_lists_every_place_it_occurs(make_db, fixture_bytes):
     assert nested.occurrences[0].folder_path == "前端/框架 / Vue/Router"
     with api_error(404, "resource_not_found"):
         get_resource(db, 99)
+
+
+def test_batch_details_match_one_by_one(make_db, fixture_bytes):
+    """F09: the batch projection search uses returns exactly what per-id lookup gives."""
+    db = make_db()
+    import_html(db, fixture_bytes, CHROME_EXPORT)
+    import_html(db, fixture_bytes, FIREFOX_EXPORT)
+    import_html(db, fixture_bytes, TRICKY)
+    example = rid(db, EXAMPLE)
+    dev, _ = create_folder(db, "开发")
+    add_item(db, example)
+    add_item(db, example, dev.id)
+    nested = rid(db, "https://example.org/vue/router")
+
+    batch = get_resource_details(db, [example, nested, 99999])
+
+    assert set(batch) == {example, nested}
+    for resource_id in batch:
+        assert batch[resource_id] == get_resource(db, resource_id)
+    assert get_resource_details(db, []) == {}
 
 
 # ---------------------------------------------------------------- update

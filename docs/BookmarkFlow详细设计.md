@@ -18,7 +18,7 @@ demo 原貌保存在基线提交 `a67eef9`（分支 `main`）。重构在分支 
 接入层   app/api/   REST 路由      app/mcp/  MCP 工具
                     只做参数校验、权限检查、结果封装；不出现 SQL
 服务层   app/services/            业务逻辑与 SQL，人类与 Agent 共用
-存储层   SQLite（业务表 + FTS5 + sqlite-vec）  data/bookmarkflow.db
+存储层   SQLite（业务表；搜索用 LIKE 关键词，当前无 FTS5 / 向量）  data/bookmarkflow.db
 基础设施 app/settings.py  app/db.py  services/audit.py  services/backup.py
 ```
 
@@ -375,11 +375,11 @@ def workspace_stats(db) -> StatsOut
 | GET | `/api/resources/{id}` | `ResourceDetail` |
 | PATCH | `/api/resources/{id}` | `{title?, url?}` → `ResourceDetail` |
 | DELETE | `/api/resources/{id}` | `DeleteResult` |
-| POST | `/api/export/html` | `{scope:"workspace"\|"folder"\|"items"\|"source", source_id?, folder_id?, item_ids?, expected_revision?, allow_incomplete?}` → `text/html` 正文，`Content-Disposition: attachment; filename="bookmarkflow-<scope>.html"` |
+| POST | `/api/export/html` | `{scope:"workspace"\|"folder"\|"items"\|"resources"\|"source", source_id?, folder_id?, item_ids?, resource_ids?, expected_revision?, allow_incomplete?}` → `text/html` 正文，`Content-Disposition: attachment; filename="bookmarkflow-<scope>.html"` |
 
 `folder_id` 在 `POST /api/resources` 里省略或为 null 表示只建资源、不进工作区；`0` 表示工作区根。
 
-导出 `scope="source"` 时 `source_id` 必填；`folder_id` 可把范围缩到一个来源目录（`0` 为来源根）。快照里的书签按来源记录的原地址输出；缺失原地址的条目会用资源当前地址替代，响应头 `X-BookmarkFlow-Original-URL-Missing` 始终携带被替代的条数（`"0"` 表示全部是来源自己的地址）。未给 `allow_incomplete: true` 且条数大于 0 时返回 409 `source_fields_unknown`，`detail.missing_url_count` 给出条数；给定 `expected_revision` 与当前修订号不符返回 409 `source_snapshot_changed`（旧库来源没有修订号，任何期望值都视为过期，应省略）。工作区三种旧范围（`workspace`、`folder`、`items`）不读取来源数据，因此同一请求里给出 `source_id` 会返回 400 `source_id_requires_source_scope`，而不是被静默忽略；不传 `source_id` 时行为与下载契约不变。
+导出 `scope="source"` 时 `source_id` 必填；`folder_id` 可把范围缩到一个来源目录（`0` 为来源根）。快照里的书签按来源记录的原地址输出；缺失原地址的条目会用资源当前地址替代，响应头 `X-BookmarkFlow-Original-URL-Missing` 始终携带被替代的条数（`"0"` 表示全部是来源自己的地址）。未给 `allow_incomplete: true` 且条数大于 0 时返回 409 `source_fields_unknown`，`detail.missing_url_count` 给出条数；给定 `expected_revision` 与当前修订号不符返回 409 `source_snapshot_changed`（旧库来源没有修订号，任何期望值都视为过期，应省略）。工作区四种旧范围（`workspace`、`folder`、`items`、`resources`）不读取来源数据，因此同一请求里给出 `source_id` 会返回 400 `source_id_requires_source_scope`，而不是被静默忽略；不传 `source_id` 时行为与下载契约不变。`items` 按工作区条目 id 导出，`resources` 按资源 id 导出，均按给定 id 顺序输出平面书签，未知 id 忽略。
 
 ### 6.5 数据结构
 

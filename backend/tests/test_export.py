@@ -342,6 +342,58 @@ def test_selected_items_export_flat_in_the_given_order(make_db) -> None:
     ]
 
 
+def test_selected_items_export_keeps_the_snapshot_like_the_whole_tree(
+    make_db, fixture_bytes
+) -> None:
+    """F01: a workspace node exports its own snapshot, the same in both scopes."""
+    from app.services.library.resources import update_resource
+
+    db = make_db()
+    source_id = import_html_files(db, [(CHROME_EXPORT, fixture_bytes(CHROME_EXPORT))])[0].source_id
+    copy_source_structure(db, source_id, None, 0, expected_revision=1)
+    conn = db.connect()
+    try:
+        row = conn.execute(
+            "SELECT id, resource_id, original_title, original_url FROM ws_items ORDER BY id LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.close()
+    assert row["original_title"] is not None and row["original_url"] is not None
+    # The shared resource changes after the copy; the node's snapshot must not follow it.
+    update_resource(db, row["resource_id"], title="改过的资源标题", url="https://changed.example/x")
+
+    selected = export_nodes(db, scope="items", item_ids=[row["id"]])
+    assert [(node.title, node.url) for node in selected] == [
+        (row["original_title"], row["original_url"])
+    ]
+
+    def collect(nodes: list, out: list) -> None:
+        for node in nodes:
+            if isinstance(node, ParsedFolder):
+                collect(node.children, out)
+            else:
+                out.append((node.title, node.url))
+
+    whole: list = []
+    collect(export_nodes(db, scope="workspace"), whole)
+    # Same node, same fields in the whole-tree export; the edited resource is absent.
+    assert (row["original_title"], row["original_url"]) in whole
+    assert ("改过的资源标题", "https://changed.example/x") not in whole
+
+
+def test_selected_resources_export_flat_in_the_given_order(make_db) -> None:
+    db = make_db()
+    first = _resource(db, "https://example.com/1", "一")
+    second = _resource(db, "https://example.com/2", "二")
+
+    nodes = export_nodes(db, scope="resources", resource_ids=[second, 999, first])
+
+    assert nodes == [
+        item("https://example.com/2", "二"),
+        item("https://example.com/1", "一"),
+    ]
+
+
 def test_export_uses_the_current_title_not_the_one_of_the_source(make_db) -> None:
     db = make_db()
     from app.services.library.resources import update_resource

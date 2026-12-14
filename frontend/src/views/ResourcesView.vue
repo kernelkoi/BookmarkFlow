@@ -521,7 +521,10 @@ const noticeList = computed(() => {
   return notices
 })
 
-async function fetchChildPage(offset: number): Promise<{
+async function fetchChildPage(
+  offset: number,
+  expectedRevision: number | null = null,
+): Promise<{
   rows: Row[]
   total: number
   fidelity: 'original' | 'legacy' | 'workspace'
@@ -534,6 +537,11 @@ async function fetchChildPage(offset: number): Promise<{
     q: query.value || undefined,
     limit: CHILD_LIMIT,
     offset,
+    // A later page pins the snapshot the first page came from, so a re-import between
+    // pages cannot mix two snapshots into one list (F03). The backend refuses with 409.
+    ...(current.kind === 'source' && expectedRevision !== null
+      ? { expected_revision: expectedRevision }
+      : {}),
   }
   if (current.kind === 'ws') {
     const result = await api.workspace.children(params)
@@ -574,7 +582,10 @@ async function loadRows(reset = true): Promise<void> {
       rows.value = result.items.map(rowFromResource)
       total.value = result.total
     } else {
-      const result = await fetchChildPage(reset ? 0 : rows.value.length)
+      const result = await fetchChildPage(
+        reset ? 0 : rows.value.length,
+        reset ? null : sourceRevision.value,
+      )
       if (seq !== requestSeq) return
       rows.value = reset ? result.rows : [...rows.value, ...result.rows]
       total.value = result.total
@@ -592,6 +603,13 @@ async function loadRows(reset = true): Promise<void> {
     if (seq !== requestSeq) return
     if (error instanceof ApiError && error.code === 'source_not_found') {
       selectDefault()
+      await loadRows(true)
+      return
+    }
+    if (error instanceof ApiError && error.code === 'source_snapshot_changed') {
+      // The mirror was re-imported between pages: the old pages are stale, so drop them
+      // and read the list again from the first page instead of mixing two snapshots (F03).
+      ElMessage.warning('来源已更新，正在重新加载当前列表')
       await loadRows(true)
       return
     }
@@ -714,11 +732,15 @@ const allLoadedSelected = computed(
 const someLoadedSelected = computed(
   () => loadedSelectedCount.value > 0 && loadedSelectedCount.value < loadedBookmarks.value.length,
 )
-const selectAllHint = computed(() =>
-  fullyLoaded.value
+const selectAllHint = computed(() => {
+  if (view.value.kind === 'all') {
+    // The flat resource list is paginated, so "全选" only ever means this page.
+    return `全选本页书签（全部资源共 ${total.value} 项，本页 ${loadedBookmarks.value.length} 项）`
+  }
+  return fullyLoaded.value
     ? '全选当前列表的书签'
-    : `目录只加载了 ${rows.value.length} / ${total.value} 项，先点「加载更多」再全选`,
-)
+    : `目录只加载了 ${rows.value.length} / ${total.value} 项，先点「加载更多」再全选`
+})
 
 /** The header checkbox: tick every loaded bookmark of the current list, or clear them. */
 function onSelectAll(): void {
@@ -864,7 +886,13 @@ function onRowRemove(row: Row): void {
 type ExportScope = ExportIn['scope']
 
 function onExportCommand(command: string | number | object): void {
-  if (command === 'workspace' || command === 'folder' || command === 'items' || command === 'source') {
+  if (
+    command === 'workspace' ||
+    command === 'folder' ||
+    command === 'items' ||
+    command === 'resources' ||
+    command === 'source'
+  ) {
     void exportScope(command)
   }
 }
@@ -888,8 +916,30 @@ async function exportWorkspaceScope(scope: 'workspace' | 'folder' | 'items'): Pr
     body.item_ids = itemIds
     fallbackName = 'bookmarkflow-所选.html'
   }
-  const { blob, filename } = await api.resources.exportHtml(body)
+  const { blob, filename, exportedCount, skippedCount } = await api.resources.exportHtml(body)
   download(blob, filename, fallbackName)
+  if (scope === 'items' && exportedCount !== null) reportExportCounts(exportedCount, skippedCount)
+}
+
+/** Export the selected resources from either the source list or the all-resources list. */
+async function exportSelectedResources(): Promise<void> {
+  const resourceIds = pickedResources.value
+  if (!resourceIds.length) return
+  const { blob, filename, exportedCount, skippedCount } = await api.resources.exportHtml({
+    scope: 'resources',
+    resource_ids: resourceIds,
+  })
+  download(blob, filename, 'bookmarkflow-所选.html')
+  if (exportedCount !== null) reportExportCounts(exportedCount, skippedCount)
+}
+
+/** Tell the user how many of the selected entries actually went out, and how many were stale. */
+function reportExportCounts(exported: number, skipped: number | null): void {
+  if (skipped && skipped > 0) {
+    ElMessage.warning(`已导出 ${exported} 项，跳过 ${skipped} 项（所选对象已不存在）`)
+  } else {
+    ElMessage.success(`已导出 ${exported} 项`)
+  }
 }
 
 async function confirmExport(message: string): Promise<boolean> {
@@ -943,6 +993,8 @@ async function exportScope(scope: ExportScope): Promise<void> {
       if (missing && missing > 0) {
         ElMessage.info(`导出完成；其中 ${missing} 条使用了资源当前地址`)
       }
+    } else if (scope === 'resources') {
+      await exportSelectedResources()
     } else {
       await exportWorkspaceScope(scope)
     }
@@ -1234,8 +1286,10 @@ function onPanelDrop(event: DragEvent): void {
 
 /** A row dropped on a workspace folder: move a workspace node, copy a source node, add a resource. */
 async function dropRow(row: Row, targetFolderId: number): Promise<void> {
+  if (acting.value) return
   try {
     if (row.context === 'workspace' && row.ref) {
+      acting.value = true
       await api.workspace.moveNode({
         node: row.ref,
         destination: 'inside',
@@ -1262,6 +1316,8 @@ async function dropRow(row: Row, targetFolderId: number): Promise<void> {
     if (row.resource_id) await copyToWorkspace([row.resource_id], targetFolderId)
   } catch (error) {
     reportError(error)
+  } finally {
+    acting.value = false
   }
 }
 
@@ -1333,7 +1389,8 @@ function onTableDrop(event: DragEvent): void {
  * `before`/`after` use the target as the anchor; `inside` uses the target folder itself.
  */
 async function moveRow(drag: Row, target: Row, mode: DropMode): Promise<void> {
-  if (!drag.ref || !target.ref) return
+  if (!drag.ref || !target.ref || acting.value) return
+  acting.value = true
   const targetParent = mode === 'inside' ? target.node_id : target.parent_id
   const anchor: NodeRef | undefined =
     mode === 'inside' ? { kind: 'folder', id: target.node_id } : target.ref
@@ -1358,6 +1415,8 @@ async function moveRow(drag: Row, target: Row, mode: DropMode): Promise<void> {
       return
     }
     reportError(error)
+  } finally {
+    acting.value = false
   }
 }
 
@@ -1566,8 +1625,15 @@ watch(
               <el-dropdown-item v-if="view.kind === 'source'" command="source">
                 {{ view.folderId === null ? '当前来源' : '当前来源目录' }}
               </el-dropdown-item>
-              <el-dropdown-item command="items" :disabled="!pickedItems.length" divided>
-                所选（{{ pickedItems.length }}）
+              <el-dropdown-item v-if="pickedItems.length" command="items" divided>
+                所选工作区条目（{{ pickedItems.length }}）
+              </el-dropdown-item>
+              <el-dropdown-item
+                v-if="pickedResources.length"
+                command="resources"
+                :divided="!pickedItems.length"
+              >
+                所选去重资源（{{ pickedResources.length }}）
               </el-dropdown-item>
             </el-dropdown-menu>
           </template>

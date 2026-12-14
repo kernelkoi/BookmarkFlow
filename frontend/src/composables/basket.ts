@@ -91,6 +91,17 @@ export function useBasket() {
   }
 
   /**
+   * Drop the entries picked from one source, after that source was removed or re-imported:
+   * its mirror's node ids (and possibly resources) no longer name what the user ticked.
+   */
+  function removeSource(sourceId: number): void {
+    const prefix = `src${sourceId}:`
+    entries.value = entries.value.filter(
+      (e) => !(e.context === 'source' && (e.node_key ?? '').startsWith(prefix)),
+    )
+  }
+
+  /**
    * After the whole basket's workspace entries were moved, keep only the items the server reports
    * as moved; the others were merged into an existing entry or no longer exist.
    */
@@ -103,5 +114,5 @@ export function useBasket() {
     entries.value = []
   }
 
-  return { items, count, resourceIds, itemIds, has, add, remove, removeResources, retainMovedItems, clear }
+  return { items, count, resourceIds, itemIds, has, add, remove, removeResources, removeSource, retainMovedItems, clear }
 }

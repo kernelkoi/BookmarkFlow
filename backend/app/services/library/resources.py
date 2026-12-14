@@ -36,6 +36,15 @@ WHERE i.resource_id = ?
 ORDER BY i.source_id, i.position, i.id
 """
 
+# Same as _OCCURRENCES_SQL but for a set of resources, grouped by resource_id for batch details.
+_OCCURRENCES_IN_SQL = """
+SELECT i.resource_id, i.source_id, s.name AS source_name, i.folder_id,
+       i.original_title, i.added_at
+FROM items i JOIN sources s ON s.id = i.source_id
+WHERE i.resource_id IN ({placeholders})
+ORDER BY i.resource_id, i.source_id, i.position, i.id
+"""
+
 _SOURCE_NAMES_SQL = """
 SELECT DISTINCT i.resource_id, s.id AS source_id, s.name AS source_name
 FROM items i JOIN sources s ON s.id = i.source_id
@@ -256,6 +265,69 @@ def get_resource(db: Database, resource_id: int) -> ResourceDetail:
         ],
         workspace_folder_ids=folder_ids,
     )
+
+
+def get_resource_details(
+    db: Database, resource_ids: list[int]
+) -> dict[int, ResourceDetail]:
+    """The details of many resources, fetched in a few queries instead of one per id.
+
+    Returns ``{resource_id: ResourceDetail}`` for the ids that exist; the caller decides the
+    order. Search uses this so a page of results does not cost one detail query per row.
+    """
+    from app.services.library.sources import get_folder_paths
+
+    wanted = list(dict.fromkeys(resource_ids))
+    if not wanted:
+        return {}
+    rows: dict[int, sqlite3.Row] = {}
+    occurrences: dict[int, list[sqlite3.Row]] = {}
+    folders: dict[int, list[int]] = {}
+    conn = db.connect()
+    try:
+        for chunk in chunked(wanted):
+            placeholders = ",".join("?" * len(chunk))
+            for row in conn.execute(
+                f"SELECT * FROM resources WHERE id IN ({placeholders})", chunk
+            ):
+                rows[row["id"]] = row
+            for row in conn.execute(_OCCURRENCES_IN_SQL.format(placeholders=placeholders), chunk):
+                occurrences.setdefault(row["resource_id"], []).append(row)
+            for resource_id, folder_id in conn.execute(
+                f"SELECT DISTINCT resource_id, folder_id FROM ws_items "
+                f"WHERE resource_id IN ({placeholders}) ORDER BY resource_id, folder_id",
+                chunk,
+            ):
+                folders.setdefault(resource_id, []).append(folder_id)
+    finally:
+        conn.close()
+    all_folder_ids = [fid for ids in folders.values() for fid in ids]
+    all_folder_ids += [item["folder_id"] for items in occurrences.values() for item in items]
+    paths = get_folder_paths(db, all_folder_ids)
+    details: dict[int, ResourceDetail] = {}
+    for resource_id, row in rows.items():
+        folder_ids = folders.get(resource_id, [])
+        details[resource_id] = ResourceDetail(
+            id=row["id"],
+            url=row["url"],
+            title=row["title"],
+            title_locked=row["title_locked"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            in_workspace=bool(folder_ids),
+            occurrences=[
+                Occurrence(
+                    source_id=item["source_id"],
+                    source_name=item["source_name"],
+                    folder_path=paths.get(item["folder_id"], ""),
+                    original_title=item["original_title"],
+                    added_at=item["added_at"],
+                )
+                for item in occurrences.get(resource_id, [])
+            ],
+            workspace_folder_ids=folder_ids,
+        )
+    return details
 
 
 def find_resource(db: Database, url_or_id: str) -> ResourceDetail | None:

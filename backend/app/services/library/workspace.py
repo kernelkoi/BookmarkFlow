@@ -37,6 +37,10 @@ from app.services.library.types import (
 )
 
 MAX_NAME_LENGTH = 200
+# A faithful structure copy keeps the source's names and titles verbatim, so it must not apply
+# the manual naming rules (non-empty, at most 200 characters). This far larger absolute cap only
+# guards against pathological input; a genuine long title well past 200 characters is kept.
+MAX_FAITHFUL_LENGTH = 4096
 WORKSPACE_NAME = "工作区"
 
 _NOW = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
@@ -593,8 +597,8 @@ def copy_source_structure(
             )
         elif source_ref.kind == "folder":
             row = ordered_nodes.get_node(conn, scope, source_ref)
-            # Validate only: a structure copy keeps the source name verbatim.
-            _checked_name(row.title)
+            # A structure copy keeps the source name verbatim; manual naming rules do not apply.
+            _faithful_name(row.title)
             root_id = _insert_folder_at(
                 conn,
                 target_parent_id,
@@ -614,7 +618,7 @@ def copy_source_structure(
                         conn,
                         target_parent_id,
                         row.resource_id,
-                        _checked_item_title(row.original_title or "", 0),
+                        _faithful_title(row.original_title, 0),
                         row.original_url,
                         row.added_at,
                         _child_count(conn, target_parent_id),
@@ -1092,10 +1096,10 @@ def _copy_exact_nodes(
     # partial copy behind.
     for node in nodes:
         if isinstance(node, ParsedFolder):
-            _checked_name(node.name)
+            _faithful_name(node.name)
             continue
         if node.resource_id is not None:
-            _checked_item_title(node.title, position)
+            _faithful_title(node.title, position)
         position += 1
     position = _child_count(conn, parent_id)
     for node in nodes:
@@ -1121,13 +1125,20 @@ def _copy_exact_nodes(
         position += 1
 
 
-def _checked_item_title(title: str, position: int) -> str:
-    """``title`` for a copied bookmark: 422 ``invalid_name`` when it is unusable."""
-    if title is None or not title.strip():
-        raise ApiError(422, "invalid_name", f"第 {position} 个书签的标题不能为空")
-    if len(title) > MAX_NAME_LENGTH:
-        raise ApiError(422, "invalid_name", f"书签标题不能超过 {MAX_NAME_LENGTH} 个字符")
-    return title
+def _faithful_title(title: str | None, position: int) -> str:
+    """The title of a faithfully copied bookmark, kept verbatim.
+
+    A blank or whitespace-only title is legitimate input and is preserved (the UI shows a
+    placeholder without touching the stored value). Only an absurdly long one is refused.
+    """
+    text = title or ""
+    if len(text) > MAX_FAITHFUL_LENGTH:
+        raise ApiError(
+            422,
+            "invalid_name",
+            f"第 {position} 个书签的标题过长（超过 {MAX_FAITHFUL_LENGTH} 个字符）",
+        )
+    return text
 
 
 def _insert_folder_at(
@@ -1318,6 +1329,19 @@ def _checked_name(name: str) -> str:
         raise ApiError(422, "invalid_name", "目录名不能为空")
     if len(name) > MAX_NAME_LENGTH:
         raise ApiError(422, "invalid_name", f"目录名不能超过 {MAX_NAME_LENGTH} 个字符")
+    return name
+
+
+def _faithful_name(name: str) -> str:
+    """A folder name of a faithful structure copy, kept verbatim.
+
+    The manual naming rules (non-empty, at most 200 characters, trimmed) do not apply: input
+    that a browser really stored is copied as it was. Only a pathological length is refused.
+    """
+    if len(name) > MAX_FAITHFUL_LENGTH:
+        raise ApiError(
+            422, "invalid_name", f"目录名过长（超过 {MAX_FAITHFUL_LENGTH} 个字符）"
+        )
     return name
 
 

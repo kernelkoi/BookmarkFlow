@@ -40,6 +40,7 @@ export function skippedTotal(skipped: Record<string, number> | undefined): numbe
 
 /** One import report on a single line, e.g. `替换 · 目录 12 · 条目 300 · 新资源 20 · 跳过 3（不支持的协议 3）`. */
 export function formatReport(report: ImportReport): string {
+  if (report.ok === false) return `导入失败：${report.error || '未知原因'}`
   const parts = [report.replaced ? '替换' : '新建', `目录 ${report.folders}`, `条目 ${report.items}`, `新资源 ${report.resources_new}`]
   const skipped = Object.entries(report.skipped ?? {})
   const skippedCount = skippedTotal(report.skipped)

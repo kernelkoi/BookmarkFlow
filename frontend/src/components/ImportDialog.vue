@@ -9,6 +9,7 @@ import { ApiError, messageOf } from '../api/client'
 import type { BrowserProfile, DiscoveredBrowser, ImportReport, ScanTarget, SourceInfo } from '../api/types'
 import { formatSkipReason, formatTime, skippedTotal } from '../utils/format'
 import { reportError } from '../utils/ui'
+import { useBasket } from '../composables/basket'
 
 /** One browser profile found by `discover`, with its checkbox state and existing mirror. */
 interface ProfileRow extends BrowserProfile {
@@ -30,6 +31,7 @@ interface StepOutcome {
 
 const emit = defineEmits<{ imported: [] }>()
 const router = useRouter()
+const basket = useBasket()
 
 const visible = ref(false)
 const loading = ref(false)
@@ -151,6 +153,14 @@ async function runImport(): Promise<void> {
       results.push(await runStep('书签 HTML 文件', (allow) => api.sources.importHtml(picked, allow)))
     }
     outcomes.value = results
+    // A re-imported source's mirror is replaced, so any entries picked from it are stale (F02).
+    for (const outcome of results) {
+      for (const report of outcome.reports) {
+        if (report.ok !== false && report.replaced && report.source_id) {
+          basket.removeSource(report.source_id)
+        }
+      }
+    }
     // The selections are consumed; the "已导入" marks are re-read from the server.
     profiles.value.forEach((p) => {
       p.selected = false
@@ -195,6 +205,13 @@ function reasonText(report: ImportReport): string {
   return Object.entries(report.skipped ?? {})
     .map(([reason, count]) => `${formatSkipReason(reason)} ${count}`)
     .join('、')
+}
+
+/** A one-line verdict for a step whose batch only partly succeeded (F06). */
+function stepSummary(reports: ImportReport[]): string {
+  const failed = reports.filter((report) => report.ok === false).length
+  if (!failed) return ''
+  return `部分成功：成功 ${reports.length - failed} 个，失败 ${failed} 个`
 }
 
 defineExpose({ open })
@@ -249,27 +266,38 @@ defineExpose({ open })
       <div v-if="outcomes.length" class="import-results">
         <div v-for="outcome in outcomes" :key="outcome.name" class="import-step">
           <div class="import-step-title">{{ outcome.name }}</div>
+          <div v-if="stepSummary(outcome.reports)" class="import-partial">{{ stepSummary(outcome.reports) }}</div>
           <div v-if="outcome.error" class="import-error">{{ outcome.error }}</div>
           <div v-else-if="!outcome.reports.length" class="import-muted">没有产生结果</div>
-          <div v-for="report in outcome.reports" :key="report.source_id" class="import-report">
+          <div
+            v-for="(report, index) in outcome.reports"
+            :key="`${report.source_id}-${index}`"
+            class="import-report"
+          >
             <div class="import-report-head">
               <span class="import-report-name" :title="report.name">「{{ report.name }}」</span>
-              <span class="import-report-state" :class="{ 'is-replaced': report.replaced }">
+              <span v-if="report.ok === false" class="import-report-state is-failed">导入失败</span>
+              <span v-else class="import-report-state" :class="{ 'is-replaced': report.replaced }">
                 {{ report.replaced ? '已替换' : '已新建' }}
               </span>
-              <span class="import-report-time">{{ report.duration_ms }} ms</span>
+              <span v-if="report.ok !== false" class="import-report-time">{{ report.duration_ms }} ms</span>
             </div>
-            <div class="import-report-stats">
-              <span><em>目录</em>{{ report.folders }}</span>
-              <span><em>条目</em>{{ report.items }}</span>
-              <span><em>新资源</em>{{ report.resources_new }}</span>
-              <span v-if="report.resources_existing"><em>已有</em>{{ report.resources_existing }}</span>
-              <span v-if="skippedTotal(report.skipped)"><em>跳过</em>{{ skippedTotal(report.skipped) }}</span>
-            </div>
-            <p class="import-report-note">{{ explain(report, outcome.expected) }}</p>
-            <div class="import-report-actions">
-              <el-button link type="primary" @click="viewSource(report.source_id)">查看来源</el-button>
-            </div>
+            <template v-if="report.ok === false">
+              <div class="import-error">{{ report.error || '导入失败，请重试' }}</div>
+            </template>
+            <template v-else>
+              <div class="import-report-stats">
+                <span><em>目录</em>{{ report.folders }}</span>
+                <span><em>条目</em>{{ report.items }}</span>
+                <span><em>新资源</em>{{ report.resources_new }}</span>
+                <span v-if="report.resources_existing"><em>已有</em>{{ report.resources_existing }}</span>
+                <span v-if="skippedTotal(report.skipped)"><em>跳过</em>{{ skippedTotal(report.skipped) }}</span>
+              </div>
+              <p class="import-report-note">{{ explain(report, outcome.expected) }}</p>
+              <div class="import-report-actions">
+                <el-button link type="primary" @click="viewSource(report.source_id)">查看来源</el-button>
+              </div>
+            </template>
           </div>
         </div>
       </div>
@@ -466,6 +494,18 @@ defineExpose({ open })
 .import-report-state.is-replaced {
   background: color-mix(in srgb, var(--warn) 14%, transparent);
   color: var(--warn);
+}
+
+.import-report-state.is-failed {
+  background: color-mix(in srgb, var(--err) 14%, transparent);
+  color: var(--err);
+}
+
+.import-partial {
+  margin-bottom: var(--space-2);
+  color: var(--warn);
+  font-size: var(--text-12);
+  font-weight: 600;
 }
 
 .import-report-time {

@@ -119,12 +119,23 @@ def export_as_html(db: Annotated[Database, Depends(get_db)], body: ExportIn) -> 
         )
     else:
         nodes = export.export_nodes(
-            db, scope=body.scope, folder_id=body.folder_id, item_ids=body.item_ids
+            db,
+            scope=body.scope,
+            folder_id=body.folder_id,
+            item_ids=body.item_ids,
+            resource_ids=body.resource_ids,
         )
     headers = {"Content-Disposition": f'attachment; filename="bookmarkflow-{body.scope}.html"'}
     if missing is not None:
         # Always sent for a source: zero says every address is the source's own.
         headers[ORIGINAL_URL_MISSING_HEADER] = str(missing)
+    if body.scope in ("items", "resources"):
+        # A selection may name ids that no longer exist; report what was actually written so the
+        # client can say "exported N, skipped M" instead of implying the whole selection went out.
+        requested = body.item_ids if body.scope == "items" else body.resource_ids
+        wanted = len(dict.fromkeys(requested or []))
+        headers["X-BookmarkFlow-Exported"] = str(len(nodes))
+        headers["X-BookmarkFlow-Skipped"] = str(max(0, wanted - len(nodes)))
     return Response(
         content=export_html(nodes), media_type="text/html; charset=utf-8", headers=headers
     )

@@ -620,11 +620,17 @@ def test_a_failure_while_writing_the_mirror_changes_nothing(
         raise sqlite3.OperationalError("disk I/O error")
 
     monkeypatch.setattr(sources, "_write_mirror", broken_write)
-    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
-        import_browser_targets(db, [BrowserTarget("chrome", "Profile 1")])  # a new source
-    with pytest.raises(sqlite3.OperationalError, match="disk I/O error"):
-        import_browser_targets(db, [BrowserTarget("chrome", "Default")])  # a replacement
+    # F06: a failing source is reported, not raised, and the batch/DB stay consistent.
+    failed_new = import_browser_targets(db, [BrowserTarget("chrome", "Profile 1")])[0]
+    failed_replaced = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
     monkeypatch.undo()
+    assert (failed_new.ok, failed_new.error_code, failed_new.source_id) == (
+        False,
+        "import_failed",
+        0,
+    )
+    assert (failed_replaced.ok, failed_replaced.error_code) == (False, "import_failed")
+    assert "disk I/O error" in (failed_new.error or "")
     assert [source.id for source in list_sources(db)] == [1, 2]
     assert get_source(db, chrome.source_id).item_count == 7
     assert rows(db, "SELECT id, url_norm, title FROM resources ORDER BY id") == resources_before
@@ -1545,3 +1551,81 @@ def test_audit_record_and_clear_undo_stack(make_db) -> None:
         record(conn, action="ws_item.add", label="没提交的记录")
         raise RuntimeError("boom")
     assert rows(db, "SELECT COUNT(*) FROM audit_log") == [(3,)]
+
+
+def test_a_failed_source_does_not_sink_the_batch_and_retry_is_safe(
+    make_db, fixture_bytes, monkeypatch
+) -> None:
+    """F06: one failing source reports itself and leaves the others intact; a retry is safe."""
+    db = make_db()
+    real = sources.import_parsed
+
+    def flaky(db_, parsed, *, kind, name, location, profile="", allow_empty_replace=False):
+        if location == "b.html":
+            raise ApiError(500, "import_failed", "模拟写入失败")
+        return real(
+            db_,
+            parsed,
+            kind=kind,
+            name=name,
+            location=location,
+            profile=profile,
+            allow_empty_replace=allow_empty_replace,
+        )
+
+    monkeypatch.setattr(sources, "import_parsed", flaky)
+    reports = sources.import_html_files(
+        db,
+        [("a.html", fixture_bytes(CHROME_EXPORT)), ("b.html", fixture_bytes(FIREFOX_EXPORT))],
+    )
+
+    assert [report.ok for report in reports] == [True, False]
+    assert reports[0].source_id != 0
+    assert reports[1].ok is False
+    assert (reports[1].error_code, reports[1].source_id) == ("import_failed", 0)
+    assert "模拟写入失败" in (reports[1].error or "")
+    # Only the successful source exists; the failed one left nothing behind.
+    assert [source.name for source in sources.list_sources(db)] == ["a.html"]
+
+    # Retry once the failure is gone: b.html imports, a.html is untouched (no duplicate).
+    monkeypatch.setattr(sources, "import_parsed", real)
+    retry = sources.import_html_files(db, [("b.html", fixture_bytes(FIREFOX_EXPORT))])
+    assert [report.ok for report in retry] == [True]
+    assert sorted(source.name for source in sources.list_sources(db)) == ["a.html", "b.html"]
+
+
+def test_wide_and_deep_trees_import_in_linear_time(make_db) -> None:
+    """F11: a wide/deep tree must not re-scan the source once per folder (was O(N²))."""
+    db = make_db()
+    wide = ParsedSource(
+        roots=[
+            ParsedFolder(
+                f"F{n}",
+                [
+                    ParsedItem(f"https://w{n}.example.org/{i}", f"t{n}-{i}")
+                    for i in range(5)
+                ],
+            )
+            for n in range(200)
+        ]
+    )
+    started = time.perf_counter()
+    report = import_parsed(db, wide, kind="html_file", name="wide.html", location="wide.html")
+    wide_seconds = time.perf_counter() - started
+    assert (report.folders, report.items) == (200, 1000)
+    assert wide_seconds < 10
+
+    leaf: ParsedFolder = ParsedFolder("leaf")
+    for level in range(300):
+        leaf = ParsedFolder(f"L{level}", [leaf])
+    started = time.perf_counter()
+    deep = import_parsed(
+        db,
+        ParsedSource(roots=[leaf]),
+        kind="html_file",
+        name="deep.html",
+        location="deep.html",
+    )
+    deep_seconds = time.perf_counter() - started
+    assert deep.folders == 301
+    assert deep_seconds < 10

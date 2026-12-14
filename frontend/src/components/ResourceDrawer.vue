@@ -27,6 +27,8 @@ const dirty = computed(
 const webUrl = computed(() => detail.value !== null && isWebUrl(detail.value.url))
 
 let workspaceTree: WsFolderNode[] = []
+/** Bumped on every open, so a slow earlier fetch cannot overwrite a newer resource (F10). */
+let openSeq = 0
 
 function collectPaths(list: WsFolderNode[] | null | undefined, prefix: string, into: Map<number, string>): void {
   for (const folder of list ?? []) {
@@ -46,24 +48,27 @@ function apply(resource: ResourceDetail): void {
   )
 }
 
-/** Fetch the workspace tree once, then show `resource`. */
-async function show(resource: Promise<ResourceDetail>): Promise<void> {
+/** Fetch the workspace tree once, then show `resource`, unless a newer open superseded it. */
+async function show(resource: Promise<ResourceDetail>, seq?: number): Promise<void> {
   const [loaded, tree] = await Promise.all([resource, api.workspace.tree()])
+  if (seq !== undefined && seq !== openSeq) return
   workspaceTree = tree
   apply(loaded)
 }
 
 async function open(resourceId: number): Promise<void> {
+  const seq = ++openSeq
   detail.value = null
   visible.value = true
   loading.value = true
   try {
-    await show(api.resources.get(resourceId))
+    await show(api.resources.get(resourceId), seq)
   } catch (error) {
+    if (seq !== openSeq) return
     visible.value = false
     reportError(error)
   } finally {
-    loading.value = false
+    if (seq === openSeq) loading.value = false
   }
 }
 

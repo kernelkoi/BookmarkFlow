@@ -112,6 +112,9 @@ export interface ImportReport {
   resources_existing: number
   skipped: Record<string, number>
   duration_ms: number
+  ok?: boolean
+  error?: string | null
+  error_code?: string | null
 }
 
 /** Row of a source folder. */
@@ -395,10 +398,11 @@ export interface UpdateResourceIn {
 }
 
 export interface ExportIn {
-  scope: 'workspace' | 'folder' | 'items' | 'source'
+  scope: 'workspace' | 'folder' | 'items' | 'resources' | 'source'
   source_id?: number
   folder_id?: number
   item_ids?: number[]
+  resource_ids?: number[]
   expected_revision?: number
   allow_incomplete?: boolean
 }

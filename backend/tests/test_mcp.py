@@ -31,7 +31,7 @@ TOOL_NAMES = {
 # The four tools that existed before the ordered-node layer: parameters and result shape.
 LEGACY_CONTRACTS = {
     "list_sources": (set(), set(), {"result"}),
-    "list_folders": ({"source_id"}, set(), {"result"}),
+    "list_folders": ({"source_id", "limit", "offset"}, set(), {"result"}),
     "search_bookmarks": ({"query", "limit"}, {"query"}, {"result"}),
     "get_bookmark": ({"url_or_id"}, {"url_or_id"}, set()),
 }
@@ -271,6 +271,27 @@ def test_list_folders_without_a_source_lists_every_source_in_its_order(
     rows = folders(origin, None)
     assert [row["source_id"] for row in rows] == [1] * 7 + [2] * 3
     assert [row["source_name"] for row in rows[-3:]] == ["chrome_export.html"] * 3
+
+
+def test_list_folders_supports_bounded_paging(
+    tmp_path: Path,
+    origin: str,
+    make_browser: Callable[..., Path],
+    fixture_bytes: Callable[[str], bytes],
+) -> None:
+    """F09: an optional limit/offset bounds a large folder list without breaking the shape."""
+    import_chrome(tmp_path, origin, make_browser, fixture_bytes)
+    full = folders(origin, 1)
+    result = in_session(
+        origin,
+        lambda _, session: session.call_tool(
+            "list_folders", {"source_id": 1, "limit": 2, "offset": 1}
+        ),
+    )
+    assert result.isError is False
+    page: list[dict[str, Any]] = result.structuredContent["result"]
+    assert page == full[1:3]
+    assert all(set(row) == FOLDER_KEYS for row in page)
 
 
 def test_list_children_matches_the_rest_children_page(

@@ -146,15 +146,29 @@ export const api = {
       http.delete<DeleteResult>(`/api/resources/${resourceId}`).then((r) => r.data),
     exportHtml: async (
       body: ExportIn,
-    ): Promise<{ blob: Blob; filename: string | null; missingOriginalUrlCount: number | null }> => {
+    ): Promise<{
+      blob: Blob
+      filename: string | null
+      missingOriginalUrlCount: number | null
+      exportedCount: number | null
+      skippedCount: number | null
+    }> => {
       const res = await http.post<Blob>('/api/export/html', body, { responseType: 'blob' })
       // Sent for every source export; absent for the workspace scopes.
       const missing = res.headers['x-bookmarkflow-original-url-missing']
       const count = typeof missing === 'string' && missing.trim() !== '' ? Number(missing) : null
+      const exported = res.headers['x-bookmarkflow-exported']
+      const skipped = res.headers['x-bookmarkflow-skipped']
+      const toNum = (v: unknown): number | null => {
+        const n = typeof v === 'string' && v.trim() !== '' ? Number(v) : null
+        return n !== null && Number.isFinite(n) ? n : null
+      }
       return {
         blob: res.data,
         filename: fileNameFromDisposition(res.headers['content-disposition']),
         missingOriginalUrlCount: Number.isFinite(count) ? count : null,
+        exportedCount: toNum(exported),
+        skippedCount: toNum(skipped),
       }
     },
   },

@@ -163,6 +163,34 @@ def test_the_export_writes_importable_html_and_names_its_scope(client: TestClien
     assert (no_folder.status_code, detail(no_folder)["code"]) == (404, "folder_not_found")
 
 
+def test_a_selection_export_reports_exported_and_skipped_counts(client: TestClient) -> None:
+    """F02: tell the client how many selected entries went out, and how many were stale."""
+    folder = make_folder(client, "开发")
+    a = make_resource(client, "https://example.com/a", "A")
+    b = make_resource(client, "https://example.com/b", "B")
+    first = client.post(
+        "/api/workspace/items", json={"resource_id": a["id"], "folder_id": folder}
+    ).json()
+
+    items = client.post(
+        "/api/export/html", json={"scope": "items", "item_ids": [first["item_id"], 99999]}
+    )
+    assert items.status_code == 200
+    assert items.headers["X-BookmarkFlow-Exported"] == "1"
+    assert items.headers["X-BookmarkFlow-Skipped"] == "1"
+
+    resources = client.post(
+        "/api/export/html",
+        json={"scope": "resources", "resource_ids": [a["id"], b["id"], 99999]},
+    )
+    assert resources.status_code == 200
+    assert resources.headers["X-BookmarkFlow-Exported"] == "2"
+    assert resources.headers["X-BookmarkFlow-Skipped"] == "1"
+    # A workspace/tree export is not a selection: it carries no such headers.
+    plain = client.post("/api/export/html", json={"scope": "workspace"})
+    assert "X-BookmarkFlow-Exported" not in plain.headers
+
+
 def test_source_scope_needs_its_id_and_old_scopes_reject_one(client: TestClient) -> None:
     no_source = client.post("/api/export/html", json={"scope": "source"})
     assert (no_source.status_code, detail(no_source)["code"]) == (400, "source_id_required")

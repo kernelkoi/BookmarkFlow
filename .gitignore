@@ -14,3 +14,5 @@ dist/
 *.db-shm
 .claude/settings.local.json
 .superpowers/
+# Moved out of the project by the maintainer; never re-sync it.
+/提交资料/

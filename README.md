@@ -47,10 +47,9 @@ BookmarkFlow/
 │   ├── 技术选型与开发排期.md
 │   ├── BookmarkFlow详细设计.md                 本阶段的实现契约
 │   └── plan-重构-阶段0-1.md                    执行计划与记录
-└── 提交资料/
 ```
 
-运行时数据默认在 `backend/data/`：`bookmarkflow.db`（主库）、`backups/`（删除前的自动备份）。旧 demo 的数据库已改名为 `bookmarkflow.demo.bak`，不再使用。
+运行时数据默认在 `data/`：`bookmarkflow.db`（主库）、`backups/`（删除、重导和恢复前的自动备份）。旧 demo 的数据库已改名为 `bookmarkflow.demo.bak`，不再使用。
 
 ## 快速开始
 
@@ -71,6 +70,8 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 默认地址 http://127.0.0.1:8000（`start.ps1` 支持 `-Port`、`-DataDir`、`-Rebuild`、`-NoBrowser`）。
 本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。
 
+备份与恢复（**恢复前先停止服务**）：`cd backend` 后运行 `uv run python -m app --restore data\backups\bookmarkflow-YYYYmmdd-HHMMSS-xxx.db`。恢复会先为当前库留一份 `before-restore` 副本、校验备份完整性，再替换主库；如果检测到数据库仍在运行（存在未合并的 `-wal`）会拒绝。
+
 ## 接口
 
 ### REST（`/api`）
@@ -86,7 +87,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 
 ### MCP（`/agent/mcp`）
 
-四个只读工具，供 Claude Desktop / Claude Code 等客户端接入：`list_sources`、`list_folders`、`search_bookmarks`、`get_bookmark`。
+五个只读工具，供 Claude Desktop / Claude Code 等客户端接入：`list_sources`、`list_folders`、`list_children`、`search_bookmarks`、`get_bookmark`。
+
+`search_bookmarks` 是按标题／地址里出现的关键词检索（`LIKE` 多词匹配），**不是向量或正文全文搜索**；返回按标题命中的排在前面，并限制条数。
 
 ## 安全
 
@@ -98,7 +101,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 
 ```powershell
 cd backend
-uv run python -X utf8 -m pytest        # 后端 382 条
+uv run python -X utf8 -m pytest        # 全部后端测试
 uv run ruff check app tests
 ```
 

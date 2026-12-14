@@ -10,7 +10,7 @@ import pytest
 
 from app.db import Database
 from app.services.audit import record
-from app.services.backup import BackupInfo, create_backup, list_backups
+from app.services.backup import BackupInfo, create_backup, list_backups, restore_backup
 
 NAME_RE = re.compile(r"bookmarkflow-\d{8}-\d{6}-[A-Za-z0-9_-]+\.db\Z")
 ISO_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z\Z")
@@ -256,3 +256,48 @@ def test_failed_fixed_backup_deletes_only_its_own_file(make_db, monkeypatch) -> 
         backup.create_fixed_backup(db.path, fixed)
     assert precious.read_bytes() == b"keep me"
     assert [path.name for path in fixed.iterdir()] == [precious.name]
+
+
+def test_restore_replaces_the_database_and_keeps_the_current_copy(make_db) -> None:
+    """F07: restoring a snapshot rolls the database back and first copies the current one."""
+    db = make_db()
+    add_note(db, "before")
+    snapshot = create_backup(db.path, db.backups_dir, "snapshot")
+    add_note(db, "after")
+    assert labels_in(db.path) == ["before", "after"]
+
+    safety = restore_backup(db.path, db.backups_dir, snapshot)
+
+    assert labels_in(db.path) == ["before"]
+    assert rows_in(db.path, "PRAGMA integrity_check") == [("ok",)]
+    assert safety is not None and safety.is_file()
+    assert labels_in(safety) == ["before", "after"]
+
+
+def test_restore_refuses_a_file_that_is_not_a_library(tmp_path) -> None:
+    backups = tmp_path / "backups"
+    garbage = tmp_path / "garbage.db"
+    garbage.write_bytes(b"not a database")
+    with pytest.raises(sqlite3.DatabaseError):
+        restore_backup(tmp_path / "live.db", backups, garbage)
+
+    # A valid but empty SQLite database is missing the BookmarkFlow tables.
+    empty = tmp_path / "empty.db"
+    sqlite3.connect(empty).close()
+    with pytest.raises(sqlite3.DatabaseError):
+        restore_backup(tmp_path / "live2.db", backups, empty)
+
+
+def test_restore_refuses_missing_source_and_a_live_database(make_db) -> None:
+    db = make_db()
+    snapshot = create_backup(db.path, db.backups_dir, "snap")
+    with pytest.raises(FileNotFoundError):
+        restore_backup(db.path, db.backups_dir, db.backups_dir / "nope.db")
+
+    wal = db.path.with_name(db.path.name + "-wal")
+    wal.write_bytes(b"pending")
+    try:
+        with pytest.raises(RuntimeError):
+            restore_backup(db.path, db.backups_dir, snapshot)
+    finally:
+        wal.unlink(missing_ok=True)

@@ -1053,38 +1053,56 @@ def test_copy_with_stale_source_revision_does_not_add_any_workspace_rows(make_db
     ) == before[:2]
 
 
-def test_exact_copy_validates_names_and_titles_atomically(make_db):
-    """A faithful copy applies the folder create/rename name rules before writing."""
+def test_exact_copy_keeps_blank_and_long_names_and_titles_verbatim(make_db):
+    """F04: a faithful copy is not bound by the manual naming rules (non-empty, <=200 chars)."""
     long_name = "x" * 201
-    cases = [
-        ((ParsedFolder("Ok"), ParsedFolder("")), "empty folder name"),
-        ((ParsedFolder("Ok"), ParsedFolder(long_name)), "overlong folder name"),
-        ((ParsedItem("https://example.com/a", ""),), "empty bookmark title"),
-        ((ParsedItem("https://example.com/a", long_name),), "overlong bookmark title"),
-    ]
-    for roots, description in cases:
-        db = make_db()
-        source_id = seed(db, *roots)
-        before = (
-            rows(db, "SELECT * FROM ws_folders ORDER BY id"),
-            rows(db, "SELECT * FROM ws_items ORDER BY id"),
-        )
-        with api_error(422, "invalid_name"):
-            copy_source_structure(db, source_id, None, 0, expected_revision=1)
-        assert (
-            rows(db, "SELECT * FROM ws_folders ORDER BY id"),
-            rows(db, "SELECT * FROM ws_items ORDER BY id"),
-        ) == before, description
-        assert len(audit_rows(db)) == 1, description  # only the source import
-    # A folder reference validates its own name too.
+    long_title = "标" * 500
     db = make_db()
-    source_id = seed(db, ParsedFolder(""))
-    (source_folder,) = rows(db, "SELECT id FROM folders WHERE source_id = ?", (source_id,))[0]
+    source_id = seed(
+        db,
+        ParsedFolder(
+            "",
+            [
+                ParsedItem("https://example.com/blank", ""),
+                ParsedItem("https://example.com/long", long_title),
+                ParsedItem("https://example.com/special", '标题 & < > " \''),
+            ],
+        ),
+        ParsedFolder("  ", [ParsedItem("https://example.com/spaces", "D")]),
+        ParsedFolder(long_name, [ParsedItem("https://example.com/longname", "E")]),
+        ParsedFolder("同名", [ParsedItem("https://example.com/f", "x")]),
+        ParsedFolder("同名", [ParsedItem("https://example.com/g", "x")]),
+    )
+    result = copy_source_structure(db, source_id, None, 0, expected_revision=1)
+    assert len(result.folder_ids) == 5
+    names = [name for (name,) in rows(db, "SELECT name FROM ws_folders ORDER BY id")]
+    assert names == ["", "  ", long_name, "同名", "同名"]
+    titles = [title for (title,) in rows(db, "SELECT original_title FROM ws_items ORDER BY id")]
+    assert titles == ["", long_title, '标题 & < > " \'', "D", "E", "x", "x"]
+    # The long snapshot's own address survives too, untouched.
+    assert rows(
+        db, "SELECT original_url FROM ws_items WHERE original_title = ?", (long_title,)
+    ) == [("https://example.com/long",)]
+
+
+def test_exact_copy_refuses_only_a_pathological_length(make_db):
+    """The absolute safety cap still guards against absurd input, atomically."""
+    too_long = "x" * 5000
+    db = make_db()
+    source_id = seed(db, ParsedFolder(too_long, [ParsedItem("https://example.com/a", "A")]))
+    before = rows(db, "SELECT * FROM ws_folders ORDER BY id")
     with api_error(422, "invalid_name"):
-        copy_source_structure(
-            db, source_id, NodeRef("folder", source_folder), 0, expected_revision=1
-        )
-    assert rows(db, "SELECT COUNT(*) FROM ws_folders") == [(0,)]
+        copy_source_structure(db, source_id, None, 0, expected_revision=1)
+    assert rows(db, "SELECT * FROM ws_folders ORDER BY id") == before
+    assert len(audit_rows(db)) == 1  # only the source import
+
+    # A blank folder reference copies verbatim, from a folder node as well.
+    db2 = make_db()
+    sid2 = seed(db2, ParsedFolder(""))
+    (folder_id,) = rows(db2, "SELECT id FROM folders WHERE source_id = ?", (sid2,))[0]
+    one = copy_source_structure(db2, sid2, NodeRef("folder", folder_id), 0, expected_revision=1)
+    (copied,) = one.folder_ids
+    assert rows(db2, "SELECT name FROM ws_folders WHERE id = ?", (copied,)) == [("",)]
 
 
 def test_merge_copy_refuses_same_named_source_siblings_before_writing(make_db):

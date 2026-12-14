@@ -38,7 +38,7 @@ REPORT_COUNTS = (
     "resources_existing",
     "skipped",
 )
-REPORT_KEYS = set(REPORT_COUNTS) | {"duration_ms"}
+REPORT_KEYS = set(REPORT_COUNTS) | {"duration_ms", "ok", "error", "error_code"}
 
 
 @pytest.fixture
