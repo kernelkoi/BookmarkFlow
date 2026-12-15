@@ -14,5 +14,7 @@ dist/
 *.db-shm
 .claude/settings.local.json
 .superpowers/
+# 验收测试数据集合：含用户自放测试集，不入库
+/test-data/
 # Moved out of the project by the maintainer; never re-sync it.
 /提交资料/
