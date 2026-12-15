@@ -70,7 +70,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 默认地址 http://127.0.0.1:8000（`start.ps1` 支持 `-Port`、`-DataDir`、`-Rebuild`、`-NoBrowser`）。
 本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。
 
-备份与恢复（**恢复前先停止服务**）：`cd backend` 后运行 `uv run python -m app --restore data\backups\bookmarkflow-YYYYmmdd-HHMMSS-xxx.db`。恢复会先为当前库留一份 `before-restore` 副本、校验备份完整性，再替换主库；如果检测到数据库仍在运行（存在未合并的 `-wal`）会拒绝。
+备份与恢复（**先停止服务并关闭打开该库的 SQLite 工具**）：用 `--restore` 时传入备份绝对路径，且恢复命令必须使用与启动时相同的数据目录。参见[用户手册的撤销、备份与恢复](docs/用户手册.md#六撤销备份与恢复)中的命令和回滚方式。
 
 ## 接口
 

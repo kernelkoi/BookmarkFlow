@@ -17,9 +17,9 @@ from starlette.concurrency import run_in_threadpool
 from app.db import Database
 from app.errors import ApiError
 from app.services import search
-from app.services.library import ordered_nodes, resources, sources
+from app.services.library import folder_pages, ordered_nodes, resources, sources
 from app.services.library.resources import ResourceDetail
-from app.services.library.sources import FolderNode, SourceInfo
+from app.services.library.sources import SourceInfo
 
 INSTRUCTIONS = (
     "BookmarkFlow gives read-only access to the user's bookmarks. Call list_sources first to see "
@@ -55,9 +55,13 @@ joined with " / ", for example "书签栏 / 开发"). Take source_id from list_s
 
 Args:
     source_id: list only the folders of this source; omit it to list the folders of every
-        source, in source order.
-    limit: at most this many folders (1 to 500); omit to list them all.
-    offset: skip this many folders first (default 0), for paging a large library.
+        source, in ascending source_id order.
+    limit: how many folders to return, 1 to 500 (default 50); values above 500 are capped
+        at 500, and zero or less returns an empty list.
+    offset: how many folders to skip first (default 0); a negative offset counts as 0.
+
+Pages are cut from the current library separately: walking several pages is not one fixed
+revision if the library changes in between.
 
 Returns folders in display order, parents before their children, each with:
 - id: the folder id
@@ -154,7 +158,10 @@ def build_mcp_server(db: Database) -> FastMCP:
     quiet_session_end()
     mcp = FastMCP("BookmarkFlow", instructions=INSTRUCTIONS)
 
-    @mcp.tool(description=LIST_SOURCES_DESCRIPTION)
+    @mcp.tool(
+        description=LIST_SOURCES_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     async def list_sources() -> list[dict[str, Any]]:
         found: list[SourceInfo] = await run_in_threadpool(sources.list_sources, db)
         return [
@@ -168,20 +175,22 @@ def build_mcp_server(db: Database) -> FastMCP:
             for source in found
         ]
 
-    @mcp.tool(description=LIST_FOLDERS_DESCRIPTION)
+    @mcp.tool(
+        description=LIST_FOLDERS_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     async def list_folders(
         source_id: int | None = None,
         limit: int | None = None,
         offset: int = 0,
     ) -> list[dict[str, Any]]:
         try:
-            rows = await run_in_threadpool(_folder_rows, db, source_id)
+            page = await run_in_threadpool(
+                folder_pages.list_folder_page, db, source_id, limit, offset
+            )
         except ApiError as exc:
             raise ToolError(f"{exc.message} 先调用 list_sources 查看可用的来源 id。") from exc
-        start = max(0, offset)
-        if limit is None:
-            return rows[start:]
-        return rows[start : start + max(0, min(500, limit))]
+        return [asdict(folder) for folder in page]
 
     @mcp.tool(
         description=LIST_CHILDREN_DESCRIPTION,
@@ -211,12 +220,18 @@ def build_mcp_server(db: Database) -> FastMCP:
     # Task B2b: add search_bookmarks(query, limit=10) and get_bookmark(url_or_id) here, following
     # the same two steps as above (service call in a thread, then plain dicts).
 
-    @mcp.tool(description=SEARCH_BOOKMARKS_DESCRIPTION)
+    @mcp.tool(
+        description=SEARCH_BOOKMARKS_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     async def search_bookmarks(query: str, limit: int = 10) -> list[dict[str, Any]]:
         wanted = max(1, min(50, limit))
         return await run_in_threadpool(_search_rows, db, query, wanted)
 
-    @mcp.tool(description=GET_BOOKMARK_DESCRIPTION)
+    @mcp.tool(
+        description=GET_BOOKMARK_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
     async def get_bookmark(url_or_id: str) -> dict[str, Any]:
         found = await run_in_threadpool(resources.find_resource, db, url_or_id)
         return {"error": "not found"} if found is None else _bookmark(found)
@@ -231,46 +246,17 @@ def quiet_session_end() -> None:
         logger.addFilter(StreamCloseFilter())
 
 
-def _folder_rows(db: Database, source_id: int | None) -> list[dict[str, Any]]:
-    """Folders of the source ``source_id``, or of every source, flattened from their trees.
-
-    An unknown ``source_id`` raises ``source_not_found``.
-    """
-    wanted = sources.list_sources(db) if source_id is None else [sources.get_source(db, source_id)]
-    listed: list[tuple[SourceInfo, FolderNode]] = []
-    for source in wanted:
-        nodes: list[FolderNode] = []
-        _flatten(sources.get_source_tree(db, source.id), nodes)
-        listed.extend((source, node) for node in nodes)
-    paths = sources.get_folder_paths(db, [node.id for _, node in listed])
-    return [
-        {
-            "id": node.id,
-            "name": node.name,
-            "path": paths.get(node.id, node.name),
-            "bookmark_count": node.total,
-            "source_id": source.id,
-            "source_name": source.name,
-        }
-        for source, node in listed
-    ]
-
-
-def _flatten(nodes: list[FolderNode], out: list[FolderNode]) -> None:
-    """Append ``nodes`` to ``out`` depth first: a folder, then its own subfolders."""
-    for node in nodes:
-        out.append(node)
-        _flatten(node.children, out)
-
-
 def _search_rows(db: Database, query: str, limit: int) -> list[dict[str, Any]]:
     """Bookmarks matching ``query``, each with the sources and folders it comes from.
 
-    The details of the whole page are fetched in one batch, so a search does not run one
-    detail query per hit (F09).
+    Hits and their details are read in one snapshot, so a bookmark committed between the
+    two reads cannot appear as a hit with stale or missing details. The details of the
+    whole page are fetched in one batch, so a search does not run one detail query per hit
+    (F09).
     """
-    page = search.search_resources(db, query, limit=limit)
-    details = resources.get_resource_details(db, [row.id for row in page.items])
+    with db.read_snapshot() as conn:
+        page = search.search_resource_page(conn, query, [], [], limit, 0)
+        details = resources.read_resource_details(conn, [row.id for row in page.items])
     return [_bookmark(details[row.id]) for row in page.items if row.id in details]
 
 

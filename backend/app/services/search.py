@@ -30,11 +30,8 @@ def search_resources(db: Database, q: str, limit: int = 20, offset: int = 0) -> 
     A word that only the address contains ranks below one the title contains.
     ``q`` without words lists the newest resources first.
     """
-    conn = db.connect()
-    try:
+    with db.read_snapshot() as conn:
         return search_resource_page(conn, q, [], [], limit, offset)
-    finally:
-        conn.close()
 
 
 def search_resource_page(

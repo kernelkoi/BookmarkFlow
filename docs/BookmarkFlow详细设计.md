@@ -423,12 +423,12 @@ BackupInfo      filename, size_bytes, created_at
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
 | `list_sources` | 无 | 来源列表：`id, kind, name, item_count, imported_at` |
-| `list_folders` | `source_id?: int` | 目录列表：`id, name, path, bookmark_count, source_id, source_name`；`bookmark_count` 含子目录；省略 `source_id` 时返回全部来源 |
+| `list_folders` | `source_id?: int, limit?: int（默认 50，最大 500，超过按 500 截断，<=0 返回空列表）, offset: int = 0（负数按 0，超出 SQLite 整数范围返回空页）` | 目录列表：`id, name, path, bookmark_count, source_id, source_name`；`bookmark_count` 含子目录且不含来源根直属书签；省略 `source_id` 时返回全部来源，跨来源按 `source_id` 升序，各来源目录树按 `(position, id)` 深度优先；未知 `source_id` 报 `source_not_found`（即使请求空页） |
 | `list_children` | `source_id: int, parent_id: int = 0, limit: int = 50`（1–500）, `offset: int = 0`, `expected_revision?: int` | `ChildrenPage`：`items`（每项 `ref:{kind,id}, parent_id, position, title, resource_id, original_title, original_url, url, added_at, root_kind`）、`total, limit, offset, order_fidelity, revision`；`parent_id` 0 为来源根 |
 | `search_bookmarks` | `query: str, limit: int = 10`（1–50） | 资源列表：`id, title, url, sources: [str], folders: [str]`（最多 3 条目录路径）, `in_workspace` |
 | `get_bookmark` | `url_or_id: str` | 单个资源：`id, title, url, sources, folders, in_workspace, added_at`；找不到返回 `{"error":"not found"}` |
 
-全部只读，不提供写工具。`list_children` 的 `expected_revision` 只在该修订号仍是来源当前快照时返回；旧库来源没有修订号，省略该参数即可浏览。调用日志、权限范围和其余工具在阶段 2 加。
+全部只读，不提供写工具。`list_folders` 每次调用独立读取当前快照，多次翻页不是同一修订：翻页期间来源变化可能使行移动或遗漏。`list_children` 的 `expected_revision` 只在该修订号仍是来源当前快照时返回；旧库来源没有修订号，省略该参数即可浏览。调用日志、权限范围和其余工具在阶段 2 加。
 
 ## 8. 前端设计
 

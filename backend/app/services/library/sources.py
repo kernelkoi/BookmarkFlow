@@ -588,37 +588,57 @@ def get_folder_paths(db: Database, folder_ids: list[int]) -> dict[int, str]:
 
     Ids that do not exist are left out.
     """
+    with db.read_snapshot() as conn:
+        return read_folder_paths(conn, folder_ids)
+
+
+def read_folder_paths(conn: sqlite3.Connection, folder_ids: list[int]) -> dict[int, str]:
+    """``get_folder_paths`` over an open connection, so paths share the caller's snapshot.
+
+    Only the requested folders and their ancestors are read, not every folder of their
+    sources; the path is assembled iteratively, so deep trees do not hit Python's
+    recursion limit.
+    """
     wanted = sorted(set(folder_ids) - {0})
     paths: dict[int, str] = {0: ""} if 0 in folder_ids else {}
     if not wanted:
         return paths
-    conn = db.connect()
-    try:
-        parents: dict[int, int] = {}
-        names: dict[int, str] = {}
-        for chunk in _chunks(wanted):
-            placeholders = ",".join("?" * len(chunk))
-            rows = conn.execute(
-                "SELECT f.id, f.parent_id, f.name FROM folders f "
-                "WHERE f.source_id IN "
-                f"(SELECT source_id FROM folders WHERE id IN ({placeholders}))",
-                chunk,
-            )
-            for row in rows:
-                parents[row["id"]] = row["parent_id"]
-                names[row["id"]] = row["name"]
-    finally:
-        conn.close()
-
-    def path_of(folder_id: int) -> str:
-        parent = parents[folder_id]
-        own = names[folder_id]
-        return f"{path_of(parent)} / {own}" if parent else own
-
+    parents: dict[int, int] = {}
+    names: dict[int, str] = {}
+    for chunk in _chunks(wanted):
+        placeholders = ",".join("?" * len(chunk))
+        rows = conn.execute(
+            f"""
+WITH RECURSIVE ancestors(id, parent_id, name) AS (
+    SELECT id, parent_id, name FROM folders WHERE id IN ({placeholders})
+    UNION
+    SELECT f.id, f.parent_id, f.name
+    FROM folders f
+    JOIN ancestors a ON f.id = a.parent_id
+    WHERE f.id <> 0
+)
+SELECT id, parent_id, name FROM ancestors
+""",
+            chunk,
+        )
+        for row in rows:
+            parents[row["id"]] = row["parent_id"]
+            names[row["id"]] = row["name"]
     for folder_id in wanted:
         if folder_id in parents:
-            paths[folder_id] = path_of(folder_id)
+            paths[folder_id] = _folder_path(folder_id, parents, names)
     return paths
+
+
+def _folder_path(folder_id: int, parents: dict[int, int], names: dict[int, str]) -> str:
+    parts: list[str] = []
+    seen: set[int] = set()
+    current = folder_id
+    while current and current not in seen:
+        seen.add(current)
+        parts.append(names[current])
+        current = parents.get(current, 0)
+    return " / ".join(reversed(parts))
 
 
 def collect_source_nodes(

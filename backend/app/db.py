@@ -1,8 +1,9 @@
 """SQLite access: connections, transactions, schema creation and version checks."""
 
+import re
 import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from app.errors import ApiError
@@ -183,6 +184,54 @@ def check_compatible_for_migration(conn: sqlite3.Connection) -> None:
         raise ApiError(500, "invalid_v2_schema", "第 2 版数据库缺少预期的表，不能升级")
 
 
+def validate_restore_snapshot(conn: sqlite3.Connection) -> None:
+    """Require a current-version schema and valid relationships in a staged restore copy."""
+    conn.execute("PRAGMA trusted_schema = OFF")
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version != SCHEMA_VERSION:
+        migration = "；第 2 版请走显式迁移流程" if version == LEGACY_MIGRATABLE_VERSION else ""
+        raise sqlite3.DatabaseError(
+            f"不能恢复第 {version} 版数据库；当前只接受第 {SCHEMA_VERSION} 版{migration}"
+        )
+
+    # PRAGMA metadata alone omits CHECK and AUTOINCREMENT. Compare the complete
+    # application catalog against its own DDL, ignoring comments and whitespace.
+    with closing(sqlite3.connect(":memory:")) as expected:
+        for statement in SCHEMA_STATEMENTS:
+            expected.execute(statement)
+        actual, required = _catalog(conn), _catalog(expected)
+    for entry in sorted(actual.keys() | required.keys()):
+        if actual.get(entry) != required.get(entry):
+            kind, name = entry
+            raise sqlite3.DatabaseError(
+                f"备份的结构或约束不符合第 {version} 版：{kind} {name}"
+            )
+    orphan = conn.execute("PRAGMA foreign_key_check").fetchone()
+    if orphan is not None:
+        raise sqlite3.DatabaseError(f"备份存在外键错误：{orphan[0]} 表")
+    problem = _invalid_library_relation(conn)
+    if problem:
+        raise sqlite3.DatabaseError(f"备份存在无效的目录关系：{problem}")
+
+
+# Keep quoted literals intact and fold only ASCII, like SQLite identifiers.
+# Only application-owned DDL is part of the versioned schema.
+_DDL_PARTS = re.compile(r"--[^\r\n]*|/\*.*?\*/|'(?:''|[^'])*'|\w+|[^\s]", re.DOTALL)
+
+
+def _catalog(conn: sqlite3.Connection) -> dict[tuple[str, str], tuple[str, ...]]:
+    return {
+        (kind, name): tuple(
+            token.lower() if token.isascii() and not token.startswith("'") else token
+            for token in _DDL_PARTS.findall(sql)
+            if not token.startswith(("--", "/*"))
+        )
+        for kind, name, sql in conn.execute(
+            "SELECT type, name, sql FROM sqlite_schema WHERE name NOT GLOB 'sqlite_*'"
+        )
+    }
+
+
 def _migrate_v2_in_transaction(conn: sqlite3.Connection) -> None:
     """All v2 → v3 writes; the caller's transaction rolls back if any step fails."""
     _validate_v2_structure(conn)
@@ -224,6 +273,13 @@ def _set_user_version(conn: sqlite3.Connection, version: int) -> None:
 
 def _validate_v2_structure(conn: sqlite3.Connection) -> None:
     """Reject orphans, cross-scope parents and folder cycles before changing anything."""
+    problem = _invalid_library_relation(conn)
+    if problem:
+        raise ApiError(500, "invalid_v2_structure", f"第 2 版数据的 {problem} 关系无效，不能升级")
+
+
+def _invalid_library_relation(conn: sqlite3.Connection) -> str | None:
+    """The versions share the same parent relations; zero denotes a root, not a foreign key."""
     problems = [
         ("items", "SELECT COUNT(*) FROM items i LEFT JOIN sources s ON i.source_id = s.id "
          "WHERE s.id IS NULL"),
@@ -245,48 +301,20 @@ def _validate_v2_structure(conn: sqlite3.Connection) -> None:
     ]
     for label, sql in problems:
         if conn.execute(sql).fetchone()[0]:
-            raise ApiError(500, "invalid_v2_structure", f"第 2 版数据的 {label} 关系无效，不能升级")
-    for (source_id,) in conn.execute("SELECT id FROM sources"):
-        if _has_folder_cycle(conn, source_id):
-            raise ApiError(500, "invalid_v2_structure", "第 2 版目录关系存在循环，不能升级")
-    if _has_ws_folder_cycle(conn):
-        raise ApiError(500, "invalid_v2_structure", "第 2 版工作区目录存在循环，不能升级")
-
-
-def _has_folder_cycle(conn: sqlite3.Connection, source_id: int) -> bool:
-    children: dict[int, list[int]] = {}
-    for folder_id, parent_id in conn.execute(
-        "SELECT id, parent_id FROM folders WHERE source_id = ?", (source_id,)
-    ):
-        children.setdefault(int(parent_id), []).append(int(folder_id))
-    return _cycle_exists(children)
-
-
-def _has_ws_folder_cycle(conn: sqlite3.Connection) -> bool:
-    children: dict[int, list[int]] = {}
-    for folder_id, parent_id in conn.execute("SELECT id, parent_id FROM ws_folders"):
-        children.setdefault(int(parent_id), []).append(int(folder_id))
-    return _cycle_exists(children)
-
-
-def _cycle_exists(children: dict[int, list[int]]) -> bool:
-    visiting: set[int] = set()
-    done: set[int] = set()
-
-    def walk(folder_id: int) -> bool:
-        if folder_id in visiting:
-            return True
-        if folder_id in done:
-            return False
-        visiting.add(folder_id)
-        for child in children.get(folder_id, ()):
-            if walk(child):
-                return True
-        visiting.remove(folder_id)
-        done.add(folder_id)
-        return False
-
-    return any(walk(root) for root in children)
+            return label
+    # Having already rejected missing or cross-source parents, every folder must be
+    # reachable from a root. UNION makes this bounded even for a malformed id 0.
+    for table in ("folders", "ws_folders"):
+        if conn.execute(f"""
+            WITH RECURSIVE rooted(id) AS (
+                SELECT id FROM {table} WHERE parent_id = 0
+                UNION
+                SELECT f.id FROM {table} f JOIN rooted p ON f.parent_id = p.id
+            )
+            SELECT 1 FROM {table} WHERE id <= 0 OR id NOT IN (SELECT id FROM rooted) LIMIT 1
+            """).fetchone():
+            return f"{table}-root"
+    return None
 
 
 def _assign_legacy_positions(
@@ -447,5 +475,23 @@ class Database:
                 conn.rollback()
                 raise
             conn.commit()
+        finally:
+            conn.close()
+
+    @contextmanager
+    def read_snapshot(self) -> Iterator[sqlite3.Connection]:
+        """Run several reads against one snapshot: a deferred transaction, always rolled back.
+
+        The snapshot is fixed at the first SELECT of the block, so a commit made by another
+        connection while the block runs cannot split one lookup into two versions. The
+        connection is read-only by intent; callers must not write through it.
+        """
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                conn.rollback()
         finally:
             conn.close()

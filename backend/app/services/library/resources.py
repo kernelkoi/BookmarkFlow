@@ -226,25 +226,90 @@ def display_title_of(title: str, url: str) -> str:
 
 def get_resource(db: Database, resource_id: int) -> ResourceDetail:
     """One resource with every place it occurs; 404 ``resource_not_found`` otherwise."""
-    # Imported here: the sources module builds on this one.
-    from app.services.library.sources import get_folder_paths
+    with db.read_snapshot() as conn:
+        return _resource_detail(conn, resource_id)
 
-    conn = db.connect()
-    try:
-        row = conn.execute("SELECT * FROM resources WHERE id = ?", (resource_id,)).fetchone()
-        if row is None:
-            raise _resource_not_found(resource_id)
-        found = conn.execute(_OCCURRENCES_SQL, (resource_id,)).fetchall()
-        folder_ids = [
-            item[0]
-            for item in conn.execute(
-                "SELECT DISTINCT folder_id FROM ws_items WHERE resource_id = ? ORDER BY folder_id",
-                (resource_id,),
-            )
-        ]
-    finally:
-        conn.close()
-    paths = get_folder_paths(db, [item["folder_id"] for item in found])
+
+def _resource_detail(conn: sqlite3.Connection, resource_id: int) -> ResourceDetail:
+    """``get_resource`` on the caller's connection, so every read shares its snapshot."""
+    row = conn.execute("SELECT * FROM resources WHERE id = ?", (resource_id,)).fetchone()
+    if row is None:
+        raise _resource_not_found(resource_id)
+    found = conn.execute(_OCCURRENCES_SQL, (resource_id,)).fetchall()
+    folder_ids = [
+        item[0]
+        for item in conn.execute(
+            "SELECT DISTINCT folder_id FROM ws_items WHERE resource_id = ? ORDER BY folder_id",
+            (resource_id,),
+        )
+    ]
+    return _detail_of(row, found, folder_ids, _paths_of(conn, [found]))
+
+
+def get_resource_details(
+    db: Database, resource_ids: list[int]
+) -> dict[int, ResourceDetail]:
+    """The details of many resources, fetched in a few queries instead of one per id.
+
+    Returns ``{resource_id: ResourceDetail}`` for the ids that exist; the caller decides the
+    order. Search uses this so a page of results does not cost one detail query per row.
+    """
+    with db.read_snapshot() as conn:
+        return read_resource_details(conn, resource_ids)
+
+
+def read_resource_details(
+    conn: sqlite3.Connection, resource_ids: list[int]
+) -> dict[int, ResourceDetail]:
+    """``get_resource_details`` over an open connection, sharing the caller's snapshot."""
+    wanted = list(dict.fromkeys(resource_ids))
+    if not wanted:
+        return {}
+    rows: dict[int, sqlite3.Row] = {}
+    occurrences: dict[int, list[sqlite3.Row]] = {}
+    folders: dict[int, list[int]] = {}
+    for chunk in chunked(wanted):
+        placeholders = ",".join("?" * len(chunk))
+        for row in conn.execute(
+            f"SELECT * FROM resources WHERE id IN ({placeholders})", chunk
+        ):
+            rows[row["id"]] = row
+        for row in conn.execute(_OCCURRENCES_IN_SQL.format(placeholders=placeholders), chunk):
+            occurrences.setdefault(row["resource_id"], []).append(row)
+        for resource_id, folder_id in conn.execute(
+            f"SELECT DISTINCT resource_id, folder_id FROM ws_items "
+            f"WHERE resource_id IN ({placeholders}) ORDER BY resource_id, folder_id",
+            chunk,
+        ):
+            folders.setdefault(resource_id, []).append(folder_id)
+    paths = _paths_of(conn, occurrences.values())
+    return {
+        resource_id: _detail_of(
+            row,
+            occurrences.get(resource_id, []),
+            folders.get(resource_id, []),
+            paths,
+        )
+        for resource_id, row in rows.items()
+    }
+
+
+def _paths_of(
+    conn: sqlite3.Connection, occurrence_groups: Iterable[list[sqlite3.Row]]
+) -> dict[int, str]:
+    # Imported here: the sources module builds on this one.
+    from app.services.library.sources import read_folder_paths
+
+    folder_ids = [item["folder_id"] for items in occurrence_groups for item in items]
+    return read_folder_paths(conn, folder_ids)
+
+
+def _detail_of(
+    row: sqlite3.Row,
+    found: list[sqlite3.Row],
+    folder_ids: list[int],
+    paths: dict[int, str],
+) -> ResourceDetail:
     return ResourceDetail(
         id=row["id"],
         url=row["url"],
@@ -267,88 +332,23 @@ def get_resource(db: Database, resource_id: int) -> ResourceDetail:
     )
 
 
-def get_resource_details(
-    db: Database, resource_ids: list[int]
-) -> dict[int, ResourceDetail]:
-    """The details of many resources, fetched in a few queries instead of one per id.
-
-    Returns ``{resource_id: ResourceDetail}`` for the ids that exist; the caller decides the
-    order. Search uses this so a page of results does not cost one detail query per row.
-    """
-    from app.services.library.sources import get_folder_paths
-
-    wanted = list(dict.fromkeys(resource_ids))
-    if not wanted:
-        return {}
-    rows: dict[int, sqlite3.Row] = {}
-    occurrences: dict[int, list[sqlite3.Row]] = {}
-    folders: dict[int, list[int]] = {}
-    conn = db.connect()
-    try:
-        for chunk in chunked(wanted):
-            placeholders = ",".join("?" * len(chunk))
-            for row in conn.execute(
-                f"SELECT * FROM resources WHERE id IN ({placeholders})", chunk
-            ):
-                rows[row["id"]] = row
-            for row in conn.execute(_OCCURRENCES_IN_SQL.format(placeholders=placeholders), chunk):
-                occurrences.setdefault(row["resource_id"], []).append(row)
-            for resource_id, folder_id in conn.execute(
-                f"SELECT DISTINCT resource_id, folder_id FROM ws_items "
-                f"WHERE resource_id IN ({placeholders}) ORDER BY resource_id, folder_id",
-                chunk,
-            ):
-                folders.setdefault(resource_id, []).append(folder_id)
-    finally:
-        conn.close()
-    all_folder_ids = [fid for ids in folders.values() for fid in ids]
-    all_folder_ids += [item["folder_id"] for items in occurrences.values() for item in items]
-    paths = get_folder_paths(db, all_folder_ids)
-    details: dict[int, ResourceDetail] = {}
-    for resource_id, row in rows.items():
-        folder_ids = folders.get(resource_id, [])
-        details[resource_id] = ResourceDetail(
-            id=row["id"],
-            url=row["url"],
-            title=row["title"],
-            title_locked=row["title_locked"],
-            created_at=row["created_at"],
-            updated_at=row["updated_at"],
-            in_workspace=bool(folder_ids),
-            occurrences=[
-                Occurrence(
-                    source_id=item["source_id"],
-                    source_name=item["source_name"],
-                    folder_path=paths.get(item["folder_id"], ""),
-                    original_title=item["original_title"],
-                    added_at=item["added_at"],
-                )
-                for item in occurrences.get(resource_id, [])
-            ],
-            workspace_folder_ids=folder_ids,
-        )
-    return details
-
-
 def find_resource(db: Database, url_or_id: str) -> ResourceDetail | None:
     """A resource by its id (all digits) or by its address; None when there is no such resource."""
     text = (url_or_id or "").strip()
     if not text:
         return None
     if text.isdigit():
-        try:
-            return get_resource(db, int(text))
-        except ApiError:
-            return None
+        with db.read_snapshot() as conn:
+            try:
+                return _resource_detail(conn, int(text))
+            except ApiError:
+                return None
     url_norm, _reason = classify_url(text)
     if url_norm is None:
         return None
-    conn = db.connect()
-    try:
+    with db.read_snapshot() as conn:
         row = conn.execute("SELECT id FROM resources WHERE url_norm = ?", (url_norm,)).fetchone()
-    finally:
-        conn.close()
-    return get_resource(db, int(row["id"])) if row is not None else None
+        return _resource_detail(conn, int(row["id"])) if row is not None else None
 
 
 def list_resources(
@@ -370,8 +370,7 @@ def list_resources(
     # Imported here: the search module builds on this one.
     from app.services.search import search_resource_page
 
-    conn = db.connect()
-    try:
+    with db.read_snapshot() as conn:
         require_source(conn, source_id)
         clauses, params = resource_filters(source_id, in_workspace)
         if q.strip():
@@ -379,8 +378,6 @@ def list_resources(
         return resource_page(
             conn, clauses, params, "r.created_at DESC, r.id DESC", limit, offset
         )
-    finally:
-        conn.close()
 
 
 def list_source_items(

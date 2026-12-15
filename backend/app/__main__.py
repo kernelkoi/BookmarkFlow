@@ -11,7 +11,7 @@ import uvicorn
 from app.db import Database
 from app.errors import ApiError
 from app.main import app
-from app.services.backup import restore_backup
+from app.services.backup import DatabaseInUseError, database_lock, restore_backup
 
 APP_DIR = Path(__file__).resolve().parent
 
@@ -45,8 +45,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     db: Database = app.state.db
     if args.migrate_v2:
         try:
-            backup = db.migrate_v2()
-        except (ApiError, sqlite3.DatabaseError) as exc:
+            with database_lock(db.path):
+                backup = db.migrate_v2()
+        except (ApiError, DatabaseInUseError, OSError, sqlite3.DatabaseError) as exc:
             print(startup_failure(db, exc), file=sys.stderr)
             return 1
         print(f"数据库已升级到第 3 版。升级前备份：{backup}")
@@ -54,7 +55,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.restore:
         try:
             safety = restore_backup(db.path, db.backups_dir, Path(args.restore))
-        except (FileNotFoundError, sqlite3.DatabaseError, RuntimeError, ValueError) as exc:
+        except (OSError, sqlite3.DatabaseError, RuntimeError, ValueError) as exc:
             print(f"恢复失败：{exc}", file=sys.stderr)
             return 1
         print(f"已从备份恢复数据库：{args.restore}")
@@ -62,8 +63,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"恢复前的数据库副本：{safety}")
         return 0
     try:
-        db.init_schema()
-    except (ApiError, sqlite3.DatabaseError) as exc:
+        # The Uvicorn worker takes its own lock in lifespan, also after a reload.
+        with database_lock(db.path):
+            db.init_schema()
+    except (ApiError, DatabaseInUseError, OSError, sqlite3.DatabaseError) as exc:
         print(startup_failure(db, exc), file=sys.stderr)
         return 1
     uvicorn.run(
@@ -79,7 +82,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 def startup_failure(db: Database, exc: Exception) -> str:
     """What to print when the database cannot be opened: the cause, the file and a way out."""
     reason = exc.message if isinstance(exc, ApiError) else str(exc)
-    if isinstance(exc, ApiError) and exc.code == "migration_required":
+    if isinstance(exc, DatabaseInUseError):
+        hint = "处理办法：确认其他服务或维护命令已退出后再重试；不要移动数据库或删除锁文件。"
+    elif isinstance(exc, ApiError) and exc.code == "migration_required":
         hint = (
             "处理办法：先运行 python -m app --migrate-v2 完成数据库升级"
             "（会先制作固定备份），然后再正常启动。"

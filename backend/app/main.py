@@ -21,6 +21,7 @@ from app.api.deps import max_upload_bytes, payload_too_large
 from app.db import Database
 from app.errors import ApiError
 from app.mcp.server import build_mcp_server
+from app.services.backup import database_lock
 from app.settings import REPO_ROOT, Settings, load_settings
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
@@ -248,9 +249,10 @@ def create_app(
 
     @asynccontextmanager
     async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
-        db.init_schema()
-        async with mcp.session_manager.run():
-            yield
+        with database_lock(db.path):
+            db.init_schema()
+            async with mcp.session_manager.run():
+                yield
 
     application = FastAPI(
         title="BookmarkFlow API",

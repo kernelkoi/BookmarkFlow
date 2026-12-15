@@ -218,6 +218,23 @@ def test_an_unreadable_database_file_stops_the_start_with_a_way_out(
     assert str(path) in err
 
 
+@pytest.mark.parametrize("args", [[], ["--migrate-v2"]])
+def test_cli_refuses_to_start_or_migrate_a_library_in_use(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    args: list[str],
+) -> None:
+    monkeypatch.setattr(app_main, "app", build_test_app(tmp_path))
+    monkeypatch.setattr(app_main.uvicorn, "run", dont_serve)
+    with running_client(tmp_path) as client:
+        assert app_main.main(args) == 1
+        error = capsys.readouterr().err
+        assert "正在使用" in error
+        assert client.get("/api/health").status_code == 200
+    assert not (tmp_path / "data" / "backups-migration").exists()
+
+
 def dont_serve(*args: object, **kwargs: object) -> None:
     """Stands in for ``uvicorn.run``: a start that was refused must not reach it."""
     pytest.fail("the server was started although the database could not be opened")
