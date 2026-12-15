@@ -97,19 +97,15 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 - Host 只接受 localhost / 127.0.0.1 / [::1]；写请求校验 Origin；请求体超限在读之前拒绝。
 - 所有数据本地存储，删除前自动备份并可撤销。
 
-## 测试
+## 质量检查
+
+安装锁定依赖后，从仓库根目录执行：
 
 ```powershell
-cd backend
-uv run python -X utf8 -m pytest        # 全部后端测试
-uv run ruff check app tests
+./scripts/quality.ps1 -Mode Quick
 ```
 
-```powershell
-cd frontend
-npx vue-tsc --noEmit
-npx vite build
-```
+推送前用 `-Mode Full`；关键改动和发布分别用 `Critical` 与 `Release`。环境准备、风险分级、发布验收及 GitHub 必需检查配置见 [工程质量门禁](docs/engineering/quality-gate.md)。
 
 ## 文档索引
 

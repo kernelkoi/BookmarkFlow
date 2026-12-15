@@ -207,6 +207,14 @@ def test_search_finds_bookmarks_and_get_returns_one_in_full(
     assert one.structuredContent["title"] == "Example Domain"
     assert ISO_TIME.match(one.structuredContent["added_at"])
 
+    # The REST detail and MCP projection must agree on the shared resource and its origins.
+    bookmark = one.structuredContent
+    rest = httpx.get(f"{origin}/api/resources/{bookmark['id']}").raise_for_status().json()
+    for field in ("id", "url", "title", "in_workspace"):
+        assert bookmark[field] == rest[field]
+    rest_sources = list(dict.fromkeys(row["source_name"] for row in rest["occurrences"]))
+    assert bookmark["sources"] == rest_sources
+
 
 def test_search_respects_its_limit_and_an_unknown_address_is_not_an_error(origin: str) -> None:
     result = in_session(
