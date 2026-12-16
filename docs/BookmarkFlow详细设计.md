@@ -76,7 +76,9 @@ items n─1 resources 1─n ws_items n─1 ws_folders（工作区目录树）
 
 ## 3. 数据库设计
 
-单文件 SQLite，WAL 模式，`foreign_keys=ON`。版本号写在 `PRAGMA user_version`，当前为 2。
+单文件 SQLite，WAL 模式，`foreign_keys=ON`。版本号写在 `PRAGMA user_version`。资源底座为 v3。下面的 v2 DDL 仅保留为历史对照，不能用于初始化、修复或恢复。实际结构见 [db.py](../backend/app/db.py) 的 `SCHEMA_STATEMENTS` 和[结构保真规格](superpowers/specs/2026-12-13-bookmark-structure-design.md)。
+
+v3 新增来源顺序标记与修订号、根角色、节点原始地址与身份、工作区条目快照。目录和书签共用父级内的顺序。结构复制保留重复项，允许同名兄弟目录，不使用下列 v2 的 `ws_items_unique`。普通手工编辑与结构复制分别校验。旧来源无法补回已丢失的次序和原字段。
 启动时发现库里只有 demo 的旧表（有 `bookmarks` 表、没有 `sources` 表）就报错退出并提示移走旧库，不做自动迁移。
 
 ```sql
@@ -216,7 +218,7 @@ def collect_source_nodes(db, source_id: int, folder_id: int | None = None) -> li
 
 - `(kind, location, profile)` 相同即同一来源。再次导入是替换：先备份，删掉旧镜像（目录和条目），写入新镜像，来源行保留（显示名按最新内容刷新）。工作区条目引用的是资源，不受影响。
 - 浏览器配置的发现是 `chrome_reader.discover(db)`，返回 `BrowserProfile` 列表（`kind, label, user_data_dir, profile, profile_name, bookmark_count`）。
-- 目录和条目各自按出现顺序编号；读回一个目录的内容时条目在前、子目录在后。
+- v3 新来源按输入混排编号；旧来源按可恢复顺序投影，并标记为 legacy。
 - `collect_source_nodes` 的 `folder_id`：`None` 取整个来源，`0` 只取根层散落的条目，整数取该目录的内容。
 - 每个条目先 `classify_url`：拒绝的计入 `skipped[reason]`；接受的按 `url_norm` 找到或新建资源，再建条目。
 - 导入结束后回收孤儿资源。
@@ -314,7 +316,7 @@ def workspace_stats(db) -> StatsOut
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | `{"status":"ok","version":"0.2.0","schema_version":2}`，不访问数据库 |
+| GET | `/api/health` | `{"status":"ok","version":"0.2.0","schema_version":3}`，不访问数据库 |
 | GET | `/api/stats` | `StatsOut` |
 | GET | `/api/backups` | `BackupInfo[]` |
 | GET | `/api/history?limit=` | `{"items":[AuditEntry],"undo_top_id": int\|null}` |
@@ -338,7 +340,8 @@ def workspace_stats(db) -> StatsOut
 
 - `scan` 只接受 `(kind, profile)`，浏览器目录由服务端按 `settings` 解析，不接受任意路径。
 - 浏览器文件被占用读不到时返回 409 `browser_busy`。
-- 用空文件或空快照替换已有镜像时，未带 `allow_empty_replace: true` 返回 409 `empty_replace_requires_confirmation`；确认后重试才替换（替换前自动备份，撤销历史清空）。
+- 非书签 HTML、结构损坏以及全部地址被过滤的替换不能靠确认放行。合法空目录替换有书签的镜像、空 Netscape 导出替换已有来源时，先返回 409 `empty_replace_requires_confirmation`。用户确认后，仅当前批次重试一次，带 `allow_empty_replace: true`。替换会先备份并清空撤销栈。
+- 每批预检失败时整批不写。通过预检后逐来源独立提交并在写锁下重验。写入失败读取 `reports[].ok=false`、`source_id=0`、`error` 和 `error_code`，不能只看 HTTP 状态码。意外错误透出稳定的 `import_failed`，不返回底层异常。
 - `children` 的 `parent_id=0` 是来源根；每一页都带 `order_fidelity`（`original` 或 `legacy`）和 `revision`（旧库投影为 null）。
 - `items` 的 `folder` 仍表示直接条目，按书签自身的旧平面序号；需要目录与书签的真实混合次序时用 `children`。
 
@@ -394,7 +397,8 @@ FolderNode      id, name, position, added_at, count, total, children      # coun
 WsFolderNode    id, name, position, count, total, children
 WsFolder        id, parent_id, name, position
 ImportReport    source_id, kind, name, replaced, folders, items,
-                resources_new, resources_existing, skipped: {reason: n}, duration_ms
+                resources_new, resources_existing, skipped: {reason: n}, duration_ms,
+                ok, error: str|null, error_code: str|null
 ItemRow         item_id, folder_id, resource_id, url, title, original_title, display_title,
                 added_at, position, other_source_count, workspace_folder_count
 WsItemRow       item_id, folder_id, resource_id, url, title, display_title,

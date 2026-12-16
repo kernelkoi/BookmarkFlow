@@ -23,6 +23,11 @@ class Settings:
     browser_base_dir: Path = field(default_factory=default_browser_base_dir)
     max_upload_mb: int = 50
     backup_keep: int = 20
+    insights_enabled: bool = False
+    allowed_fetch_urls: tuple[str, ...] = ()
+    fetch_timeout_seconds: float = 10.0
+    fetch_max_concurrency: int = 2
+    fetch_cache_ttl_seconds: int = 3600
 
 
 def _load_path(env: Mapping[str, str], name: str, default: Path) -> Path:
@@ -40,6 +45,25 @@ def _load_int(env: Mapping[str, str], name: str, default: int) -> int:
         raise ValueError(f"环境变量 {ENV_PREFIX}{name} 必须是整数，当前值：{raw}") from None
 
 
+def _load_bool(env: Mapping[str, str], name: str, default: bool) -> bool:
+    raw = env.get(ENV_PREFIX + name, "").strip().lower()
+    if not raw:
+        return default
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    if raw in ("0", "false", "no", "off"):
+        return False
+    raise ValueError(f"环境变量 {ENV_PREFIX}{name} 必须是布尔值，当前值：{raw}")
+
+
+def _load_url_list(env: Mapping[str, str], name: str) -> tuple[str, ...]:
+    raw = env.get(ENV_PREFIX + name, "").strip()
+    if not raw:
+        return ()
+    items = [part.strip() for chunk in raw.splitlines() for part in chunk.split(",")]
+    return tuple(item for item in items if item)
+
+
 def load_settings() -> Settings:
     """Build settings from the process environment; unset variables take defaults."""
     env = os.environ
@@ -50,4 +74,6 @@ def load_settings() -> Settings:
         browser_base_dir=_load_path(env, "BROWSER_BASE_DIR", default_browser_base_dir()),
         max_upload_mb=_load_int(env, "MAX_UPLOAD_MB", 50),
         backup_keep=_load_int(env, "BACKUP_KEEP", 20),
+        insights_enabled=_load_bool(env, "INSIGHTS_ENABLED", False),
+        allowed_fetch_urls=_load_url_list(env, "ALLOWED_FETCH_URLS"),
     )

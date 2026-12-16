@@ -20,6 +20,7 @@ from app.services import search
 from app.services.library import folder_pages, ordered_nodes, resources, sources
 from app.services.library.resources import ResourceDetail
 from app.services.library.sources import SourceInfo
+from app.services.web import cards, content_search, monitors, pages
 
 INSTRUCTIONS = (
     "BookmarkFlow gives read-only access to the user's bookmarks. Call list_sources first to see "
@@ -31,6 +32,8 @@ INSTRUCTIONS = (
 STREAM_LOG = "mcp.server.streamable_http"
 MAX_FOLDERS_SHOWN = 3
 """How many folder paths get_bookmark and search_bookmarks show for one bookmark."""
+MAX_MCP_BODY_CHARS = 4000
+MAX_MCP_INSIGHTS_LIMIT = 50
 
 # The SDK sends a tool's docstring as its description exactly as written, indentation included.
 # These functions sit inside ``build_mcp_server``, so their descriptions are separate strings.
@@ -129,6 +132,38 @@ Returns the bookmark, or {"error": "not found"} when nothing matches:
 - folders: up to three folder paths that hold it
 - in_workspace: whether the user has filed it into the workspace
 - added_at: when it was bookmarked (UTC, YYYY-MM-DDTHH:MM:SSZ), or null
+"""
+
+
+GET_PAGE_SNAPSHOT_DESCRIPTION = """\
+Read the cached web page snapshot and health status for one bookmark resource (read-only).
+
+Never triggers outbound network fetches and never returns server configuration.
+Returns {"error": "not found"} when no active cached page exists for the resource.
+"""
+
+GET_KNOWLEDGE_CARDS_DESCRIPTION = """\
+List verified knowledge cards cached for one bookmark resource's active snapshot (read-only).
+
+Each card includes its method (e.g. offline_excerpt), summary, tags, and verbatim evidence quotes.
+"""
+
+SEARCH_PAGE_CONTENT_DESCRIPTION = """\
+Search cached web page titles and bodies by keyword (read-only, never triggers fetches).
+
+Args:
+    query: keyword to search for.
+    limit: maximum hits to return, 1 to 50 (default 10).
+
+Returns matching snippets together with each bookmark's original sources.
+"""
+
+LIST_MONITOR_UPDATES_DESCRIPTION = """\
+List active monitor tasks and recent change events (read-only, never triggers checks).
+
+Args:
+    task_id: optional monitor task id to filter events.
+    limit: maximum tasks/events to return, 1 to 50 (default 20).
 """
 
 
@@ -236,7 +271,97 @@ def build_mcp_server(db: Database) -> FastMCP:
         found = await run_in_threadpool(resources.find_resource, db, url_or_id)
         return {"error": "not found"} if found is None else _bookmark(found)
 
+    if db.settings.insights_enabled:
+        _register_insights_tools(mcp, db)
+
     return mcp
+
+
+def _register_insights_tools(mcp: FastMCP, db: Database) -> None:
+    """Register read-only competition-mode tools (never triggers fetches, never exposes config)."""
+
+    @mcp.tool(
+        description=GET_PAGE_SNAPSHOT_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def get_page_snapshot(resource_id: int) -> dict[str, Any]:
+        try:
+            view = await run_in_threadpool(pages.get_resource_page, db, resource_id)
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        if view is None:
+            return {"error": "not found"}
+        snap_payload: dict[str, Any] | None = None
+        if view.snapshot is not None:
+            body = view.snapshot.body
+            truncated = len(body) > MAX_MCP_BODY_CHARS
+            snap_payload = {
+                "id": view.snapshot.id,
+                "url": view.snapshot.url,
+                "title": view.snapshot.title,
+                "body": body[:MAX_MCP_BODY_CHARS],
+                "body_truncated": truncated,
+                "captured_at": view.snapshot.captured_at,
+                "link_count": len(view.snapshot.links),
+            }
+        return {
+            "resource_id": view.resource_id,
+            "url": view.url,
+            "health_state": view.health_state,
+            "checked_at": view.checked_at,
+            "success_at": view.success_at,
+            "failures": view.failures,
+            "missing_count": view.missing_count,
+            "status": view.status,
+            "error": view.error,
+            "snapshot": snap_payload,
+        }
+
+    @mcp.tool(
+        description=GET_KNOWLEDGE_CARDS_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def get_knowledge_cards(resource_id: int) -> list[dict[str, Any]]:
+        try:
+            items = await run_in_threadpool(cards.list_resource_cards, db, resource_id)
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        return [asdict(item) for item in items]
+
+    @mcp.tool(
+        description=SEARCH_PAGE_CONTENT_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def search_page_content(query: str, limit: int = 10) -> dict[str, Any]:
+        wanted = max(1, min(MAX_MCP_INSIGHTS_LIMIT, limit))
+        try:
+            res = await run_in_threadpool(
+                content_search.search_page_content, db, query, limit=wanted
+            )
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        return asdict(res)
+
+    @mcp.tool(
+        description=LIST_MONITOR_UPDATES_DESCRIPTION,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+    async def list_monitor_updates(
+        task_id: int | None = None,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        wanted = max(1, min(MAX_MCP_INSIGHTS_LIMIT, limit))
+        try:
+            tasks = await run_in_threadpool(monitors.list_monitor_tasks, db, limit=wanted)
+            events = await run_in_threadpool(
+                monitors.list_monitor_events, db, task_id=task_id, limit=wanted
+            )
+        except ApiError as exc:
+            raise ToolError(exc.message) from exc
+        return {
+            "tasks": [asdict(task) for task in tasks],
+            "events": [asdict(event) for event in events],
+        }
 
 
 def quiet_session_end() -> None:

@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 from httpx import Response
 
+from app.services.library import sources
 from tests.app_helpers import running_client
 
 type FixtureBytes = Callable[[str], bytes]
@@ -135,6 +136,48 @@ def test_discover_groups_profiles_by_browser_and_leaves_out_the_others(
 
 
 # ------------------------------------------------------------------------ importing
+
+
+def test_unexpected_import_error_does_not_expose_private_details(
+    client: TestClient, fixture_bytes: FixtureBytes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args, **kwargs):
+        raise OSError("synthetic-private-path/bookmarkflow.db")
+
+    monkeypatch.setattr(sources, "import_parsed", fail)
+    response = client.post("/api/sources/import-html", files=upload(fixture_bytes, CHROME_EXPORT))
+    assert response.status_code == 200
+    [report] = response.json()["reports"]
+    assert set(report) == REPORT_KEYS
+    assert not report["ok"] and report["source_id"] == 0
+    assert report["error_code"] == "import_failed" and report["error"]
+    assert "synthetic-private-path" not in response.text
+    assert client.get("/api/sources").json() == []
+
+
+def test_empty_chromium_root_requires_confirmation_and_preserves_file(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    root = install_browsers(client, make_browser, fixture_bytes)["chrome"]
+    target = {"targets": [{"kind": "chrome", "profile": "Default"}]}
+    first = client.post("/api/sources/scan", json=target).raise_for_status().json()["reports"][0]
+    assert first["items"] > 0
+    path = root / "Default" / "Bookmarks"
+    raw = json.dumps({"roots": {"bookmark_bar": {"type": "folder", "children": []}}}).encode()
+    path.write_bytes(raw)
+    before = client.get("/api/sources/1/children").json()
+    refused = client.post("/api/sources/scan", json=target)
+    assert refused.status_code == 409
+    assert detail(refused)["code"] == "empty_replace_requires_confirmation"
+    assert client.get("/api/sources/1/children").json() == before
+    assert client.get("/api/backups").json() == []
+    accepted = client.post("/api/sources/scan", json={**target, "allow_empty_replace": True})
+    [report] = accepted.raise_for_status().json()["reports"]
+    assert report["ok"] and report["replaced"] and report["items"] == 0
+    assert report["folders"] == 1
+    assert client.get("/api/sources/1/children").json()["revision"] == before["revision"] + 1
+    assert len(client.get("/api/backups").json()) == 1
+    assert path.read_bytes() == raw
 
 
 def test_import_html_reports_what_each_file_became(

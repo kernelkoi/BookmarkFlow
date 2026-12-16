@@ -218,10 +218,12 @@ function expandedKeys(): string[] {
 }
 
 /** Re-read a cached source tree; a source that is gone drops out of the cache. */
-async function reloadSourceTree(sourceId: number): Promise<void> {
+async function reloadSourceTree(sourceId: number, seq: number): Promise<void> {
   try {
-    sourceTrees.set(sourceId, sourceNodes(sourceId, await api.sources.tree(sourceId)))
+    const nodes = sourceNodes(sourceId, await api.sources.tree(sourceId))
+    if (seq === treeSeq) sourceTrees.set(sourceId, nodes)
   } catch {
+    if (seq !== treeSeq) return
     sourceTrees.delete(sourceId)
     sourceMeta.delete(sourceId)
   }
@@ -239,11 +241,13 @@ async function loadTree(): Promise<void> {
   ])
   // Folder trees of sources are only re-read when the sources themselves changed (import, removal, undo).
   const signature = sourceList.map((s) => `${s.id}:${s.imported_at}:${s.item_count}:${s.folder_count}`).join('|')
+  if (seq !== treeSeq) return
   if (signature !== sourceSignature) {
-    sourceSignature = signature
     // A re-import may change the snapshot revision; do not reuse a stale one for structure copies.
     sourceMeta.clear()
-    await Promise.all([...sourceTrees.keys()].map(reloadSourceTree))
+    await Promise.all([...sourceTrees.keys()].map((id) => reloadSourceTree(id, seq)))
+    if (seq !== treeSeq) return
+    sourceSignature = signature
   }
   if (seq !== treeSeq) return
 
@@ -262,7 +266,14 @@ async function loadTree(): Promise<void> {
     ...sourceList.map(sourceRoot),
   ]
   rebuildIndex()
-  if (!index.value.has(currentKey.value)) selectDefault()
+  if (!index.value.has(currentKey.value)) {
+    const current = view.value
+    if (current.kind === 'source' && index.value.has(`src-${current.sourceId}`)) {
+      currentKey.value = `src-${current.sourceId}`
+      view.value = { kind: 'source', sourceId: current.sourceId, folderId: null }
+      resetFilter()
+    } else selectDefault()
+  }
 
   // el-tree rebuilds its nodes from the new array; bring back the expanded and highlighted ones.
   await nextTick()
@@ -561,7 +572,7 @@ async function fetchChildPage(
   }
 }
 
-async function loadRows(reset = true): Promise<void> {
+async function loadRows(reset = true, recovering = false): Promise<void> {
   const seq = ++requestSeq
   loading.value = true
   const current = view.value
@@ -587,6 +598,11 @@ async function loadRows(reset = true): Promise<void> {
         reset ? null : sourceRevision.value,
       )
       if (seq !== requestSeq) return
+      // Legacy snapshots have no revision to pin. Detect a re-import on the response too.
+      if (!reset && current.kind === 'source' && result.revision !== sourceRevision.value) {
+        await recoverSource(current.sourceId, seq)
+        return
+      }
       rows.value = reset ? result.rows : [...rows.value, ...result.rows]
       total.value = result.total
       orderFidelity.value = result.fidelity
@@ -601,21 +617,34 @@ async function loadRows(reset = true): Promise<void> {
     await nextTick()
   } catch (error) {
     if (seq !== requestSeq) return
-    if (error instanceof ApiError && error.code === 'source_not_found') {
-      selectDefault()
-      await loadRows(true)
-      return
-    }
-    if (error instanceof ApiError && error.code === 'source_snapshot_changed') {
-      // The mirror was re-imported between pages: the old pages are stale, so drop them
-      // and read the list again from the first page instead of mixing two snapshots (F03).
-      ElMessage.warning('来源已更新，正在重新加载当前列表')
-      await loadRows(true)
+    if (
+      !recovering && current.kind === 'source' && error instanceof ApiError &&
+      ['source_snapshot_changed', 'source_not_found', 'node_not_found'].includes(error.code)
+    ) {
+      await recoverSource(current.sourceId, seq)
       return
     }
     reportError(error)
   } finally {
     if (seq === requestSeq) loading.value = false
+  }
+}
+
+async function recoverSource(sourceId: number, seq: number): Promise<void> {
+  rows.value = []
+  total.value = 0
+  sourceRevision.value = null
+  orderFidelity.value = null
+  basket.removeSource(sourceId)
+  sourceMeta.delete(sourceId)
+  // The timestamp and counts can stay identical across two imports in one second.
+  sourceSignature = null
+  ElMessage.warning('来源已变化，已清除该来源的旧选择，正在刷新列表')
+  try {
+    await loadTree()
+    if (seq === requestSeq) await loadRows(true, true)
+  } catch (error) {
+    if (seq === requestSeq) reportError(error)
   }
 }
 
@@ -648,6 +677,11 @@ function onPageSize(size: number): void {
   limit.value = size
   page.value = 1
   void loadRows(true)
+}
+
+function onImported(): void {
+  sourceSignature = null
+  void invalidate()
 }
 
 async function refreshAll(): Promise<void> {
@@ -1033,10 +1067,6 @@ async function resolveSourceMeta(sourceId: number): Promise<SourceMeta> {
     revision: page.revision,
   }
   sourceMeta.set(sourceId, meta)
-  if (view.value.kind === 'source' && view.value.sourceId === sourceId) {
-    orderFidelity.value = meta.fidelity
-    sourceRevision.value = meta.revision
-  }
   return meta
 }
 
@@ -1725,7 +1755,7 @@ watch(
                 :indeterminate="someLoadedSelected"
                 :disabled="!fullyLoaded"
                 :title="selectAllHint"
-                aria-label="全选已加载的书签"
+                :aria-label="selectAllHint"
                 @change="onSelectAll"
               />
             </template>
@@ -1878,7 +1908,7 @@ watch(
       />
     </section>
 
-    <ImportDialog ref="importRef" @imported="invalidate" />
+    <ImportDialog ref="importRef" @imported="onImported" />
     <AddBookmarkDialog ref="addRef" @exists="openResource" />
     <FolderPicker ref="pickerRef" />
     <ResourceDrawer ref="drawerRef" />

@@ -16,7 +16,7 @@
 - **多来源导入**：读取 Chrome / Edge / Brave / Chromium 的书签（按配置文件发现，不改动原始书签），导入浏览器导出的 HTML 文件；同名目录不合并，同一网址只建一个资源，保留每处来源的目录路径。
 - **工作区整理**：目录增删改移（拖拽、排序）、把资源复制 / 移动 / 移出工作区、从来源目录整体复制；一处资源可同时存在于多个来源与多个工作区目录。
 - **导出**：把整个工作区、单个目录或选定条目导出为浏览器可导入的 HTML。
-- **撤销与备份**：每个写操作记入审计日志，可按后进先出撤销最近一步；删除前自动备份数据库。
+- **撤销与备份**：可撤销编辑按后进先出处理。来源替换与移除会先备份并清空撤销栈。用空快照清除旧书签须再次确认。
 - **REST + MCP 共用服务层**：`app/api/` 与 `app/mcp/` 都只做薄封装，所有 SQL 与业务规则集中在 `app/services/`。
 
 ## 技术栈
@@ -112,3 +112,4 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 - 需求与设计总纲：[docs/BookmarkFlow产品需求与总体设计说明书.md](docs/BookmarkFlow产品需求与总体设计说明书.md)
 - 技术选型与排期：[docs/技术选型与开发排期.md](docs/技术选型与开发排期.md)
 - 本阶段实现契约：[docs/BookmarkFlow详细设计.md](docs/BookmarkFlow详细设计.md)
+- 参赛开发记录与验收结果：[docs/engineering/competition-progress.md](docs/engineering/competition-progress.md)

@@ -8,9 +8,11 @@ from pathlib import Path
 
 from app.errors import ApiError
 from app.services.backup import create_fixed_backup
+from app.services.insights_schema import INSIGHTS_STATEMENTS
 from app.settings import Settings
 
 SCHEMA_VERSION = 3
+INSIGHTS_SCHEMA_VERSION = 4
 LEGACY_MIGRATABLE_VERSION = 2
 DATABASE_FILENAME = "bookmarkflow.db"
 
@@ -126,11 +128,69 @@ MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
 )
 
 
-def check_compatible(conn: sqlite3.Connection) -> None:
+def schema_statements_for(version: int) -> tuple[str, ...]:
+    """Return the full DDL statements for a supported schema version."""
+    if version == SCHEMA_VERSION:
+        return SCHEMA_STATEMENTS
+    if version == INSIGHTS_SCHEMA_VERSION:
+        return SCHEMA_STATEMENTS + INSIGHTS_STATEMENTS
+    raise ValueError(f"不支持的数据库结构版本：{version}")
+
+
+def _verify_catalog(conn: sqlite3.Connection, expected_version: int) -> str | None:
+    """Return the first mismatched ``kind name`` against ``expected_version`` DDL, or ``None``."""
+    with closing(sqlite3.connect(":memory:")) as expected:
+        for statement in schema_statements_for(expected_version):
+            expected.execute(statement)
+        actual, required = _catalog(conn), _catalog(expected)
+    for entry in sorted(actual.keys() | required.keys()):
+        if actual.get(entry) != required.get(entry):
+            kind, name = entry
+            return f"{kind} {name}"
+    return None
+
+
+def _invalid_insights_relation(conn: sqlite3.Connection) -> str | None:
+    """Check cross-table generation integrity for the v4 insights tables."""
+    problems = [
+        (
+            "page_targets-resource-url",
+            "SELECT COUNT(*) FROM page_targets t JOIN resources r ON t.resource_id = r.id "
+            "WHERE t.url <> r.url",
+        ),
+        (
+            "page_targets-snapshot",
+            "SELECT COUNT(*) FROM page_targets t JOIN page_snapshots s ON t.snapshot_id = s.id "
+            "WHERE s.target_id <> t.id",
+        ),
+        (
+            "monitor_tasks-baseline",
+            "SELECT COUNT(*) FROM monitor_tasks m JOIN page_snapshots s ON m.baseline_id = s.id "
+            "WHERE s.target_id <> m.target_id",
+        ),
+        (
+            "monitor_runs-snapshot",
+            "SELECT COUNT(*) FROM monitor_runs r JOIN monitor_tasks m ON r.task_id = m.id "
+            "JOIN page_snapshots s ON r.snapshot_id = s.id WHERE s.target_id <> m.target_id",
+        ),
+        (
+            "monitor_events-snapshot",
+            "SELECT COUNT(*) FROM monitor_events e JOIN monitor_tasks m ON e.task_id = m.id "
+            "JOIN page_snapshots s ON e.snapshot_id = s.id WHERE s.target_id <> m.target_id",
+        ),
+    ]
+    for label, sql in problems:
+        if conn.execute(sql).fetchone()[0]:
+            return label
+    return None
+
+
+def check_compatible(conn: sqlite3.Connection, *, expected_version: int = SCHEMA_VERSION) -> None:
     """Refuse databases this build cannot open on its own: the demo schema, a v2 file or a
-    version this build does not know.
+    version that does not match ``expected_version``.
 
     A real v2 file is not opened automatically: it needs the explicit ``migrate_v2`` upgrade.
+    A v4 competition library is isolated: it only opens empty or v4 databases, never v3.
     """
     tables = {
         str(row[0])
@@ -145,19 +205,48 @@ def check_compatible(conn: sqlite3.Connection) -> None:
             "unsupported_schema_version",
             "数据文件不是空库，但版本号为 0，无法识别，已拒绝打开",
         )
-    if version == LEGACY_MIGRATABLE_VERSION:
+    if expected_version == SCHEMA_VERSION and version == LEGACY_MIGRATABLE_VERSION:
         raise ApiError(
             409,
             "migration_required",
             "数据文件是第 2 版的结构，需要先运行 python -m app --migrate-v2 完成升级",
         )
-    if version not in (0, SCHEMA_VERSION):
+    if version not in (0, expected_version):
+        if expected_version == INSIGHTS_SCHEMA_VERSION:
+            raise ApiError(
+                500,
+                "unsupported_schema_version",
+                f"数据文件是第 {version} 版的结构，隔离竞赛模式仅支持新建或重开第 "
+                f"{INSIGHTS_SCHEMA_VERSION} 版独立库，不自动迁移旧库",
+            )
         raise ApiError(
             500,
             "unsupported_schema_version",
-            f"数据文件是第 {version} 版的结构，当前程序只支持第 {SCHEMA_VERSION} 版，"
+            f"数据文件是第 {version} 版的结构，当前程序只支持第 {expected_version} 版，"
             f"不能自动升级；可从第 {LEGACY_MIGRATABLE_VERSION} 版显式升级",
         )
+    if version == INSIGHTS_SCHEMA_VERSION and expected_version == INSIGHTS_SCHEMA_VERSION:
+        mismatch = _verify_catalog(conn, INSIGHTS_SCHEMA_VERSION)
+        if mismatch is not None:
+            raise ApiError(
+                500,
+                "invalid_schema",
+                f"第 {INSIGHTS_SCHEMA_VERSION} 版数据库结构或约束不完整：{mismatch}",
+            )
+        orphan = conn.execute("PRAGMA foreign_key_check").fetchone()
+        if orphan is not None:
+            raise ApiError(
+                500,
+                "invalid_schema",
+                f"第 {INSIGHTS_SCHEMA_VERSION} 版数据库存在外键错误：{orphan[0]} 表",
+            )
+        problem = _invalid_insights_relation(conn)
+        if problem is not None:
+            raise ApiError(
+                500,
+                "invalid_schema",
+                f"第 {INSIGHTS_SCHEMA_VERSION} 版数据库存在无效的关联关系：{problem}",
+            )
 
 
 def check_compatible_for_migration(conn: sqlite3.Connection) -> None:
@@ -184,34 +273,37 @@ def check_compatible_for_migration(conn: sqlite3.Connection) -> None:
         raise ApiError(500, "invalid_v2_schema", "第 2 版数据库缺少预期的表，不能升级")
 
 
-def validate_restore_snapshot(conn: sqlite3.Connection) -> None:
+def validate_restore_snapshot(
+    conn: sqlite3.Connection, *, expected_version: int = SCHEMA_VERSION
+) -> None:
     """Require a current-version schema and valid relationships in a staged restore copy."""
     conn.execute("PRAGMA trusted_schema = OFF")
     version = conn.execute("PRAGMA user_version").fetchone()[0]
-    if version != SCHEMA_VERSION:
-        migration = "；第 2 版请走显式迁移流程" if version == LEGACY_MIGRATABLE_VERSION else ""
+    if version != expected_version:
+        migration = (
+            "；第 2 版请走显式迁移流程"
+            if expected_version == SCHEMA_VERSION and version == LEGACY_MIGRATABLE_VERSION
+            else ""
+        )
         raise sqlite3.DatabaseError(
-            f"不能恢复第 {version} 版数据库；当前只接受第 {SCHEMA_VERSION} 版{migration}"
+            f"不能恢复第 {version} 版数据库；当前只接受第 {expected_version} 版{migration}"
         )
 
     # PRAGMA metadata alone omits CHECK and AUTOINCREMENT. Compare the complete
     # application catalog against its own DDL, ignoring comments and whitespace.
-    with closing(sqlite3.connect(":memory:")) as expected:
-        for statement in SCHEMA_STATEMENTS:
-            expected.execute(statement)
-        actual, required = _catalog(conn), _catalog(expected)
-    for entry in sorted(actual.keys() | required.keys()):
-        if actual.get(entry) != required.get(entry):
-            kind, name = entry
-            raise sqlite3.DatabaseError(
-                f"备份的结构或约束不符合第 {version} 版：{kind} {name}"
-            )
+    mismatch = _verify_catalog(conn, expected_version)
+    if mismatch is not None:
+        raise sqlite3.DatabaseError(f"备份的结构或约束不符合第 {version} 版：{mismatch}")
     orphan = conn.execute("PRAGMA foreign_key_check").fetchone()
     if orphan is not None:
         raise sqlite3.DatabaseError(f"备份存在外键错误：{orphan[0]} 表")
     problem = _invalid_library_relation(conn)
     if problem:
         raise sqlite3.DatabaseError(f"备份存在无效的目录关系：{problem}")
+    if expected_version == INSIGHTS_SCHEMA_VERSION:
+        insights_problem = _invalid_insights_relation(conn)
+        if insights_problem:
+            raise sqlite3.DatabaseError(f"备份存在无效的智能能力关联关系：{insights_problem}")
 
 
 # Keep quoted literals intact and fold only ASCII, like SQLite identifiers.
@@ -408,6 +500,10 @@ class Database:
         self.settings = settings if settings is not None else Settings(data_dir=self.path.parent)
 
     @property
+    def schema_version(self) -> int:
+        return INSIGHTS_SCHEMA_VERSION if self.settings.insights_enabled else SCHEMA_VERSION
+
+    @property
     def backups_dir(self) -> Path:
         return self.settings.data_dir / "backups"
 
@@ -426,16 +522,23 @@ class Database:
     def init_schema(self) -> None:
         """Create missing tables, record the schema version and switch to WAL."""
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        target_version = self.schema_version
         conn = self.connect()
         try:
-            check_compatible(conn)
+            check_compatible(conn, expected_version=target_version)
+            existing_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
             conn.execute("PRAGMA journal_mode = WAL")
         finally:
             conn.close()
+        if (
+            existing_version == INSIGHTS_SCHEMA_VERSION
+            and target_version == INSIGHTS_SCHEMA_VERSION
+        ):
+            return
         with self.transaction() as conn:
-            for statement in SCHEMA_STATEMENTS:
+            for statement in schema_statements_for(target_version):
                 conn.execute(statement)
-            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            conn.execute(f"PRAGMA user_version = {target_version}")
 
     def migrate_v2(self) -> Path:
         """Upgrade a v2 database in place and return its independent, pinned backup path.
@@ -445,6 +548,12 @@ class Database:
         same transaction. No other writer can slip a commit between the backup and the upgrade.
         A failure rolls back both data and ``user_version``; the backup remains for recovery.
         """
+        if self.settings.insights_enabled:
+            raise ApiError(
+                409,
+                "unsupported_schema_version",
+                "隔离竞赛模式（第 4 版）不支持迁移旧库，请使用独立数据目录新建第 4 版库",
+            )
         self.path.parent.mkdir(parents=True, exist_ok=True)
         conn = self.connect()
         try:

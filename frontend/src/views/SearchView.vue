@@ -3,7 +3,7 @@ import { onMounted, ref, watch } from 'vue'
 import type { InputInstance } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
 import { api } from '../api'
-import type { ResourceRow } from '../api/types'
+import type { ContentSearchHit, ResourceRow } from '../api/types'
 import { useHistory } from '../composables/history'
 import ResourceDrawer from '../components/ResourceDrawer.vue'
 import { isWebUrl } from '../utils/format'
@@ -19,6 +19,9 @@ const keyword = ref('')
 /** The query behind the rows on screen. */
 const query = ref('')
 const rows = ref<ResourceRow[]>([])
+const contentHits = ref<ContentSearchHit[]>([])
+const insightsEnabled = ref(false)
+const searchMode = ref<'bookmarks' | 'content'>('bookmarks')
 const total = ref(0)
 const loading = ref(false)
 const page = ref(1)
@@ -32,14 +35,27 @@ async function load(): Promise<void> {
   const seq = ++requestSeq
   loading.value = true
   try {
-    const result = await api.resources.list({
-      q: query.value,
-      limit: limit.value,
-      offset: (page.value - 1) * limit.value,
-    })
-    if (seq !== requestSeq) return
-    rows.value = result.items
-    total.value = result.total
+    if (searchMode.value === 'content' && insightsEnabled.value) {
+      const result = await api.insights.searchContent(
+        query.value,
+        limit.value,
+        (page.value - 1) * limit.value,
+      )
+      if (seq !== requestSeq) return
+      contentHits.value = result.hits
+      rows.value = []
+      total.value = result.total
+    } else {
+      const result = await api.resources.list({
+        q: query.value,
+        limit: limit.value,
+        offset: (page.value - 1) * limit.value,
+      })
+      if (seq !== requestSeq) return
+      rows.value = result.items
+      contentHits.value = []
+      total.value = result.total
+    }
   } catch (error) {
     if (seq === requestSeq) reportError(error)
   } finally {
@@ -59,8 +75,16 @@ function clearSearch(): void {
   requestSeq++
   query.value = ''
   rows.value = []
+  contentHits.value = []
   total.value = 0
   loading.value = false
+}
+
+function switchMode(mode: 'bookmarks' | 'content'): void {
+  if (searchMode.value === mode) return
+  searchMode.value = mode
+  page.value = 1
+  if (query.value) void load()
 }
 
 /** Enter searches, except the Enter that confirms an IME composition. */
@@ -80,6 +104,14 @@ function onPageSize(size: number): void {
 
 onMounted(() => {
   inputRef.value?.focus()
+  void api.insights
+    .status()
+    .then((s) => {
+      insightsEnabled.value = s.enabled
+    })
+    .catch(() => {
+      insightsEnabled.value = false
+    })
 })
 
 // The rows on screen go stale when something is edited or undone, e.g. in the drawer.
@@ -109,8 +141,57 @@ watch(revision, () => {
       <el-button size="large" type="primary" :icon="Search" @click="search">搜索</el-button>
     </div>
 
+    <div v-if="insightsEnabled" class="search-mode-bar">
+      <el-button-group size="small">
+        <el-button
+          :type="searchMode === 'bookmarks' ? 'primary' : 'default'"
+          @click="switchMode('bookmarks')"
+        >
+          书签检索
+        </el-button>
+        <el-button
+          :type="searchMode === 'content' ? 'primary' : 'default'"
+          @click="switchMode('content')"
+        >
+          正文检索
+        </el-button>
+      </el-button-group>
+    </div>
+
     <div class="search-panel">
       <el-table
+        v-if="searchMode === 'content' && insightsEnabled"
+        v-loading="loading"
+        :data="contentHits"
+        row-key="snapshot_id"
+        class="search-results"
+        @row-click="(row: ContentSearchHit) => drawerRef?.open(row.resource_id)"
+      >
+        <el-table-column label="页面与片段" min-width="380">
+          <template #default="{ row }: { row: ContentSearchHit }">
+            <div class="search-ellipsis" :title="row.page_title || row.bookmark_title">
+              {{ row.page_title || row.bookmark_title || row.url }}
+            </div>
+            <div class="search-snippet">{{ row.snippet }}</div>
+          </template>
+        </el-table-column>
+        <el-table-column label="原始来源" min-width="200">
+          <template #default="{ row }: { row: ContentSearchHit }">
+            <span class="search-ellipsis">
+              {{ row.sources.map((s) => s.source_name).join('、') || '—' }}
+            </span>
+          </template>
+        </el-table-column>
+        <template #empty>
+          <div class="search-empty">
+            <el-icon class="search-empty-art"><Search /></el-icon>
+            <p class="search-empty-title">{{ query ? '没有匹配的正文快照' : '输入关键词检索已缓存正文' }}</p>
+          </div>
+        </template>
+      </el-table>
+
+      <el-table
+        v-else
         v-loading="loading"
         :data="rows"
         row-key="id"

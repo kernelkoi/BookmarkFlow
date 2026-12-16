@@ -22,6 +22,7 @@ from app.db import Database
 from app.errors import ApiError
 from app.mcp.server import build_mcp_server
 from app.services.backup import database_lock
+from app.services.web.fetcher import SafeFetcher
 from app.settings import REPO_ROOT, Settings, load_settings
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
@@ -244,6 +245,11 @@ def create_app(
     if data_dir is not None:
         settings = replace(settings, data_dir=Path(data_dir))
     db = Database(settings.data_dir / "bookmarkflow.db", settings)
+    fetcher = SafeFetcher(
+        allowed_urls=settings.allowed_fetch_urls,
+        timeout_seconds=settings.fetch_timeout_seconds,
+        max_concurrency=settings.fetch_max_concurrency,
+    )
     mcp = build_mcp_server(db)
     mcp_app = mcp.streamable_http_app()
 
@@ -270,6 +276,7 @@ def create_app(
     )
     application.state.db = db
     application.state.settings = settings
+    application.state.fetcher = fetcher
     application.state.mcp = mcp
     application.add_middleware(RequestGuardMiddleware, settings=settings)
 

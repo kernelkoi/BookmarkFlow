@@ -8,6 +8,7 @@ import { useHistory } from '../composables/history'
 import { formatCopyResult, formatTime, isWebUrl } from '../utils/format'
 import { copyText, reportError } from '../utils/ui'
 import FolderPicker from './FolderPicker.vue'
+import InsightsPanel from './InsightsPanel.vue'
 
 const { invalidate } = useHistory()
 
@@ -15,7 +16,7 @@ const pickerRef = ref<InstanceType<typeof FolderPicker>>()
 
 const visible = ref(false)
 const loading = ref(false)
-const saving = ref(false)
+const pending = ref<'save' | 'copy' | null>(null)
 const detail = ref<ResourceDetail | null>(null)
 const form = reactive({ title: '', url: '' })
 /** Workspace folders holding the resource, as "parent / folder" paths. */
@@ -27,8 +28,9 @@ const dirty = computed(
 const webUrl = computed(() => detail.value !== null && isWebUrl(detail.value.url))
 
 let workspaceTree: WsFolderNode[] = []
-/** Bumped on every open, so a slow earlier fetch cannot overwrite a newer resource (F10). */
+/** Even reopening the same resource starts a new editing session. */
 let openSeq = 0
+const isCurrent = (seq: number): boolean => visible.value && seq === openSeq
 
 function collectPaths(list: WsFolderNode[] | null | undefined, prefix: string, into: Map<number, string>): void {
   for (const folder of list ?? []) {
@@ -38,9 +40,11 @@ function collectPaths(list: WsFolderNode[] | null | undefined, prefix: string, i
   }
 }
 
-function apply(resource: ResourceDetail): void {
+function apply(resource: ResourceDetail, baseline?: typeof form): void {
   detail.value = resource
-  Object.assign(form, { title: resource.title, url: resource.url })
+  // Keep unsaved edits made before a copy or while a save was in flight.
+  if (!baseline || form.title === baseline.title) form.title = resource.title
+  if (!baseline || form.url === baseline.url) form.url = resource.url
   const paths = new Map<number, string>()
   collectPaths(workspaceTree, '', paths)
   folderPaths.value = (resource.workspace_folder_ids ?? []).map((id) =>
@@ -48,23 +52,23 @@ function apply(resource: ResourceDetail): void {
   )
 }
 
-/** Fetch the workspace tree once, then show `resource`, unless a newer open superseded it. */
-async function show(resource: Promise<ResourceDetail>, seq?: number): Promise<void> {
-  const [loaded, tree] = await Promise.all([resource, api.workspace.tree()])
-  if (seq !== undefined && seq !== openSeq) return
+async function show(id: number, seq: number, baseline?: ResourceDetail): Promise<void> {
+  const [loaded, tree] = await Promise.all([api.resources.get(id), api.workspace.tree()])
+  if (!isCurrent(seq)) return
   workspaceTree = tree
-  apply(loaded)
+  apply(loaded, baseline)
 }
 
 async function open(resourceId: number): Promise<void> {
   const seq = ++openSeq
+  pending.value = null
   detail.value = null
   visible.value = true
   loading.value = true
   try {
-    await show(api.resources.get(resourceId), seq)
+    await show(resourceId, seq)
   } catch (error) {
-    if (seq !== openSeq) return
+    if (!isCurrent(seq)) return
     visible.value = false
     reportError(error)
   } finally {
@@ -74,7 +78,7 @@ async function open(resourceId: number): Promise<void> {
 
 async function save(): Promise<void> {
   const resource = detail.value
-  if (!resource || !dirty.value || saving.value) return
+  if (!resource || !dirty.value || pending.value || !visible.value) return
   const url = form.url.trim()
   if (!url) {
     ElMessage.warning('地址不能为空')
@@ -83,29 +87,39 @@ async function save(): Promise<void> {
   const body: UpdateResourceIn = {}
   if (form.title !== resource.title) body.title = form.title
   if (url !== resource.url) body.url = url
-  saving.value = true
+  const seq = openSeq
+  const submitted = { ...form }
+  pending.value = 'save'
   try {
-    apply(await api.resources.update(resource.id, body))
+    const saved = await api.resources.update(resource.id, body)
+    void invalidate()
+    if (!isCurrent(seq)) return
+    apply(saved, submitted)
     ElMessage.success('已保存')
-    await invalidate()
   } catch (error) {
-    reportError(error)
+    if (isCurrent(seq)) reportError(error)
   } finally {
-    saving.value = false
+    if (seq === openSeq) pending.value = null
   }
 }
 
 async function addToWorkspace(): Promise<void> {
   const resource = detail.value
-  const target = await pickerRef.value?.open()
-  if (!resource || !target) return
+  if (!resource || pending.value || !visible.value) return
+  const seq = openSeq
+  pending.value = 'copy'
   try {
+    const target = await pickerRef.value?.open()
+    if (!target || !isCurrent(seq)) return
     const result = await api.workspace.copy({ resource_ids: [resource.id], target_folder_id: target.id })
+    void invalidate()
+    if (!isCurrent(seq)) return
     ElMessage.success(formatCopyResult(result, target.name))
-    await show(api.resources.get(resource.id))
-    await invalidate()
+    await show(resource.id, seq, resource)
   } catch (error) {
-    reportError(error)
+    if (isCurrent(seq)) reportError(error)
+  } finally {
+    if (seq === openSeq) pending.value = null
   }
 }
 
@@ -140,7 +154,9 @@ defineExpose({ open })
             <el-input v-model="form.url" @keyup.enter="onEnter" />
           </el-form-item>
           <div v-if="dirty" class="drawer-save">
-            <el-button type="primary" :loading="saving" @click="save">保存修改</el-button>
+            <el-button type="primary" :loading="pending === 'save'" :disabled="pending === 'copy'" @click="save">
+              保存修改
+            </el-button>
           </div>
         </el-form>
 
@@ -165,10 +181,14 @@ defineExpose({ open })
         <div class="drawer-muted">{{ folderPaths.length ? folderPaths.join('、') : '未加入工作区' }}</div>
 
         <div class="drawer-actions">
-          <el-button type="primary" :icon="Plus" @click="addToWorkspace">加入工作区</el-button>
+          <el-button type="primary" :icon="Plus" :disabled="pending !== null" @click="addToWorkspace">
+            加入工作区
+          </el-button>
           <el-button :icon="Link" :disabled="!webUrl" @click="openPage">打开网页</el-button>
           <el-button :icon="CopyDocument" @click="copyLink">复制链接</el-button>
         </div>
+
+        <InsightsPanel :resource-id="detail.id" />
       </template>
     </div>
     <FolderPicker ref="pickerRef" />

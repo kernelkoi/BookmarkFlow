@@ -7,10 +7,11 @@ and ``resources`` (§6.4, with the export). What they must not do is write SQL, 
 
 from fastapi import APIRouter
 
-from app.api import resources, sources, system, workspace
+from app.api import insights, resources, sources, system, workspace
 
 api_router = APIRouter()
 api_router.include_router(system.router)
 api_router.include_router(sources.router)
 api_router.include_router(workspace.router)
 api_router.include_router(resources.router)
+api_router.include_router(insights.router)

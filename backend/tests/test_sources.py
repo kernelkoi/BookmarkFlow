@@ -1164,7 +1164,7 @@ def test_empty_chromium_document_never_clears_a_mirror(
             )
         assert exc_info.value.code == "invalid_source_structure"
         assert rows(db, "SELECT COUNT(*) FROM items WHERE source_id = ?", (source_id,)) != [(0,)]
-    # A valid snapshot whose permanent roots are empty still imports (as it always did).
+    # Empty permanent roots are valid, but replacing existing bookmarks needs confirmation.
     bookmarks.write_text(
         json.dumps(
             {"roots": {"bookmark_bar": {"id": "1", "name": "书签栏", "type": "folder",
@@ -1172,7 +1172,22 @@ def test_empty_chromium_document_never_clears_a_mirror(
         ),
         encoding="utf-8",
     )
-    replaced = import_browser_targets(db, [BrowserTarget("chrome", "Default")])[0]
+    before = rows(db, "SELECT * FROM items ORDER BY id")
+    before_audit = audit_rows(db)
+    with pytest.raises(ApiError) as exc_info:
+        import_browser_targets(db, [BrowserTarget("chrome", "Default")])
+    assert (exc_info.value.status_code, exc_info.value.code) == (
+        409,
+        "empty_replace_requires_confirmation",
+    )
+    assert "Chrome · 个人资料 1" in exc_info.value.message
+    assert str(dirs["chrome"]) not in exc_info.value.message
+    assert rows(db, "SELECT * FROM items ORDER BY id") == before
+    assert audit_rows(db) == before_audit
+    assert list_backups(db.backups_dir) == []
+    replaced = import_browser_targets(
+        db, [BrowserTarget("chrome", "Default")], allow_empty_replace=True
+    )[0]
     assert (replaced.replaced, replaced.folders, replaced.items) == (True, 1, 0)
 
 

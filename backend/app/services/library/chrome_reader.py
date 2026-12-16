@@ -69,7 +69,7 @@ def webkit_time_to_iso(value: object) -> str | None:
 
 
 def read_bookmarks_json(text: str) -> ParsedSource:
-    """Convert one ``Bookmarks`` file: roots in bar, other, synced order; empty roots dropped."""
+    """Convert a ``Bookmarks`` file in bar, other, synced order, retaining empty roots."""
     try:
         document = json.loads(text)
     except ValueError as exc:
@@ -222,9 +222,11 @@ def _convert_node(
         )
     if kind == "folder":
         children_nodes = node.get("children")
+        if not isinstance(children_nodes, list):
+            raise ApiError(400, "invalid_source_structure", "浏览器书签目录缺少有效的子节点列表")
         children: list[ParsedNode] = []
         count = 0
-        for child in children_nodes if isinstance(children_nodes, list) else []:
+        for child in children_nodes:
             if not isinstance(child, dict):
                 count_skip(skipped, UNKNOWN_TYPE)  # a malformed entry counts as unknown
                 continue

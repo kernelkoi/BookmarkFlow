@@ -2,8 +2,10 @@ import { http } from './client'
 import type {
   AddItemIn,
   BackupInfo,
+  CardGenerationOutcome,
   ChildrenPage,
   ChildrenParams,
+  ContentSearchResult,
   CopyIn,
   CopyResult,
   CopySourceIn,
@@ -15,16 +17,23 @@ import type {
   DeleteSourceOut,
   DiscoverOut,
   ExportIn,
+  FetchPageOutcome,
   FolderNode,
   Health,
   HistoryOut,
   ImportReport,
+  InsightsStatus,
   ItemRow,
+  KnowledgeCardView,
+  MonitorEventView,
+  MonitorRunOutcome,
+  MonitorTaskView,
   MoveIn,
   MoveNodeIn,
   MoveNodeOut,
   MoveResult,
   Page,
+  PageStatusView,
   RemoveIn,
   RemoveResult,
   ReportsOut,
@@ -171,5 +180,61 @@ export const api = {
         skippedCount: toNum(skipped),
       }
     },
+  },
+
+  // 参赛版智能资源能力（隔离 v4 模式）
+  insights: {
+    status: (): Promise<InsightsStatus> =>
+      http.get<InsightsStatus>('/api/insights/status').then((r) => r.data),
+    getPage: (resourceId: number): Promise<PageStatusView | null> =>
+      http
+        .get<{ page: PageStatusView | null }>(`/api/insights/resources/${resourceId}/page`)
+        .then((r) => r.data.page),
+    fetchPage: (resourceId: number, force = false): Promise<FetchPageOutcome> =>
+      http
+        .post<FetchPageOutcome>(`/api/insights/resources/${resourceId}/fetch`, { force })
+        .then((r) => r.data),
+    getCards: (resourceId: number): Promise<KnowledgeCardView[]> =>
+      http
+        .get<{ items: KnowledgeCardView[] }>(`/api/insights/resources/${resourceId}/cards`)
+        .then((r) => r.data.items),
+    generateCard: (resourceId: number, force = false): Promise<CardGenerationOutcome> =>
+      http
+        .post<CardGenerationOutcome>(`/api/insights/resources/${resourceId}/cards`, { force })
+        .then((r) => r.data),
+    searchContent: (q: string, limit = 20, offset = 0): Promise<ContentSearchResult> =>
+      http
+        .get<ContentSearchResult>('/api/insights/search', { params: { q, limit, offset } })
+        .then((r) => r.data),
+    listMonitors: (): Promise<MonitorTaskView[]> =>
+      http.get<{ items: MonitorTaskView[] }>('/api/insights/monitors').then((r) => r.data.items),
+    upsertMonitor: (
+      resourceId: number,
+      keyword = '',
+      intervalSeconds = 300,
+    ): Promise<MonitorTaskView> =>
+      http
+        .post<{ task: MonitorTaskView }>('/api/insights/monitors', {
+          resource_id: resourceId,
+          keyword,
+          interval_seconds: intervalSeconds,
+        })
+        .then((r) => r.data.task),
+    runMonitor: (taskId: number): Promise<MonitorRunOutcome> =>
+      http.post<MonitorRunOutcome>(`/api/insights/monitors/${taskId}/run`).then((r) => r.data),
+    pauseMonitor: (taskId: number): Promise<MonitorTaskView> =>
+      http
+        .post<{ task: MonitorTaskView }>(`/api/insights/monitors/${taskId}/pause`)
+        .then((r) => r.data.task),
+    resumeMonitor: (taskId: number): Promise<MonitorTaskView> =>
+      http
+        .post<{ task: MonitorTaskView }>(`/api/insights/monitors/${taskId}/resume`)
+        .then((r) => r.data.task),
+    listMonitorEvents: (taskId?: number): Promise<MonitorEventView[]> =>
+      http
+        .get<{ items: MonitorEventView[] }>('/api/insights/monitors/events', {
+          params: taskId ? { task_id: taskId } : undefined,
+        })
+        .then((r) => r.data.items),
   },
 }

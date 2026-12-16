@@ -5,7 +5,8 @@ import type { UploadUserFile } from 'element-plus'
 import { Check, Monitor, UploadFilled } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
-import { ApiError, messageOf } from '../api/client'
+import { messageOf } from '../api/client'
+import { importWithConfirmation } from '../utils/importConfirmation'
 import type { BrowserProfile, DiscoveredBrowser, ImportReport, ScanTarget, SourceInfo } from '../api/types'
 import { formatSkipReason, formatTime, skippedTotal } from '../utils/format'
 import { reportError } from '../utils/ui'
@@ -95,62 +96,51 @@ async function open(): Promise<void> {
  */
 async function runStep(
   name: string,
+  names: string[],
   step: (allowEmptyReplace: boolean) => Promise<ImportReport[]>,
   expected?: number,
 ): Promise<StepOutcome> {
   try {
-    return { name, reports: await step(false), error: '', expected }
+    const reports = await importWithConfirmation(names, step)
+    return { name, reports: reports ?? [], error: reports ? '' : '已取消本批次空导入，未做改动', expected }
   } catch (error) {
-    if (error instanceof ApiError && error.code === 'empty_replace_requires_confirmation') {
-      try {
-        await ElMessageBox.confirm(
-          '这次导入没有产生任何目录或书签，继续会用空镜像替换同名来源（工作区不受影响，替换前自动备份，之前的撤销历史会清空）。确认替换？',
-          '确认空导入',
-          { type: 'warning', confirmButtonText: '清空并替换', cancelButtonText: '取消' },
-        )
-      } catch {
-        return { name, reports: [], error: '已取消：空导入会清空来源镜像，未做改动', expected }
-      }
-      try {
-        return { name, reports: await step(true), error: '', expected }
-      } catch (retryError) {
-        return { name, reports: [], error: messageOf(retryError), expected }
-      }
-    }
     return { name, reports: [], error: messageOf(error), expected }
   }
 }
 
 async function runImport(): Promise<void> {
-  if (!hasSelection.value || importing.value) return
+  if (!hasSelection.value || importing.value || loading.value) return
   const chosen = profiles.value.filter((p) => p.selected)
   const targets: ScanTarget[] = chosen.map((p) => ({ kind: p.kind, profile: p.profile }))
   const expected = chosen.reduce((sum, p) => sum + p.bookmark_count, 0)
   const picked = files.value
 
-  // Re-importing replaces the mirror, backs up first, and clears the undo stack (design §5.1, §5.4).
-  const replaced = chosen.filter((p) => p.imported)
-  if (replaced.length) {
-    const names = replaced.map((p) => `${p.label} · ${p.profile_name || p.profile}`).join('、')
-    try {
-      await ElMessageBox.confirm(
-        `「${names}」已经导入过。再次导入会用浏览器当前书签替换镜像：工作区不受影响，替换前会自动备份，但之前的撤销历史会清空。`,
-        '重新导入',
-        { type: 'warning', confirmButtonText: '替换并导入', cancelButtonText: '取消' },
-      )
-    } catch {
-      return
-    }
-  }
-
   importing.value = true
   try {
+    const sources = await api.sources.list()
+    const fileNames = picked.map((file) => file.name.trim())
+    const profileNames = chosen.map((p) => `${p.label} · ${p.profile_name || p.profile}`)
+    const replaced = sources.filter((source) => source.kind === 'html_file'
+      ? fileNames.includes(source.location)
+      : targets.some((t) => t.kind === source.kind && t.profile === source.profile))
+    if (replaced.length) {
+      const names = replaced.map((s) => s.name).join('」、「')
+      try {
+        await ElMessageBox.confirm(
+          `将替换已有来源「${names}」的镜像。工作区不受影响，替换前会自动备份，但之前的撤销历史会清空。`,
+          '重新导入',
+          { type: 'warning', confirmButtonText: '替换并导入', cancelButtonText: '取消' },
+        )
+      } catch {
+        return
+      }
+    }
     const results: StepOutcome[] = []
     if (targets.length) {
-      results.push(await runStep('本机浏览器', (allow) => api.sources.scan(targets, allow), expected))
+      results.push(await runStep('本机浏览器', profileNames, (allow) => api.sources.scan(targets, allow), expected))
     }
     if (picked.length) {
-      results.push(await runStep('书签 HTML 文件', (allow) => api.sources.importHtml(picked, allow)))
+      results.push(await runStep('书签 HTML 文件', fileNames, (allow) => api.sources.importHtml(picked, allow)))
     }
     outcomes.value = results
     // A re-imported source's mirror is replaced, so any entries picked from it are stale (F02).
@@ -166,10 +156,12 @@ async function runImport(): Promise<void> {
       p.selected = false
     })
     fileList.value = []
-    if (results.some((r) => !r.error)) {
+    if (results.some((step) => step.reports.some((report) => report.ok !== false))) {
       emit('imported')
       await loadProfiles().catch(reportError)
     }
+  } catch (error) {
+    reportError(error)
   } finally {
     importing.value = false
   }
@@ -211,6 +203,7 @@ function reasonText(report: ImportReport): string {
 function stepSummary(reports: ImportReport[]): string {
   const failed = reports.filter((report) => report.ok === false).length
   if (!failed) return ''
+  if (failed === reports.length) return `全部失败：${failed} 个来源均未导入`
   return `部分成功：成功 ${reports.length - failed} 个，失败 ${failed} 个`
 }
 
@@ -218,14 +211,15 @@ defineExpose({ open })
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="导入书签" width="580px" :close-on-click-modal="false">
+  <el-dialog v-model="visible" title="导入书签" width="580px" :close-on-click-modal="false"
+    :show-close="!importing" :close-on-press-escape="!importing">
     <div class="import-body">
       <div class="import-title">本机浏览器</div>
       <div v-loading="loading" class="import-browser">
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
         <div v-else-if="!loading && !profiles.length" class="import-muted">没有发现本机浏览器的书签</div>
         <div v-for="p in profiles" :key="`${p.kind}:${p.profile}`" class="import-profile">
-          <el-checkbox v-model="p.selected">
+          <el-checkbox v-model="p.selected" :disabled="importing">
             <span class="import-profile-body">
               <span class="import-profile-main">
                 <el-icon class="import-profile-icon"><Monitor /></el-icon>
@@ -257,6 +251,7 @@ defineExpose({ open })
         drag
         multiple
         :auto-upload="false"
+        :disabled="importing"
         accept=".html,.htm"
       >
         <el-icon class="import-upload-icon"><UploadFilled /></el-icon>
@@ -293,7 +288,7 @@ defineExpose({ open })
                 <span v-if="report.resources_existing"><em>已有</em>{{ report.resources_existing }}</span>
                 <span v-if="skippedTotal(report.skipped)"><em>跳过</em>{{ skippedTotal(report.skipped) }}</span>
               </div>
-              <p class="import-report-note">{{ explain(report, outcome.expected) }}</p>
+              <p class="import-report-note">{{ explain(report, outcome.reports.length === 1 ? outcome.expected : undefined) }}</p>
               <div class="import-report-actions">
                 <el-button link type="primary" @click="viewSource(report.source_id)">查看来源</el-button>
               </div>
@@ -303,8 +298,8 @@ defineExpose({ open })
       </div>
     </div>
     <template #footer>
-      <el-button @click="visible = false">关闭</el-button>
-      <el-button type="primary" :disabled="!hasSelection" :loading="importing" @click="runImport">导入</el-button>
+      <el-button :disabled="importing" @click="visible = false">关闭</el-button>
+      <el-button type="primary" :disabled="!hasSelection || loading" :loading="importing" @click="runImport">导入</el-button>
     </template>
   </el-dialog>
 </template>

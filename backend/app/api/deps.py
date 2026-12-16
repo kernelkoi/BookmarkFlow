@@ -4,6 +4,7 @@ from fastapi import Request
 
 from app.db import Database
 from app.errors import ApiError
+from app.services.web.fetcher import SafeFetcher
 from app.settings import Settings
 
 MB = 1024 * 1024
@@ -19,6 +20,12 @@ def get_settings(request: Request) -> Settings:
     """The settings the application was created with (``app.state.settings``)."""
     settings: Settings = request.app.state.settings
     return settings
+
+
+def get_fetcher(request: Request) -> SafeFetcher:
+    """The controlled outbound HTTPS fetcher bound to ``app.state.fetcher``."""
+    fetcher: SafeFetcher = request.app.state.fetcher
+    return fetcher
 
 
 def max_upload_bytes(settings: Settings) -> int:

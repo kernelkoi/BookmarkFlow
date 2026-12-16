@@ -406,3 +406,131 @@ export interface ExportIn {
   expected_revision?: number
   allow_incomplete?: boolean
 }
+
+// ---------------------------------------------------------------------------
+// 参赛版智能资源能力（隔离 v4 模式）
+// ---------------------------------------------------------------------------
+
+export interface InsightsStatus {
+  enabled: boolean
+  schema_version: number
+}
+
+export interface PageLink {
+  text: string
+  url: string
+}
+
+export interface PageSnapshotView {
+  id: number
+  target_id: number
+  digest: string
+  url: string
+  title: string
+  body: string
+  links: PageLink[]
+  captured_at: number
+}
+
+export interface PageStatusView {
+  resource_id: number
+  target_id: number
+  url: string
+  shared: boolean
+  health_state: string
+  checked_at: number | null
+  success_at: number | null
+  retry_at: number | null
+  failures: number
+  missing_count: number
+  status: number | null
+  error: string | null
+  snapshot: PageSnapshotView | null
+}
+
+export interface FetchPageOutcome {
+  status: PageStatusView
+  from_cache: boolean
+  not_modified: boolean
+  deduplicated: boolean
+  stale_discarded: boolean
+}
+
+export interface KnowledgeCardView {
+  id: number
+  resource_id: number
+  snapshot_id: number
+  url: string
+  method: string
+  version: string
+  is_offline_excerpt: boolean
+  summary: string
+  tags: string[]
+  evidence: string[]
+  created_at: number
+}
+
+export interface CardGenerationOutcome {
+  card: KnowledgeCardView | null
+  from_cache: boolean
+  stale_discarded: boolean
+}
+
+export interface ContentSourceRef {
+  source_id: number
+  source_name: string
+  source_kind: string
+  original_title: string
+}
+
+export interface ContentSearchHit {
+  resource_id: number
+  snapshot_id: number
+  url: string
+  bookmark_title: string
+  page_title: string
+  captured_at: number
+  snippet: string
+  sources: ContentSourceRef[]
+}
+
+export interface ContentSearchResult {
+  query: string
+  total: number
+  hits: ContentSearchHit[]
+}
+
+export interface MonitorTaskView {
+  id: number
+  target_id: number
+  resource_id: number
+  url: string
+  keyword: string
+  interval_seconds: number
+  paused: boolean
+  generation: number
+  next_run: number
+  baseline_id: number | null
+  failures: number
+  last_error: string | null
+  last_run: number | null
+}
+
+export interface MonitorEventView {
+  id: number
+  task_id: number
+  snapshot_id: number
+  created_at: number
+  title: string
+  url: string
+}
+
+export interface MonitorRunOutcome {
+  task: MonitorTaskView | null
+  added_events: MonitorEventView[]
+  baseline_initialized: boolean
+  empty_preserved_baseline: boolean
+  stale_discarded: boolean
+  skipped_paused: boolean
+  error: string | null
+}

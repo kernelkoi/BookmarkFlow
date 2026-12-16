@@ -160,4 +160,9 @@ def remove_source(db: Annotated[Database, Depends(get_db)], source_id: SourceId)
 
 
 def _reports(reports: list[ImportReport]) -> list[ImportReportOut]:
-    return [ImportReportOut.model_validate(report) for report in reports]
+    results = [ImportReportOut.model_validate(report) for report in reports]
+    for result in results:
+        if result.error_code == "import_failed":
+            # Unexpected filesystem/database exceptions can contain local paths.
+            result.error = "写入来源失败，请检查本地存储后重试"
+    return results

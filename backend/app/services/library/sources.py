@@ -29,7 +29,14 @@ from app.services.library.resources import (
     gc_orphan_resources,
     get_or_create_resource,
 )
-from app.services.library.types import ParsedFolder, ParsedItem, ParsedNode, ParsedSource
+from app.services.library.types import (
+    PARAM_CHUNK_SIZE,
+    ParsedFolder,
+    ParsedItem,
+    ParsedNode,
+    ParsedSource,
+    chunked,
+)
 from app.services.library.urls import normalize_or_skip
 
 HTML_FILE_KIND = "html_file"
@@ -37,8 +44,6 @@ DEFAULT_HTML_NAME = "bookmarks.html"
 SOURCE_KINDS = frozenset({"chrome", "edge", "brave", "chromium", HTML_FILE_KIND})
 
 _NOW = "strftime('%Y-%m-%dT%H:%M:%SZ', 'now')"
-# SQLite allows a few hundred bound parameters at the very least; stay well below.
-_CHUNK_SIZE = 500
 _SOURCE_SQL = """
 SELECT s.*, (SELECT COUNT(*) FROM folders f WHERE f.source_id = s.id) AS folder_count
 FROM sources s
@@ -258,8 +263,13 @@ def _check_guid_conflicts(parsed: ParsedSource) -> None:
     """Reject a snapshot whose GUIDs repeat within one store (items and folders together)."""
     folder_guids: set[str] = set()
     item_guids: set[str] = set()
+    root_roles: set[str] = set()
     for node in _walk_nodes(parsed.roots):
         if isinstance(node, ParsedFolder):
+            if node.root_kind:
+                if node.root_kind in root_roles:
+                    raise _structure_error("书签快照中存在重复的永久根目录")
+                root_roles.add(node.root_kind)
             if node.external_guid is None:
                 continue
             if node.external_guid in folder_guids:
@@ -285,88 +295,79 @@ def _walk_nodes(nodes: list[ParsedNode]) -> Iterator[ParsedNode]:
             yield from _walk_nodes(node.children)
 
 
-def _snapshot_shapes(parsed: ParsedSource) -> tuple[bool, bool, bool]:
-    """``(accepted_folders, accepted_items, saw_url_nodes)`` for a snapshot.
+def _checked_existing_source(
+    conn: sqlite3.Connection,
+    parsed: ParsedSource,
+    kind: str,
+    location: str,
+    profile: str,
+    *,
+    allow_empty_replace: bool,
+) -> sqlite3.Row | None:
+    """Check the same replacement rule at batch preflight and again under the write lock."""
+    existing = conn.execute(
+        "SELECT id, revision, name, EXISTS(SELECT 1 FROM items WHERE source_id = s.id) "
+        "AS has_items FROM sources s WHERE kind = ? AND location = ? AND profile = ?",
+        (kind, location, profile),
+    ).fetchone()
+    if existing is None:
+        return None
 
-    Used to decide whether a replacement would leave the mirror empty or drop
-    every accepted URL; both are refused even when the caller confirms an empty
-    replace.
-    """
-    folders = False
-    items = False
-    saw_urls = False
+    # Both parsers have already removed rejected URLs and malformed nodes. Direct
+    # service callers may instead supply unfiltered ParsedItems. Check both forms.
+    rejected = any(parsed.skipped.values())
     for node in _walk_nodes(parsed.roots):
-        if isinstance(node, ParsedFolder):
-            folders = True
-            continue
-        saw_urls = True
-        if normalize_or_skip(node.url, {}) is not None:
-            items = True
-    return folders, items, saw_urls
-
-
-def _folders_guids(conn: sqlite3.Connection, source_id: int) -> dict[str, int]:
-    """Existing ``external_guid -> folder id`` for this source."""
-    return {
-        row["external_guid"]: int(row["id"])
-        for row in conn.execute(
-            "SELECT id, external_guid FROM folders "
-            "WHERE source_id = ? AND external_guid IS NOT NULL AND external_guid != ''",
-            (source_id,),
-        )
-        if row["external_guid"]
-    }
-
-
-def _items_guids(conn: sqlite3.Connection, source_id: int) -> dict[str, int]:
-    """Existing ``external_guid -> item id`` for this source."""
-    return {
-        row["external_guid"]: int(row["id"])
-        for row in conn.execute(
-            "SELECT id, external_guid FROM items "
-            "WHERE source_id = ? AND external_guid IS NOT NULL AND external_guid != ''",
-            (source_id,),
-        )
-        if row["external_guid"]
-    }
-
-
-def _folders_root_kinds(conn: sqlite3.Connection, source_id: int) -> dict[str, int]:
-    """Existing ``root_kind -> folder id`` for permanent roots of this source."""
-    return {
-        row["root_kind"]: int(row["id"])
-        for row in conn.execute(
-            "SELECT id, root_kind FROM folders "
-            "WHERE source_id = ? AND root_kind IS NOT NULL AND root_kind != ''",
-            (source_id,),
-        )
-        if row["root_kind"]
-    }
-
-
-def _guard_replaced_snapshot(parsed: ParsedSource, *, allow_empty_replace: bool) -> None:
-    """Refuse a replacement that is structurally bad or would silently empty the mirror.
-
-    A genuinely empty explicit Netscape export may replace the mirror only when
-    the caller confirms it; every other empty or all-filtered snapshot is refused
-    even with ``allow_empty_replace``.
-    """
-    folders_accepted, items_accepted, saw_url_nodes = _snapshot_shapes(parsed)
-    has_nodes = bool(parsed.roots)
-    if not has_nodes and parsed.is_netscape_export and not allow_empty_replace:
+        if isinstance(node, ParsedItem):
+            if normalize_or_skip(node.url, {}) is not None:
+                return existing
+            rejected = True
+    if rejected:
+        raise _structure_error("输入中没有有效书签，不能用全部被过滤的快照替换现有镜像")
+    # An explicit empty Netscape document still requires confirmation even when
+    # only old folders remain. Legitimate empty folders alone can also erase items.
+    if not allow_empty_replace and (existing["has_items"] or not parsed.roots):
         raise conflict(
             "empty_replace_requires_confirmation",
-            "导入将清空现有镜像，请确认后重试",
+            f"来源「{existing['name']}」将被没有书签的新快照替换，请确认后重试",
         )
-    # A snapshot whose URL nodes were all filtered out must never replace an
-    # existing mirror, even when the caller confirms an empty replace.
-    if saw_url_nodes and not items_accepted:
-        raise _structure_error("输入中的地址全部被过滤，不能替换现有镜像")
-    if not has_nodes and not parsed.is_netscape_export:
-        raise _structure_error("书签文件没有可识别的目录或书签结构")
-    if not (folders_accepted or items_accepted) and not allow_empty_replace:
-        # Structurally valid Netscape empty export: confirmation required.
-        raise conflict("empty_replace_requires_confirmation", "导入将清空现有镜像，请确认后重试")
+    return existing
+
+
+@dataclass
+class _PreviousNodes:
+    """Keys from the previous snapshot only. An ambiguous key never picks a winner."""
+
+    stale_folders: set[int] = field(default_factory=set)
+    stale_items: set[int] = field(default_factory=set)
+    roots: dict[str, int | None] = field(default_factory=dict)
+    guids: dict[str, tuple[str, int] | None] = field(default_factory=dict)
+
+    def take_guid(self, kind: str, guid: str | None) -> int | None:
+        candidate = self.guids.pop(guid, None) if guid else None
+        return candidate[1] if candidate and candidate[0] == kind else None
+
+
+def _previous_nodes(conn: sqlite3.Connection, source_id: int) -> _PreviousNodes:
+    previous = _PreviousNodes()
+    rows = conn.execute(
+        "SELECT id, 'folder', root_kind, external_guid FROM folders WHERE source_id = ? "
+        "UNION ALL SELECT id, 'item', NULL, external_guid FROM items WHERE source_id = ?",
+        (source_id, source_id),
+    )
+    for node_id, kind, role, guid in rows:
+        if kind == "folder":
+            previous.stale_folders.add(node_id)
+        else:
+            previous.stale_items.add(node_id)
+        if role:
+            previous.roots[role] = node_id if role not in previous.roots else None
+        if guid:
+            # A permanent root can never be claimed by an ordinary node, in either
+            # traversal order. Treat duplicates across kinds as ambiguous too.
+            previous.guids[guid] = (
+                (kind, node_id) if not role and guid not in previous.guids else None
+            )
+    return previous
 
 
 def _preflight_replacements(
@@ -384,12 +385,9 @@ def _preflight_replacements(
         for parsed, kind, location, profile in prepared:
             _validate_parsed(parsed)
             _check_guid_conflicts(parsed)
-            existing = conn.execute(
-                "SELECT 1 FROM sources WHERE kind = ? AND location = ? AND profile = ?",
-                (kind, location, profile),
-            ).fetchone()
-            if existing is not None:
-                _guard_replaced_snapshot(parsed, allow_empty_replace=allow_empty_replace)
+            _checked_existing_source(
+                conn, parsed, kind, location, profile, allow_empty_replace=allow_empty_replace
+            )
 
 
 def import_parsed(
@@ -418,13 +416,11 @@ def import_parsed(
     _validate_parsed(parsed)
     _check_guid_conflicts(parsed)
     with db.transaction() as conn:
-        existing = conn.execute(
-            "SELECT id, revision FROM sources WHERE kind = ? AND location = ? AND profile = ?",
-            (kind, location, profile),
-        ).fetchone()
+        existing = _checked_existing_source(
+            conn, parsed, kind, location, profile, allow_empty_replace=allow_empty_replace
+        )
         replaced = existing is not None
-        if replaced:
-            _guard_replaced_snapshot(parsed, allow_empty_replace=allow_empty_replace)
+        if existing is not None:
             source_id = int(existing["id"])
             create_backup(
                 db.path, db.backups_dir, "before-reimport", keep=db.settings.backup_keep
@@ -605,7 +601,7 @@ def read_folder_paths(conn: sqlite3.Connection, folder_ids: list[int]) -> dict[i
         return paths
     parents: dict[int, int] = {}
     names: dict[int, str] = {}
-    for chunk in _chunks(wanted):
+    for chunk in chunked(wanted):
         placeholders = ",".join("?" * len(chunk))
         rows = conn.execute(
             f"""
@@ -694,29 +690,14 @@ def _write_mirror(conn: sqlite3.Connection, source_id: int, parsed: ParsedSource
     mirror = _Mirror(skipped=dict(parsed.skipped))
     counted: set[int] = set()
     item_inserts: list[tuple] = []
-    claimed_folders: set[int] = set()
-    claimed_items: set[int] = set()
-
-    existing_items = _items_guids(conn, source_id)
-    folder_guids = _folders_guids(conn, source_id)
-    root_kinds = _folders_root_kinds(conn, source_id)
-    existing_folder_ids = {
-        int(row["id"])
-        for row in conn.execute("SELECT id FROM folders WHERE source_id = ?", (source_id,))
-    }
-    existing_item_ids = {
-        int(row["id"])
-        for row in conn.execute("SELECT id FROM items WHERE source_id = ?", (source_id,))
-    }
+    previous = _previous_nodes(conn, source_id)
 
     def visit(nodes: list[ParsedNode], parent_id: int) -> None:
         position = 0
         for node in nodes:
             if isinstance(node, ParsedFolder):
-                folder_id = _add_folder(
-                    conn, source_id, node, parent_id, position, folder_guids, root_kinds
-                )
-                claimed_folders.add(folder_id)
+                folder_id = _add_folder(conn, source_id, node, parent_id, position, previous)
+                previous.stale_folders.discard(folder_id)
                 mirror.folders += 1
                 position += 1
                 visit(node.children, folder_id)
@@ -732,9 +713,9 @@ def _write_mirror(conn: sqlite3.Connection, source_id: int, parsed: ParsedSource
                 else:
                     mirror.resources_existing += 1
             original_url = node.original_url if node.original_url is not None else node.url
-            if node.external_guid and node.external_guid in existing_items:
-                item_id = existing_items[node.external_guid]
-                claimed_items.add(item_id)
+            item_id = previous.take_guid("item", node.external_guid)
+            if item_id is not None:
+                previous.stale_items.remove(item_id)
                 mirror.items += 1
                 conn.execute(
                     "UPDATE items SET folder_id = ?, resource_id = ?, original_title = ?, "
@@ -776,20 +757,15 @@ def _write_mirror(conn: sqlite3.Connection, source_id: int, parsed: ParsedSource
             "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
             [(source_id, *row) for row in item_inserts],
         )
-    stale_folders = existing_folder_ids - claimed_folders
-    stale_items = existing_item_ids - claimed_items
-    if stale_folders:
-        folder_phrases = ",".join("?" * len(stale_folders))
-        conn.execute(
-            f"DELETE FROM folders WHERE source_id = ? AND id IN ({folder_phrases})",
-            (source_id, *stale_folders),
-        )
-    if stale_items:
-        item_phrases = ",".join("?" * len(stale_items))
-        conn.execute(
-            f"DELETE FROM items WHERE source_id = ? AND id IN ({item_phrases})",
-            (source_id, *stale_items),
-        )
+    # Reserve a binding for the source constraint even on a low-limit connection.
+    batch_size = min(PARAM_CHUNK_SIZE, conn.getlimit(sqlite3.SQLITE_LIMIT_VARIABLE_NUMBER) - 1)
+    for table, stale in (("items", previous.stale_items), ("folders", previous.stale_folders)):
+        for batch in chunked(stale, batch_size):
+            placeholders = ",".join("?" * len(batch))
+            conn.execute(
+                f"DELETE FROM {table} WHERE source_id = ? AND id IN ({placeholders})",
+                (source_id, *batch),
+            )
     return mirror
 
 
@@ -799,21 +775,14 @@ def _add_folder(
     node: ParsedFolder,
     parent_id: int,
     position: int,
-    folder_guids: dict[str, int],
-    root_kinds: dict[str, int],
+    previous: _PreviousNodes,
 ) -> int:
-    """Insert one folder, or update the existing id when its GUID/role matches.
-
-    ``folder_guids`` and ``root_kinds`` are the source's identity maps, read once per import
-    and updated here as rows are added, so a tree of N folders costs O(N), not O(N²) scans.
-    """
-    folder_id: int | None = None
-    if node.root_kind and node.root_kind in root_kinds:
-        # A recognized permanent root is matched by its fixed role, so a browser
-        # that rewrites its GUIDs does not create a duplicate root.
-        folder_id = root_kinds[node.root_kind]
-    elif node.external_guid and node.external_guid in folder_guids:
-        folder_id = folder_guids[node.external_guid]
+    """Claim one old folder by root role or ordinary GUID, never both."""
+    folder_id = (
+        previous.roots.pop(node.root_kind, None)
+        if node.root_kind
+        else previous.take_guid("folder", node.external_guid)
+    )
     if folder_id is not None:
         conn.execute(
             "UPDATE folders SET parent_id = ?, name = ?, position = ?, added_at = ?, "
@@ -848,10 +817,6 @@ def _add_folder(
             ),
         ).fetchone()[0]
     )
-    if node.external_guid:
-        folder_guids[node.external_guid] = folder_id
-    if node.root_kind:
-        root_kinds[node.root_kind] = folder_id
     return folder_id
 
 
@@ -871,8 +836,3 @@ def _source_info(row: sqlite3.Row) -> SourceInfo:
         item_count=row["item_count"],
         folder_count=row["folder_count"],
     )
-
-
-def _chunks(values: list[int]) -> Iterator[list[int]]:
-    for start in range(0, len(values), _CHUNK_SIZE):
-        yield values[start : start + _CHUNK_SIZE]

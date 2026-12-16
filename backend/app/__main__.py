@@ -54,7 +54,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
     if args.restore:
         try:
-            safety = restore_backup(db.path, db.backups_dir, Path(args.restore))
+            safety = restore_backup(
+                db.path, db.backups_dir, Path(args.restore), expected_version=db.schema_version
+            )
         except (OSError, sqlite3.DatabaseError, RuntimeError, ValueError) as exc:
             print(f"恢复失败：{exc}", file=sys.stderr)
             return 1

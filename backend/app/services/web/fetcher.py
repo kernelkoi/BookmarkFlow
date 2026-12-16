@@ -1,0 +1,437 @@
+"""Allowlisted, IP-pinned, bounded HTTPS fetcher with no proxy, cookie, or compression."""
+
+from __future__ import annotations
+
+import http.client
+import ipaddress
+import socket
+import ssl
+import threading
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass
+from urllib.parse import urljoin, urlsplit
+
+from app.services.web.content import MAX_INPUT_BYTES, ContentError, normalize_public_https_url
+
+DEFAULT_TIMEOUT_SECONDS = 10.0
+DEFAULT_MAX_REDIRECTS = 3
+DEFAULT_MAX_CONCURRENCY = 2
+USER_AGENT = "BookmarkFlow/0.2 (+local-only)"
+
+_REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+_CHUNK_SIZE = 16 * 1024
+
+
+class FetchError(Exception):
+    """Typed failure for controlled outbound fetches (never leaks secrets or raw URLs)."""
+
+    def __init__(
+        self,
+        code: str,
+        message: str,
+        *,
+        status_code: int | None = None,
+        retry_after: int | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.status_code = status_code
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True, slots=True)
+class PinnedRequest:
+    """One validated HTTPS hop pinned to a verified public IP and original TLS hostname."""
+
+    url: str
+    hostname: str
+    pinned_ip: str
+    port: int
+    path: str
+    headers: Mapping[str, str]
+    timeout_seconds: float
+    max_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class RawResponse:
+    """Minimal raw HTTP response returned by a transport."""
+
+    status_code: int
+    headers: Mapping[str, str]
+    body: bytes = b""
+
+
+@dataclass(frozen=True, slots=True)
+class FetchResult:
+    """Validated fetch outcome ready for offline HTML parsing and cache storage."""
+
+    final_url: str
+    status_code: int
+    not_modified: bool
+    body: bytes
+    content_type: str
+    etag: str | None
+    last_modified: str | None
+
+
+Resolver = Callable[[str, int], Sequence[str]]
+Transport = Callable[[PinnedRequest], RawResponse]
+
+
+_BLOCKED_V6_NETWORKS = (
+    ipaddress.IPv6Network("64:ff9b::/96"),  # NAT64 well-known prefix
+    ipaddress.IPv6Network("64:ff9b:1::/48"),  # NAT64 local-use prefix
+    ipaddress.IPv6Network("2002::/16"),  # 6to4
+    ipaddress.IPv6Network("2001::/32"),  # Teredo
+)
+
+
+def _is_public_ip(raw_ip: str) -> bool:
+    """Return True only for globally routable unicast IP addresses."""
+    try:
+        addr = ipaddress.ip_address(raw_ip)
+    except ValueError:
+        return False
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif any(addr in net for net in _BLOCKED_V6_NETWORKS):
+            return False
+    return (
+        addr.is_global
+        and not addr.is_private
+        and not addr.is_loopback
+        and not addr.is_link_local
+        and not addr.is_multicast
+        and not addr.is_reserved
+        and not addr.is_unspecified
+    )
+
+
+def _default_resolver(hostname: str, port: int) -> list[str]:
+    infos = socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM)
+    seen: list[str] = []
+    for info in infos:
+        ip = str(info[4][0])
+        if ip not in seen:
+            seen.append(ip)
+    return seen
+
+
+def _resolve_public_ip(hostname: str, resolver: Resolver) -> str:
+    """Resolve ``hostname`` and verify every returned IP is public; return the pinned IP."""
+    bare = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+    try:
+        ipaddress.ip_address(bare)
+        candidates: Sequence[str] = (bare,)
+    except ValueError:
+        try:
+            candidates = resolver(bare, 443)
+        except TimeoutError as exc:
+            raise FetchError("timeout", "域名解析超时") from exc
+        except OSError as exc:
+            raise FetchError("dns_error", "域名解析失败") from exc
+
+    if not candidates:
+        raise FetchError("dns_error", "未解析到可用公网地址")
+    for ip in candidates:
+        if not _is_public_ip(ip):
+            raise FetchError("blocked_address", "目标地址解析到非公网或受限 IP，已拒绝访问")
+    return str(candidates[0])
+
+
+def _parse_retry_after(raw: str | None) -> int | None:
+    if not raw:
+        return None
+    stripped = raw.strip()
+    if stripped.isascii() and stripped.isdigit():
+        return max(0, min(int(stripped), 86_400))
+    return None
+
+
+def _header_get(headers: Mapping[str, str], key: str) -> str | None:
+    target = key.lower()
+    for k, v in headers.items():
+        if k.lower() == target:
+            return v
+    return None
+
+
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection that dials ``pinned_ip`` directly while verifying TLS for ``hostname``."""
+
+    def __init__(
+        self,
+        *,
+        hostname: str,
+        pinned_ip: str,
+        port: int,
+        timeout: float,
+        context: ssl.SSLContext,
+    ) -> None:
+        super().__init__(host=hostname, port=port, timeout=timeout, context=context)
+        self._pinned_ip = pinned_ip
+        self._sni_hostname = hostname
+
+    def connect(self) -> None:
+        raw_sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
+        try:
+            self.sock = self._context.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
+        except BaseException:
+            raw_sock.close()
+            raise
+
+
+def _default_transport(request: PinnedRequest) -> RawResponse:
+    """Direct TLS connection to ``request.pinned_ip``; ignores env proxies and cookies."""
+    deadline = time.monotonic() + request.timeout_seconds
+    context = ssl.create_default_context()
+    conn = _PinnedHTTPSConnection(
+        hostname=request.hostname,
+        pinned_ip=request.pinned_ip,
+        port=request.port,
+        timeout=request.timeout_seconds,
+        context=context,
+    )
+    try:
+        conn.request("GET", request.path, headers=dict(request.headers))
+        resp = conn.getresponse()
+        headers: dict[str, str] = {}
+        for k, v in resp.getheaders():
+            key = k.lower()
+            headers[key] = f"{headers[key]}, {v}" if key in headers else v
+        content_length = headers.get("content-length", "").strip()
+        if content_length.isascii() and content_length.isdigit() and (
+            int(content_length) > request.max_bytes
+        ):
+            raise FetchError("content_too_large", "响应体声明大小超过上限")
+
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FetchError("timeout", "网络请求超时")
+            if conn.sock is not None:
+                conn.sock.settimeout(remaining)
+            chunk = resp.read(_CHUNK_SIZE)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > request.max_bytes:
+                raise FetchError("content_too_large", "响应体大小超过上限")
+            chunks.append(chunk)
+        return RawResponse(status_code=resp.status, headers=headers, body=b"".join(chunks))
+    except FetchError:
+        raise
+    except TimeoutError as exc:
+        raise FetchError("timeout", "网络请求超时") from exc
+    except ssl.SSLError as exc:
+        raise FetchError("tls_error", "TLS 证书校验失败") from exc
+    except (OSError, http.client.HTTPException) as exc:
+        raise FetchError("network_error", "网络连接失败") from exc
+    finally:
+        conn.close()
+
+
+def _normalize_allowlist(allowed_urls: Sequence[str]) -> frozenset[str]:
+    valid: set[str] = set()
+    for raw in allowed_urls:
+        try:
+            normalized = normalize_public_https_url(raw, check_length=True)
+        except ContentError:
+            normalized = None
+        if normalized is not None:
+            valid.add(normalized)
+    return frozenset(valid)
+
+
+class SafeFetcher:
+    """Controlled HTTPS fetcher enforcing allowlist, public-IP pinning, and strict budgets."""
+
+    def __init__(
+        self,
+        *,
+        allowed_urls: Sequence[str] = (),
+        timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
+        max_bytes: int = MAX_INPUT_BYTES,
+        max_redirects: int = DEFAULT_MAX_REDIRECTS,
+        max_concurrency: int = DEFAULT_MAX_CONCURRENCY,
+        resolver: Resolver | None = None,
+        transport: Transport | None = None,
+    ) -> None:
+        self._allowed = _normalize_allowlist(allowed_urls)
+        self._timeout = max(0.1, float(timeout_seconds))
+        self._max_bytes = max(1, int(max_bytes))
+        self._max_redirects = max(0, int(max_redirects))
+        self._semaphore = threading.BoundedSemaphore(max(1, int(max_concurrency)))
+        self._resolver = resolver or _default_resolver
+        self._transport = transport or _default_transport
+
+    @property
+    def allowed_urls(self) -> frozenset[str]:
+        return self._allowed
+
+    @contextmanager
+    def acquire_slot(self) -> Iterator[None]:
+        """Acquire a concurrency slot before starting a fetch or mutating target sequence."""
+        if not self._semaphore.acquire(timeout=self._timeout):
+            raise FetchError("concurrency_limited", "外联并发已达上限，请稍后重试")
+        try:
+            yield
+        finally:
+            self._semaphore.release()
+
+    def fetch(
+        self,
+        url: str,
+        *,
+        etag: str | None = None,
+        last_modified: str | None = None,
+        _slot_acquired: bool = False,
+    ) -> FetchResult:
+        """Fetch an allowlisted public HTTPS URL with per-hop validation and IP pinning."""
+        if not self._allowed:
+            raise FetchError("network_disabled", "默认关闭外联，未配置允许访问的目标清单")
+
+        current_url = self._validate_target(url)
+        deadline = time.monotonic() + self._timeout
+
+        if _slot_acquired:
+            return self._fetch_with_redirects(
+                current_url, etag=etag, last_modified=last_modified, deadline=deadline
+            )
+        with self.acquire_slot():
+            return self._fetch_with_redirects(
+                current_url, etag=etag, last_modified=last_modified, deadline=deadline
+            )
+
+    def _validate_target(self, raw_url: str) -> str:
+        try:
+            normalized = normalize_public_https_url(raw_url, check_length=True)
+        except ContentError as exc:
+            raise FetchError(exc.code, exc.message) from None
+        if normalized is None:
+            raise FetchError("invalid_url", "目标地址不是合法的公开 HTTPS 地址")
+        if normalized not in self._allowed:
+            raise FetchError("url_not_allowed", "目标地址不在允许访问清单中，已拒绝请求")
+        return normalized
+
+    def _fetch_with_redirects(
+        self,
+        start_url: str,
+        *,
+        etag: str | None,
+        last_modified: str | None,
+        deadline: float,
+    ) -> FetchResult:
+        current_url = start_url
+        for hop in range(self._max_redirects + 1):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FetchError("timeout", "网络请求超时")
+
+            parsed = urlsplit(current_url)
+            hostname = parsed.hostname or ""
+            pinned_ip = _resolve_public_ip(hostname, self._resolver)
+
+            headers: dict[str, str] = {
+                "Host": parsed.netloc,
+                "User-Agent": USER_AGENT,
+                "Accept": "text/html",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            }
+            if hop == 0:
+                if etag:
+                    headers["If-None-Match"] = etag
+                if last_modified:
+                    headers["If-Modified-Since"] = last_modified
+
+            request = PinnedRequest(
+                url=current_url,
+                hostname=hostname,
+                pinned_ip=pinned_ip,
+                port=443,
+                path=parsed.path or "/",
+                headers=headers,
+                timeout_seconds=remaining,
+                max_bytes=self._max_bytes,
+            )
+            response = self._transport(request)
+
+            if len(response.body) > self._max_bytes:
+                raise FetchError("content_too_large", "响应体大小超过上限")
+
+            encoding = (_header_get(response.headers, "content-encoding") or "").strip().lower()
+            if encoding and encoding != "identity":
+                raise FetchError("unsupported_encoding", "不支持压缩响应编码")
+
+            if response.status_code in _REDIRECT_STATUSES:
+                if hop >= self._max_redirects:
+                    raise FetchError("too_many_redirects", "重定向次数超过上限")
+                location = (_header_get(response.headers, "location") or "").strip()
+                if not location:
+                    raise FetchError("invalid_redirect", "重定向响应缺少 Location 头")
+                try:
+                    next_raw = urljoin(current_url, location)
+                except ValueError:
+                    raise FetchError("invalid_redirect", "重定向目标地址不合法") from None
+                current_url = self._validate_target(next_raw)
+                continue
+
+            return self._classify_response(current_url, response)
+
+        raise FetchError("too_many_redirects", "重定向次数超过上限")
+
+    def _classify_response(self, final_url: str, response: RawResponse) -> FetchResult:
+        status = response.status_code
+        resp_etag = _header_get(response.headers, "etag")
+        resp_modified = _header_get(response.headers, "last-modified")
+        content_type = _header_get(response.headers, "content-type") or ""
+
+        if status == 304:
+            return FetchResult(
+                final_url=final_url,
+                status_code=304,
+                not_modified=True,
+                body=b"",
+                content_type=content_type,
+                etag=resp_etag,
+                last_modified=resp_modified,
+            )
+        if status == 200:
+            return FetchResult(
+                final_url=final_url,
+                status_code=200,
+                not_modified=False,
+                body=response.body,
+                content_type=content_type,
+                etag=resp_etag,
+                last_modified=resp_modified,
+            )
+        if status == 429:
+            retry_after = _parse_retry_after(_header_get(response.headers, "retry-after"))
+            raise FetchError(
+                "rate_limited",
+                "目标站点触发限流（HTTP 429）",
+                status_code=429,
+                retry_after=retry_after,
+            )
+        if status in (401, 403):
+            raise FetchError(
+                "access_denied",
+                f"目标页面访问受限（HTTP {status}）",
+                status_code=status,
+            )
+        if status in (404, 410):
+            raise FetchError(
+                "not_found",
+                f"目标页面疑似失效（HTTP {status}）",
+                status_code=status,
+            )
+        raise FetchError("http_error", f"目标页面返回异常状态（HTTP {status}）", status_code=status)

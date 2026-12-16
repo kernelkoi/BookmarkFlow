@@ -277,8 +277,9 @@ def _file_identity(path: Path) -> tuple[int, ...]:
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
 
 
-def _stage_archive(source: Path, staged: Path) -> None:
-    from app.db import validate_restore_snapshot  # db also uses the migration backup helper
+def _stage_archive(source: Path, staged: Path, *, expected_version: int = 3) -> None:
+    from app.db import INSIGHTS_SCHEMA_VERSION, validate_restore_snapshot
+    from app.services.insights_schema import reset_permissions
 
     # Our backup API copies committed WAL pages into one standalone file. Do not open
     # an archive through SQLite here: even mode=ro may add -wal/-shm beside the source.
@@ -292,10 +293,21 @@ def _stage_archive(source: Path, staged: Path) -> None:
         prepared.execute("PRAGMA trusted_schema = OFF")
         _require_delete_journal(prepared)
         _check_integrity(prepared)
-        validate_restore_snapshot(prepared)
+        validate_restore_snapshot(prepared, expected_version=expected_version)
+        if expected_version == INSIGHTS_SCHEMA_VERSION:
+            prepared.execute("BEGIN IMMEDIATE")
+            try:
+                reset_permissions(prepared)
+                prepared.commit()
+            except BaseException:
+                prepared.rollback()
+                raise
+            _check_integrity(prepared)
 
 
-def restore_backup(db_path: Path, backups_dir: Path, source: Path) -> Path | None:
+def restore_backup(
+    db_path: Path, backups_dir: Path, source: Path, *, expected_version: int = 3
+) -> Path | None:
     """Restore a verified standalone archive, preserving it and making a pre-restore copy."""
     source = source.resolve()
     db_path = db_path.resolve()
@@ -308,7 +320,7 @@ def restore_backup(db_path: Path, backups_dir: Path, source: Path) -> Path | Non
         directory = Path(mkdtemp(prefix=".restoring-", dir=db_path.parent))
         try:
             staged = directory / "snapshot.db"
-            _stage_archive(source, staged)
+            _stage_archive(source, staged, expected_version=expected_version)
             if existed:
                 return _restore_existing(db_path, backups_dir, staged)
             # A prior database's hot journal may otherwise roll back pages in our new file.

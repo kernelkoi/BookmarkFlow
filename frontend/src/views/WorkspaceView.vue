@@ -8,6 +8,7 @@ import { useHistory } from '../composables/history'
 import { useBasket } from '../composables/basket'
 import ImportDialog from '../components/ImportDialog.vue'
 import { formatReport, formatTime } from '../utils/format'
+import { importWithConfirmation } from '../utils/importConfirmation'
 import { copyText, reportError } from '../utils/ui'
 
 const { items: historyItems, undoTopId, undoing, undo, revision, invalidate } = useHistory()
@@ -32,18 +33,22 @@ const cards = computed(() => [
 /** Browser sources carry a profile and can be read again; file sources need the file picked again. */
 const isBrowserSource = (source: SourceInfo): boolean => Boolean(source.profile)
 
+let statsSeq = 0
 async function loadStats(): Promise<void> {
+  const seq = ++statsSeq
   loading.value = true
   try {
-    stats.value = await api.system.stats()
+    const result = await api.system.stats()
+    if (seq === statsSeq) stats.value = result
   } catch (error) {
-    reportError(error)
+    if (seq === statsSeq) reportError(error)
   } finally {
-    loading.value = false
+    if (seq === statsSeq) loading.value = false
   }
 }
 
 async function reimport(source: SourceInfo): Promise<void> {
+  if (busySourceId.value !== null) return
   if (isBrowserSource(source)) {
     // Replacing a source keeps a backup but clears the undo stack (design §5.1, §5.4).
     try {
@@ -57,9 +62,18 @@ async function reimport(source: SourceInfo): Promise<void> {
     }
     busySourceId.value = source.id
     try {
-      const [report] = await api.sources.scan([{ kind: source.kind, profile: source.profile }])
+      const reports = await importWithConfirmation([source.name], (allow) =>
+        api.sources.scan([{ kind: source.kind, profile: source.profile }], allow),
+      )
+      if (!reports) return
+      const [report] = reports
+      if (!report || report.ok === false) {
+        ElMessage.error(report ? `「${source.name}」${formatReport(report)}` : `「${source.name}」没有产生结果`)
+        return
+      }
+      if (report.replaced) basket.removeSource(report.source_id)
       ElMessage.success({
-        message: report ? `「${source.name}」${formatReport(report)}` : `「${source.name}」没有产生结果`,
+        message: `「${source.name}」${formatReport(report)}`,
         duration: 6000,
       })
       await invalidate()
@@ -153,7 +167,7 @@ watch(revision, () => {
           </el-table-column>
           <el-table-column label="操作" width="160">
             <template #default="{ row }: { row: SourceInfo }">
-              <el-button link type="primary" :loading="busySourceId === row.id" @click="reimport(row)">重新导入</el-button>
+              <el-button link type="primary" :disabled="busySourceId !== null" :loading="busySourceId === row.id" @click="reimport(row)">重新导入</el-button>
               <el-button link type="danger" :disabled="busySourceId !== null" @click="removeSource(row)">移除</el-button>
             </template>
           </el-table-column>
