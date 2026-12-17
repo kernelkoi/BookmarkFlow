@@ -19,3 +19,7 @@ dist/
 /test-data/
 # Moved out of the project by the maintainer; never re-sync it.
 /提交资料/
+# Private/competition documents kept locally, not tracked
+/docs/*.docx
+/docs/*.pptx
+/docs/*.xlsx
