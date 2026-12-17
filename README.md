@@ -129,3 +129,6 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 - 洞察能力契约：[docs/engineering/insights-contract.md](docs/engineering/insights-contract.md)
 - 工程质量门禁：[docs/engineering/quality-gate.md](docs/engineering/quality-gate.md)
 - 参赛开发记录与验收结果：[docs/engineering/competition-progress.md](docs/engineering/competition-progress.md)
+- 架构说明：[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- 贡献指南与安全策略：[CONTRIBUTING.md](CONTRIBUTING.md)、[SECURITY.md](SECURITY.md)
+- 许可证：[MIT](LICENSE)
