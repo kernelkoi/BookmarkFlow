@@ -22,5 +22,8 @@ uv-local.ps1
 /提交资料/
 # Private/competition documents kept locally, not tracked
 /docs/*.docx
+!/docs/BookmarkFlow作品设计报告-V0.3.docx
+!/docs/组号-作品设计报告.docx
 /docs/*.pptx
+!/docs/二课-计算机系统与程序设计竞赛介绍.pptx
 /docs/*.xlsx
