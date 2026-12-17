@@ -103,3 +103,11 @@
 4. 使用官方 MCP 客户端经本机 Streamable HTTP 列出 9 个工具，实测 `search_bookmarks`、`get_page_snapshot`、`get_knowledge_cards`、`search_page_content`、`list_monitor_updates`，未增加网页读取次数。
 
 上述样例和启动器只用于本次演示。未访问真实书签库、个人浏览器资料或公网网页，未调用真实模型。尚未执行干净机器安装验收、正式录屏和比赛提交。本轮未暂存、提交或推送。
+
+### 接手收尾记录（2026-12-17）
+
+- 清理 `BookmarkFlow-G-1fe9e040ef` 遗留演示后台进程（确认残留 0 个）。
+- 复跑 `./scripts/quality.ps1 -Mode Risk -BaseRef origin/main`（exit=0）、`./scripts/quality.ps1 -Mode Full`（6 通过、0 失败，627 项 pytest + Ruff + TypeScript + Vite 构建）与 `node --test frontend/tests/drawer.test.mjs`（7 项通过）。
+- 提交阶段 G 全部 10 个改动文件至 `main`（`5e24570`）。
+- 在独立临时目录执行 `./scripts/start.ps1 -Rebuild -NoBrowser -Port 18000` 一键启动验收：`/api/health`（v3）、`/`、`/api/stats`、`/api/insights/status`（`enabled=false, schema_version=3`）与 `/api/sources` 均正常返回，验收后已停止进程并清理临时目录。
+- 按当前已实现能力重写 `docs/演示脚本.md`，移除旧版超前/失效步骤。仍待人工完成项：正式录屏、全新机器干净副本安装签收及比赛压缩包提交。
