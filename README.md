@@ -7,9 +7,9 @@
 > 本项目同时是学科竞赛（计算机系统与程序设计竞赛）参赛作品。
 > 需求基准见 [产品需求与总体设计说明书](docs/BookmarkFlow产品需求与总体设计说明书.md)（V0.1）。本 README 描述**当前已实现**的部分，未实现模块以说明书为准，不在此夸大。
 
-## 当前进度：阶段 0–1（资源底座）
+## 当前进度：阶段 A–G 已完成
 
-已落地的是 M01「多来源资源管理」的核心闭环，以及 M02 的一部分（只读 MCP 工具）。M03–M12 尚未开始。
+已落地 M01「多来源资源管理」核心闭环、只读 MCP 工具，以及竞赛阶段 A–G 的网页洞察能力（受控抓取、页面快照、健康监测、持续监控、知识卡片与证据核验、正文检索）和视觉/交互验收。网页洞察默认关闭，需设置 `BOOKMARKFLOW_INSIGHTS_ENABLED=true` 开启，使用独立 v4 数据库且不自动迁移旧库；外联抓取还需通过 `BOOKMARKFLOW_ALLOWED_FETCH_URLS` 配置公开 HTTPS 白名单。
 
 已实现：
 
@@ -18,6 +18,12 @@
 - **导出**：把整个工作区、单个目录或选定条目导出为浏览器可导入的 HTML。
 - **撤销与备份**：可撤销编辑按后进先出处理。来源替换与移除会先备份并清空撤销栈。用空快照清除旧书签须再次确认。
 - **REST + MCP 共用服务层**：`app/api/` 与 `app/mcp/` 都只做薄封装，所有 SQL 与业务规则集中在 `app/services/`。
+- **网页洞察（竞赛模式，默认关闭）**：受控 HTTPS 抓取（仅允许白名单内的公开 HTTPS 地址，拒绝内网/回环地址，逐跳校验重定向）；页面快照与健康状态（TTL 缓存、304 复用、失败保留上次成功快照，多次 404/410 仅标记疑似失效、不自动删除书签）。
+- **持续监控**：首轮非空快照只建基线，之后按稳定 URL 识别新增并记录事件；支持关键词过滤、暂停/恢复、指数退避与重启后补跑。
+- **知识卡片与正文检索**：默认生成零模型调用的离线摘录，所有证据须为正文精确原文子串；正文关键词检索返回带上下文的原文片段，不改动原有书签检索。
+- **界面与交互**：明暗主题统一、Ctrl+K 快捷键、工作区/资源页/检索页跨页面状态与竞态防护。
+
+尚未验证或未执行：真实公网抓取、真实外部模型调用、全新机器干净副本安装签收、正式录屏与比赛提交，详见[参赛开发记录](docs/engineering/competition-progress.md)。
 
 ## 技术栈
 
@@ -82,18 +88,21 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 | 来源 | `GET /sources`、`GET /sources/discover`、`POST /sources/import-html`、`POST /sources/scan`、`GET /sources/{id}/tree`、`GET /sources/{id}/items`、`DELETE /sources/{id}` |
 | 工作区 | `GET /workspace/tree`、`POST/PATCH/DELETE /workspace/folders`、`GET/POST /workspace/items`、`POST /workspace/items/{copy,copy-source,move,remove}` |
 | 资源 | `GET/POST /resources`、`GET/PATCH/DELETE /resources/{id}`、`POST /export/html` |
+| 洞察（竞赛模式） | `GET /insights/status`、`GET /insights/resources/{id}/page`、`POST /insights/resources/{id}/fetch`、`GET/POST /insights/resources/{id}/cards`、`GET /insights/health`、`GET /insights/search`、`GET/POST /insights/monitors`、`GET /insights/monitors/events`、`POST /insights/monitors/{id}/{run,pause,resume}`、`GET /insights/monitors/{id}/runs` |
 
 完整字段与错误码见 [详细设计](docs/BookmarkFlow详细设计.md) §6。错误统一为 `{"detail": {"code", "message"}}`。
 
 ### MCP（`/agent/mcp`）
 
-五个只读工具，供 Claude Desktop / Claude Code 等客户端接入：`list_sources`、`list_folders`、`list_children`、`search_bookmarks`、`get_bookmark`。
+默认（v3）暴露五个只读工具，供 Claude Desktop / Claude Code 等客户端接入：`list_sources`、`list_folders`、`list_children`、`search_bookmarks`、`get_bookmark`。
 
 `search_bookmarks` 是按标题／地址里出现的关键词检索（`LIKE` 多词匹配），**不是向量或正文全文搜索**；返回按标题命中的排在前面，并限制条数。
 
+开启竞赛模式（v4）后额外注册四个只读工具：`get_page_snapshot`、`get_knowledge_cards`、`search_page_content`、`list_monitor_updates`，共九个；这些工具只读缓存数据，不触发抓取。
+
 ## 安全
 
-- 只读浏览器书签，不改动原文；不联网抓取。
+- 只读浏览器书签，不改动原文；默认不联网，开启竞赛模式后仅抓取白名单内的公开 HTTPS 地址。
 - Host 只接受 localhost / 127.0.0.1 / [::1]；写请求校验 Origin；请求体超限在读之前拒绝。
 - 所有数据本地存储，删除前自动备份并可撤销。
 
@@ -111,5 +120,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 
 - 需求与设计总纲：[docs/BookmarkFlow产品需求与总体设计说明书.md](docs/BookmarkFlow产品需求与总体设计说明书.md)
 - 技术选型与排期：[docs/技术选型与开发排期.md](docs/技术选型与开发排期.md)
-- 本阶段实现契约：[docs/BookmarkFlow详细设计.md](docs/BookmarkFlow详细设计.md)
+- 实现契约：[docs/BookmarkFlow详细设计.md](docs/BookmarkFlow详细设计.md)
+- 洞察能力契约：[docs/engineering/insights-contract.md](docs/engineering/insights-contract.md)
+- 工程质量门禁：[docs/engineering/quality-gate.md](docs/engineering/quality-gate.md)
 - 参赛开发记录与验收结果：[docs/engineering/competition-progress.md](docs/engineering/competition-progress.md)
