@@ -4,7 +4,7 @@ Run BookmarkFlow quality checks without updating dependencies or touching runtim
 .DESCRIPTION
 Use -Mode Quick, Full, Critical, Release, Risk, or Help. Full can be split with
 -Scope Backend or Frontend. Set UV_PROJECT_ENVIRONMENT in the calling shell if
-using an external Python 3.12 environment. This script does not source .env.ps1.
+using an external Python 3.12 environment. This script does not source uv-local.ps1.
 .PARAMETER BaseRef
 Risk only: also review committed paths since the merge base with this ref.
 #>

@@ -14,10 +14,10 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
-# Machine-local settings live in .env.ps1 at the repo root (git-ignored), for example
+# Machine-local settings live in uv-local.ps1 at the repo root (git-ignored), for example
 #   $env:UV_PROJECT_ENVIRONMENT = "E:\somewhere\bookmarkflow-venv"
 #   $env:UV_CACHE_DIR = "E:\somewhere\uv\cache"
-$local = Join-Path $root ".env.ps1"
+$local = Join-Path $root "uv-local.ps1"
 if (Test-Path $local) { . $local }
 
 $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source

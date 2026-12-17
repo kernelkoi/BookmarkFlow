@@ -3,7 +3,7 @@
 ## 环境准备
 
 - Python 3.12、[uv](https://docs.astral.sh/uv/)、Node.js 18+。
-- 本机依赖目录可写在仓库根目录的 `.env.ps1`（已 git 忽略），环境变量清单见 [.env.example](.env.example)。
+- 本机依赖目录可写在仓库根目录的 `uv-local.ps1`（已 git 忽略），环境变量清单见 [.env.example](.env.example)。
 
 ```powershell
 cd backend
@@ -31,7 +31,7 @@ node --test frontend/tests/drawer.test.mjs
 - 先读 [AGENTS.md](AGENTS.md) 与 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)，改动前写清目标、影响范围、风险、不变量与验收。
 - 所有 SQL 与业务规则放在 `backend/app/services/`；`api/` 与 `mcp/` 保持薄封装。
 - 测试使用临时数据库与合成书签，不操作真实库或用户浏览器资料。
-- 行为变更同步更新文档；不提交 `.env`、`.env.ps1`、`data/`、`test-data/` 等本地或私密内容。
+- 行为变更同步更新文档；不提交 `.env`、`uv-local.ps1`、`data/`、`test-data/` 等本地或私密内容。
 
 ## Pull Request
 

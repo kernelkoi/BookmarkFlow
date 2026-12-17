@@ -11,6 +11,7 @@ dist/
 .env
 .env.*
 !.env.example
+uv-local.ps1
 *.db-wal
 *.db-shm
 .claude/settings.local.json

@@ -533,7 +533,7 @@ BackupInfo      filename, size_bytes, created_at
 - 使用：`scripts/start.ps1`，没有构建产物时先构建前端，然后由后端托管 `frontend/dist`，浏览器打开 `http://127.0.0.1:8000`。
 - 后端对非 `/api`、`/agent` 的路径返回前端页面（单页应用回退）；这两个前缀下的未知路径返回 404 JSON。
 - `python -m app` 支持 `--reload`（开发模式，`scripts/dev.ps1` 使用）。
-- 本机私有的环境变量（虚拟环境、uv 缓存的位置）放在仓库根的 `.env.ps1`，两个脚本启动时读取；该文件已被 `.gitignore` 忽略，换机器时按需新建。
+- 本机私有的环境变量（虚拟环境、uv 缓存的位置）放在仓库根的 `uv-local.ps1`，两个脚本启动时读取；该文件未纳入版本控制，换机器时按需新建。
 
 ## 10. 约定
 

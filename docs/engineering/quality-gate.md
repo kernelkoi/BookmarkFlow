@@ -2,7 +2,7 @@
 
 ## 日常用法
 
-从仓库根目录在 PowerShell 执行。依赖已安装时只需一条命令；脚本不执行 `.env.ps1`、不自动安装、不用真实书签数据。若 Python 环境不在 `backend/.venv`，在当前 PowerShell 设置 `UV_PROJECT_ENVIRONMENT`；使用本机现有配置时，可先检查并手动加载受信任的 `.env.ps1`。本地依赖已正确安装只是前置条件，不等于经过干净安装验收。
+从仓库根目录在 PowerShell 执行。依赖已安装时只需一条命令；脚本不执行 `uv-local.ps1`、不自动安装、不用真实书签数据。若 Python 环境不在 `backend/.venv`，在当前 PowerShell 设置 `UV_PROJECT_ENVIRONMENT`；使用本机现有配置时，可先检查并手动加载受信任的 `uv-local.ps1`。本地依赖已正确安装只是前置条件，不等于经过干净安装验收。
 
 ```powershell
 ./scripts/quality.ps1 -Mode Quick
@@ -56,7 +56,7 @@
 
 ### 干净安装与发布签收
 
-1. 在目标 Windows 干净副本使用 **Python 3.12、Node 24、uv**，不复制运行数据、`.env.ps1`、个人浏览器配置或凭证；uv 可按当前本机环境配置好缓存/虚拟环境位置。显式安装锁定依赖：
+1. 在目标 Windows 干净副本使用 **Python 3.12、Node 24、uv**，不复制运行数据、`uv-local.ps1`、个人浏览器配置或凭证；uv 可按当前本机环境配置好缓存/虚拟环境位置。显式安装锁定依赖：
 
    ```powershell
    uv sync --project backend --locked --python 3.12
@@ -66,7 +66,7 @@
    npm --prefix frontend ci --no-audit --no-fund
    ```
 
-2. 执行 `./scripts/quality.ps1 -Mode Release` 并保存输出。它证明安装后的本地引擎、真实 ASGI 生命周期和生产构建冒烟；未启动浏览器 UI、未验证竞赛压缩包。若向现场交付，生成冻结的源包/构建产物，解包核对不存在 `data/`、凭证、`.env.ps1`，检查平台依赖与版本。
+2. 执行 `./scripts/quality.ps1 -Mode Release` 并保存输出。它证明安装后的本地引擎、真实 ASGI 生命周期和生产构建冒烟；未启动浏览器 UI、未验证竞赛压缩包。若向现场交付，生成冻结的源包/构建产物，解包核对不存在 `data/`、凭证、`uv-local.ps1`，检查平台依赖与版本。
 3. 按 README 在干净副本跑实际一键启动，显式使用合成路径（两目录均应是此次验收专用、空或只有合成数据）。先确认指定端口空闲；只关闭自己启动的进程。
 
    ```powershell

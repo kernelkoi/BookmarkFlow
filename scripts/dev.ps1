@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
-$local = Join-Path $root ".env.ps1"
+$local = Join-Path $root "uv-local.ps1"
 if (Test-Path $local) { . $local }
 
 $uv = (Get-Command uv -ErrorAction SilentlyContinue).Source

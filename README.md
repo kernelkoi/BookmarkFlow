@@ -52,7 +52,7 @@ BookmarkFlow/
 │   ├── start.ps1 / dev.ps1 一键启动与开发模式
 │   └── quality.ps1 / quality-risk.py   质量门禁与风险分级
 ├── .github/workflows/quality.yml       CI（后端 + 前端）
-├── .env.example            环境变量示例（复制为 .env 或本机 .env.ps1）
+├── .env.example            环境变量示例（复制为 .env 或本机 uv-local.ps1）
 ├── docs/
 │   ├── BookmarkFlow产品需求与总体设计说明书.md   需求与设计总纲
 │   ├── BookmarkFlow详细设计.md                 实现契约
@@ -79,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 ```
 
 默认地址 http://127.0.0.1:8000（`start.ps1` 支持 `-Port`、`-DataDir`、`-Rebuild`、`-NoBrowser`）。
-本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。全部可用环境变量见 [.env.example](.env.example)。
+本机依赖目录等设置写在仓库根目录的 `uv-local.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。全部可用环境变量见 [.env.example](.env.example)。
 
 备份与恢复（**先停止服务并关闭打开该库的 SQLite 工具**）：用 `--restore` 时传入备份绝对路径，且恢复命令必须使用与启动时相同的数据目录。参见[用户手册的撤销、备份与恢复](docs/用户手册.md#六撤销备份与恢复)中的命令和回滚方式。
 
