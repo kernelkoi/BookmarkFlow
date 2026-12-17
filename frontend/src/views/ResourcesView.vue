@@ -1542,9 +1542,22 @@ function onNodeDrop(draggingNode: DragNode, dropNode: DragNode, dropType: NodeDr
 
 function onKeydown(event: KeyboardEvent): void {
   const target = event.target as HTMLElement | null
+  if (event.defaultPrevented || event.isComposing || target?.closest('.el-overlay, .el-popper')) return
+  if (event.key === 'Escape') {
+    // Element Plus keeps hidden dialogs mounted. Only the top visible layer handles Escape.
+    if (Array.from(document.querySelectorAll('.el-overlay, .el-dropdown__popper, .el-select__popper'))
+      .some((el) => el.getClientRects().length)) return
+    if (drawerRef.value?.visible) {
+      event.preventDefault()
+      drawerRef.value.close()
+      return
+    }
+    if (target?.matches('input[type="checkbox"]')) {
+      basket.clear()
+      return
+    }
+  }
   if (target && (target.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(target.tagName))) return
-  // A dialog, drawer or message box owns the keyboard while it is open.
-  if (target?.closest('.el-overlay')) return
   if (event.ctrlKey && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 'z') {
     event.preventDefault()
     void undo()
@@ -1607,7 +1620,9 @@ watch(
           <div class="tree-node" :class="[`kind-${data.kind}`, { 'is-drop-target': dropKey === data.key }]" :data-node-key="data.key">
             <el-icon v-if="data.kind === 'source'" class="tree-source-icon"><Monitor /></el-icon>
             <span class="tree-label" :title="nodeTitle(data)">{{ data.label }}</span>
-            <span v-if="data.count !== undefined" class="tree-count">({{ data.count }})</span>
+            <span v-if="data.kind === 'ws'" class="tree-badge tree-badge--rw">可整理</span>
+            <span v-else-if="data.kind === 'header'" class="tree-badge tree-badge--ro">只读镜像</span>
+            <span v-if="data.count !== undefined" class="tree-count">{{ data.count }}</span>
             <span v-if="data.kind === 'ws-folder'" class="tree-actions">
               <el-button link :icon="EditPen" title="改名" @click.stop="renameFolder(data)" />
               <el-button link :icon="Delete" title="删除" @click.stop="deleteFolder(data)" />
@@ -1618,103 +1633,107 @@ watch(
     </aside>
 
     <section class="res-main">
-      <div class="res-toolbar">
-        <el-button type="primary" :icon="Plus" @click="addRef?.open(currentFolder?.folderId ?? 0)">添加书签</el-button>
-        <el-button :icon="Upload" @click="importRef?.open()">导入</el-button>
-        <el-button :icon="FolderAdd" @click="createFolder">新建文件夹</el-button>
-        <span class="res-sep" aria-hidden="true"></span>
-        <el-button
-          :disabled="!pickedResources.length || acting"
-          :title="rowContext === 'source' ? '只复制资源，不保留来源顺序' : ''"
-          @click="copyToWorkspace(pickedResources)"
-        >
-          {{ rowContext === 'source' ? '复制资源到…' : '复制到…' }}
-        </el-button>
-        <el-button
-          v-if="rowContext === 'source' && (sourceRevision !== null || orderFidelity === 'legacy')"
-          :icon="CopyDocument"
-          :disabled="acting"
-          :title="sourceRevision !== null ? '保留目录、同名项、空目录和原始顺序' : '旧来源只能普通复制，不保留顺序'"
-          @click="copyCurrentSource"
-        >
-          {{ sourceRevision !== null ? '按结构复制当前目录' : '普通复制当前目录' }}
-        </el-button>
-        <el-button :disabled="!pickedItems.length || acting" @click="moveSelectionTo">移动到…</el-button>
-        <el-button :disabled="!removableCount || acting" :title="removeHint" @click="removeSelection">移除</el-button>
-        <el-dropdown trigger="click" @command="onExportCommand">
-          <el-button :icon="Download" :loading="exporting">
-            导出
-            <el-icon class="res-caret"><ArrowDown /></el-icon>
-          </el-button>
-          <template #dropdown>
-            <el-dropdown-menu>
-              <el-dropdown-item command="workspace">整个工作区</el-dropdown-item>
-              <el-dropdown-item command="folder" :disabled="view.kind !== 'ws' || !currentFolder">
-                当前工作区目录
-              </el-dropdown-item>
-              <el-dropdown-item v-if="view.kind === 'source'" command="source">
-                {{ view.folderId === null ? '当前来源' : '当前来源目录' }}
-              </el-dropdown-item>
-              <el-dropdown-item v-if="pickedItems.length" command="items" divided>
-                所选工作区条目（{{ pickedItems.length }}）
-              </el-dropdown-item>
-              <el-dropdown-item
-                v-if="pickedResources.length"
-                command="resources"
-                :divided="!pickedItems.length"
-              >
-                所选去重资源（{{ pickedResources.length }}）
-              </el-dropdown-item>
-            </el-dropdown-menu>
-          </template>
-        </el-dropdown>
-        <span v-if="basketCount" class="res-basket">
-          已选 {{ basketCount }} 项
-          <el-button link :icon="Close" @click="basket.clear()">清空</el-button>
-        </span>
-        <el-input
-          v-model="keyword"
-          class="res-filter"
-          clearable
-          :prefix-icon="Search"
-          placeholder="筛选当前列表"
-          @input="onFilterInput"
-          @clear="onFilterClear"
-        />
-      </div>
-
-      <div class="res-crumbs">
-        <el-button
-          class="res-back"
-          link
-          :icon="ArrowLeft"
-          :disabled="!canGoUp"
-          title="返回上级目录"
-          @click="goUp"
-        />
-        <div class="res-crumb-path">
-          <template v-for="(crumb, position) in crumbs" :key="crumb.key">
-            <span v-if="position > 0" class="res-crumb-sep">/</span>
+      <div class="res-header">
+        <div class="res-header-top">
+          <div class="res-crumbs">
             <el-button
+              class="res-back"
               link
-              class="res-crumb"
-              :class="{ 'is-current': crumb.key === currentKey }"
-              :title="crumb.label"
-              @click="goCrumb(crumb)"
+              :icon="ArrowLeft"
+              :disabled="!canGoUp"
+              title="返回上级目录"
+              @click="goUp"
+            />
+            <div class="res-crumb-path">
+              <template v-for="(crumb, position) in crumbs" :key="crumb.key">
+                <span v-if="position > 0" class="res-crumb-sep">/</span>
+                <el-button
+                  link
+                  class="res-crumb"
+                  :class="{ 'is-current': crumb.key === currentKey }"
+                  :title="crumb.label"
+                  @click="goCrumb(crumb)"
+                >
+                  {{ crumb.label }}
+                </el-button>
+              </template>
+            </div>
+            <span v-if="view.kind === 'ws'" class="bf-pill bf-pill--brand res-context-pill">
+              可编辑工作区
+            </span>
+            <span
+              v-else-if="view.kind === 'source' && orderFidelity !== null"
+              class="bf-pill res-context-pill"
+              :class="orderFidelity === 'legacy' ? 'bf-pill--warn' : 'bf-pill--muted'"
             >
-              {{ crumb.label }}
+              {{ orderFidelity === 'legacy' ? '只读来源 · 原始顺序未知' : '只读来源 · 原始顺序' }}
+            </span>
+            <span v-else-if="view.kind === 'all'" class="bf-pill bf-pill--muted res-context-pill">
+              跨来源去重视图
+            </span>
+          </div>
+
+          <div class="res-primary-actions">
+            <el-button size="small" type="primary" :icon="Plus" @click="addRef?.open(currentFolder?.folderId ?? 0)">
+              添加书签
             </el-button>
-          </template>
+            <el-button size="small" :icon="Upload" @click="importRef?.open()">导入</el-button>
+            <el-button size="small" :icon="FolderAdd" @click="createFolder">新建文件夹</el-button>
+            <el-button
+              v-if="rowContext === 'source' && (sourceRevision !== null || orderFidelity === 'legacy')"
+              size="small"
+              :icon="CopyDocument"
+              :disabled="acting"
+              :title="sourceRevision !== null ? '保留目录、同名项、空目录和原始顺序' : '旧来源只能普通复制，不保留顺序'"
+              @click="copyCurrentSource"
+            >
+              {{ sourceRevision !== null ? '按结构复制当前目录' : '普通复制当前目录' }}
+            </el-button>
+            <el-dropdown trigger="click" @command="onExportCommand">
+              <el-button size="small" :icon="Download" :loading="exporting">
+                导出
+                <el-icon class="res-caret"><ArrowDown /></el-icon>
+              </el-button>
+              <template #dropdown>
+                <el-dropdown-menu>
+                  <el-dropdown-item command="workspace">整个工作区</el-dropdown-item>
+                  <el-dropdown-item command="folder" :disabled="view.kind !== 'ws' || !currentFolder">
+                    当前工作区目录
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="view.kind === 'source'" command="source">
+                    {{ view.folderId === null ? '当前来源' : '当前来源目录' }}
+                  </el-dropdown-item>
+                  <el-dropdown-item v-if="pickedItems.length" command="items" divided>
+                    所选工作区条目（{{ pickedItems.length }}）
+                  </el-dropdown-item>
+                  <el-dropdown-item
+                    v-if="pickedResources.length"
+                    command="resources"
+                    :divided="!pickedItems.length"
+                  >
+                    所选去重资源（{{ pickedResources.length }}）
+                  </el-dropdown-item>
+                </el-dropdown-menu>
+              </template>
+            </el-dropdown>
+          </div>
         </div>
-        <el-tag
-          v-if="view.kind === 'source' && orderFidelity !== null"
-          size="small"
-          :type="orderFidelity === 'legacy' ? 'warning' : 'info'"
-          effect="plain"
-          class="res-fidelity"
-        >
-          {{ orderFidelity === 'legacy' ? '原始顺序未知' : '原始顺序' }}
-        </el-tag>
+
+        <div class="res-toolbar">
+          <el-input
+            v-model="keyword"
+            size="small"
+            class="res-filter"
+            clearable
+            :prefix-icon="Search"
+            placeholder="筛选当前列表标题或地址…"
+            @input="onFilterInput"
+            @clear="onFilterClear"
+          />
+          <span class="res-toolbar-hint">
+            {{ view.kind === 'ws' ? '拖拽手柄可排序或移入左侧目录' : view.kind === 'source' ? '来源镜像只读，可复制或拖入工作区' : '点击标题在右侧查看详情' }}
+          </span>
+        </div>
       </div>
 
       <div v-if="noticeList.length" class="res-notices">
@@ -1748,7 +1767,7 @@ watch(
           @row-click="onRowClick"
           @row-dblclick="onRowDblclick"
         >
-          <el-table-column width="36" class-name="res-select-col">
+          <el-table-column width="40" class-name="res-select-col">
             <template #header>
               <el-checkbox
                 :model-value="allLoadedSelected"
@@ -1768,7 +1787,7 @@ watch(
               />
             </template>
           </el-table-column>
-          <el-table-column width="36">
+          <el-table-column width="30" class-name="res-handle-col">
             <template #default="{ row }: { row: Row }">
               <span
                 class="res-handle"
@@ -1781,7 +1800,7 @@ watch(
               </span>
             </template>
           </el-table-column>
-          <el-table-column label="标题" min-width="195">
+          <el-table-column label="标题" min-width="150">
             <template #default="{ row }: { row: Row }">
               <el-button
                 v-if="row.kind === 'folder'"
@@ -1800,7 +1819,7 @@ watch(
           </el-table-column>
           <el-table-column
             label="地址"
-            min-width="190"
+            min-width="140"
             class-name="res-address-col"
             label-class-name="res-address-col"
           >
@@ -1829,13 +1848,13 @@ watch(
           </el-table-column>
           <el-table-column
             label="添加时间"
-            width="148"
+            width="132"
             class-name="res-time"
             label-class-name="res-time-col"
           >
             <template #default="{ row }: { row: Row }">{{ formatTime(row.added_at) }}</template>
           </el-table-column>
-          <el-table-column label="操作" :width="rowContext === 'all' ? 132 : 154" fixed="right">
+          <el-table-column label="操作" :width="rowContext === 'all' ? 124 : 116" fixed="right">
             <template #default="{ row }: { row: Row }">
               <template v-if="row.context === 'source'">
                 <el-button
@@ -1891,6 +1910,39 @@ watch(
         </el-table>
       </div>
 
+      <!-- Floating contextual batch action bar -->
+      <div v-if="basketCount" class="res-basket" role="region" aria-label="批量操作">
+        <span class="res-basket-count">已选 {{ basketCount }} 项</span>
+        <el-button
+          size="small"
+          type="primary"
+          :disabled="!pickedResources.length || acting"
+          :title="rowContext === 'source' ? '只复制资源，不保留来源顺序' : ''"
+          @click="copyToWorkspace(pickedResources)"
+        >
+          {{ rowContext === 'source' ? '复制资源到…' : '复制到…' }}
+        </el-button>
+        <el-button
+          v-if="pickedItems.length"
+          size="small"
+          :disabled="acting"
+          @click="moveSelectionTo"
+        >
+          移动到…
+        </el-button>
+        <el-button
+          size="small"
+          :disabled="!removableCount || acting"
+          :title="removeHint"
+          @click="removeSelection"
+        >
+          移除
+        </el-button>
+        <el-button size="small" link class="res-basket-clear" :icon="Close" @click="basket.clear()">
+          清空
+        </el-button>
+      </div>
+
       <div v-if="isChildrenView" class="res-child-footer">
         <span class="res-child-total">已显示 {{ rows.length }} / 共 {{ total }} 项</span>
         <el-button v-if="canLoadMore" size="small" :loading="loading" @click="loadMore">加载更多</el-button>
@@ -1908,31 +1960,33 @@ watch(
       />
     </section>
 
+    <ResourceDrawer ref="drawerRef" inline />
+
     <ImportDialog ref="importRef" @imported="onImported" />
     <AddBookmarkDialog ref="addRef" @exists="openResource" />
     <FolderPicker ref="pickerRef" />
-    <ResourceDrawer ref="drawerRef" />
   </div>
 </template>
 
 <style scoped>
 .res-layout {
+  position: relative;
   display: flex;
   flex: 1 1 0;
-  gap: var(--space-3);
+  gap: 0;
   min-height: 0;
+  background: var(--bg);
 }
 
-/* left panel */
+/* left navigation rail */
 
 .res-side {
   flex: none;
-  width: 264px;
-  padding: var(--space-2);
+  width: 248px;
+  padding: var(--space-3) var(--space-2);
   overflow: auto;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
-  background: var(--bg-elev);
+  border-right: 1px solid var(--border);
+  background: var(--bg);
 }
 
 .res-tree {
@@ -1949,7 +2003,7 @@ watch(
 .res-tree :deep(.el-tree-node__content) {
   height: 30px;
   padding-right: var(--space-2);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
 
 .res-tree :deep(.el-tree-node__content:hover) {
@@ -1958,14 +2012,16 @@ watch(
 
 .res-tree :deep(.el-tree-node.is-current > .el-tree-node__content) {
   background: var(--selected);
+  font-weight: 500;
 }
 
 .tree-node {
   display: flex;
   flex: 1;
   align-items: center;
+  gap: var(--space-1);
   min-width: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-sm);
 }
 
 .tree-node.is-drop-target {
@@ -1988,22 +2044,40 @@ watch(
 
 .tree-source-icon {
   flex: none;
-  margin-right: var(--space-1);
   color: var(--text-3);
-  font-size: 15px;
+  font-size: 14px;
+}
+
+.tree-badge {
+  flex: none;
+  padding: 0 5px;
+  border-radius: var(--radius-xs);
+  font-size: 10px;
+  font-weight: 500;
+  line-height: 1.6;
+}
+
+.tree-badge--rw {
+  background: var(--tint-brand);
+  color: var(--brand);
+}
+
+.tree-badge--ro {
+  background: var(--bg-subtle);
+  color: var(--text-3);
 }
 
 .tree-count {
   flex: none;
-  margin-left: var(--space-1);
+  margin-left: auto;
   color: var(--text-3);
-  font-size: var(--text-12);
+  font-size: var(--text-11);
   font-variant-numeric: tabular-nums;
 }
 
 .tree-actions {
   flex: none;
-  margin-left: auto;
+  margin-left: var(--space-1);
   display: none;
 }
 
@@ -2012,67 +2086,75 @@ watch(
   display: inline-flex;
 }
 
+.kind-header {
+  margin-top: var(--space-2);
+}
+
 .kind-header .tree-label,
 .kind-placeholder .tree-label {
   color: var(--text-3);
-  font-size: var(--text-12);
+  font-size: var(--text-11);
+  font-weight: 600;
+  letter-spacing: 0.03em;
 }
 
-/* right panel */
+/* center list pane */
 
 .res-main {
+  position: relative;
   display: flex;
-  flex: 1;
+  flex: 1 1 0;
   flex-direction: column;
   min-width: 0;
-  padding: var(--space-3);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-lg);
   background: var(--bg-elev);
 }
 
-.res-toolbar {
+.res-header {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  gap: var(--space-2);
+  padding: var(--space-3) var(--space-5);
+  border-bottom: 1px solid var(--border);
+  background: var(--bg-elev);
+}
+
+.res-header-top {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.res-primary-actions {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-2);
-  margin-bottom: var(--space-2);
 }
 
-.res-toolbar :deep(.el-button + .el-button) {
+.res-primary-actions :deep(.el-button + .el-button) {
   margin-left: 0;
 }
 
-.res-sep {
-  width: 1px;
-  height: 18px;
-  margin: 0 2px;
-  background: var(--border);
-}
-
-.res-basket {
-  display: inline-flex;
+.res-toolbar {
+  display: flex;
   align-items: center;
-  gap: var(--space-1);
-  height: 26px;
-  padding: 0 var(--space-4);
-  border-radius: var(--radius-pill);
-  background: var(--tint-brand);
-  color: var(--brand-strong);
-  font-size: var(--text-12);
-  white-space: nowrap;
-}
-
-.res-basket :deep(.el-button) {
-  height: auto;
-  padding: 0;
-  color: var(--brand-strong);
-  font-size: var(--text-12);
+  gap: var(--space-3);
 }
 
 .res-filter {
-  width: 200px;
+  width: 260px;
+}
+
+.res-toolbar-hint {
   margin-left: auto;
+  color: var(--text-3);
+  font-size: var(--text-11);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .res-caret {
@@ -2083,11 +2165,10 @@ watch(
 
 .res-crumbs {
   display: flex;
-  flex: none;
+  flex: 1 1 auto;
   align-items: center;
   gap: var(--space-1);
   min-width: 0;
-  margin-bottom: var(--space-2);
 }
 
 .res-back {
@@ -2096,23 +2177,29 @@ watch(
 
 .res-crumb-path {
   display: flex;
-  flex: 1;
   align-items: center;
   min-width: 0;
   overflow: hidden;
 }
 
 .res-crumb {
+  min-width: 0;
   max-width: 220px;
   overflow: hidden;
-  color: var(--text-2);
-  font-size: var(--text-12);
+  color: var(--text-3);
+  font-size: var(--text-13);
+}
+
+.res-crumb :deep(> span) {
+  display: block;
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .res-crumb.is-current {
   color: var(--text);
+  font-size: var(--text-14);
   font-weight: 600;
 }
 
@@ -2123,8 +2210,9 @@ watch(
   font-size: var(--text-11);
 }
 
-.res-fidelity {
+.res-context-pill {
   flex: none;
+  margin-left: var(--space-2);
 }
 
 .res-notices {
@@ -2132,7 +2220,7 @@ watch(
   flex: none;
   flex-direction: column;
   gap: var(--space-1);
-  margin-bottom: var(--space-2);
+  padding: var(--space-2) var(--space-5) 0;
 }
 
 .res-notices :deep(.el-alert) {
@@ -2155,8 +2243,49 @@ watch(
   outline: none;
 }
 
+/* Fix checkbox & drag handle cell ellipsis truncation */
+.res-table-wrap :deep(.res-select-col .cell),
+.res-table-wrap :deep(.res-handle-col .cell) {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0 2px;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+/* Floating contextual batch action bar */
+.res-basket {
+  display: inline-flex;
+  flex: none;
+  align-self: center;
+  align-items: center;
+  margin: var(--space-2) 0;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3) var(--space-2) var(--space-4);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-pill);
+  background: var(--bg-elev);
+  box-shadow: var(--shadow-2);
+  white-space: nowrap;
+}
+
+.res-basket-count {
+  color: var(--text);
+  font-size: var(--text-12);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  padding-right: var(--space-1);
+}
+
+.res-basket-clear {
+  color: var(--text-3);
+}
+
 .res-pagination {
-  margin-top: var(--space-2);
+  flex: none;
+  padding: var(--space-2) var(--space-5);
+  border-top: 1px solid var(--border);
   justify-content: flex-end;
 }
 
@@ -2166,7 +2295,9 @@ watch(
   align-items: center;
   justify-content: flex-end;
   gap: var(--space-3);
-  margin-top: var(--space-2);
+  height: 36px;
+  padding: 0 var(--space-5);
+  border-top: 1px solid var(--border);
 }
 
 .res-child-total {
@@ -2181,7 +2312,7 @@ watch(
   display: inline-flex;
   color: var(--text-4);
   cursor: grab;
-  opacity: 0.35;
+  opacity: 0.28;
   transition: opacity var(--motion-fast) var(--ease);
 }
 
@@ -2201,6 +2332,8 @@ watch(
 }
 
 .res-title {
+  --el-button-text-color: var(--text);
+  --el-button-hover-text-color: var(--brand);
   max-width: 100%;
   justify-content: flex-start;
   color: var(--text);
@@ -2208,7 +2341,7 @@ watch(
 }
 
 .res-title:hover {
-  color: var(--brand-strong);
+  color: var(--brand);
 }
 
 .res-title :deep(span) {
@@ -2230,11 +2363,14 @@ watch(
 }
 
 .res-url {
-  color: var(--brand-strong);
+  color: var(--text-3);
+  font-family: var(--font-mono);
+  font-size: var(--text-12);
   text-decoration: none;
 }
 
 .res-url:hover {
+  color: var(--brand);
   text-decoration: underline;
 }
 
@@ -2242,9 +2378,14 @@ watch(
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  color: var(--text-2);
+  font-size: var(--text-12);
 }
 
 .res-table-wrap :deep(.res-time .cell) {
+  color: var(--text-3);
+  font-size: var(--text-12);
+  font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }
 
@@ -2276,13 +2417,13 @@ watch(
 .res-empty-art {
   margin-bottom: var(--space-2);
   color: var(--text-4);
-  font-size: 34px;
+  font-size: 32px;
 }
 
 .res-empty-title {
   color: var(--text-2);
   font-family: var(--font-serif);
-  font-size: var(--text-18);
+  font-size: var(--text-16);
   font-weight: 600;
 }
 
@@ -2294,13 +2435,23 @@ watch(
   margin-top: var(--space-3);
 }
 
+@media (max-width: 1100px) {
+  .res-side {
+    width: 216px;
+  }
+
+  .res-toolbar-hint {
+    display: none;
+  }
+}
+
 @media (max-width: 900px) {
   .res-crumb {
     max-width: 120px;
   }
 
   .res-filter {
-    width: 150px;
+    width: 160px;
   }
 
   /* The fixed action column would otherwise sit on top of the address and time cells. */

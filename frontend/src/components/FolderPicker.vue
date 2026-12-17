@@ -103,6 +103,7 @@ onBeforeUnmount(() => settle(null))
         v-else
         ref="treeRef"
         :data="options"
+        :props="{ label: 'name', children: 'children' }"
         node-key="id"
         highlight-current
         default-expand-all

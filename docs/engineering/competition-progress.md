@@ -69,3 +69,37 @@
 - **全量 Release 门禁**：`./scripts/quality.ps1 -Mode Release` **8 passed, 0 failed, 0 skipped**（71.40s）：Backend lock、Python 3.12.16、Ruff、全量 pytest（**627 passed**）、Critical regressions（**128 passed**）、TypeScript、Vite 临时构建（保留既有包体积警告）、Release smoke（ASGI 生命周期 + 生产静态资源 + 合成书签导入/工作区/导出/重导去重，1 passed）。
 - **其他已运行门禁**：`node --test frontend/tests/drawer.test.mjs`（7 passed）；`./scripts/quality.ps1 -Mode Risk`（exit=3，标记出 A–E 阶段的 R3 路径候选，其中阶段 A/B/C/D 的 R3 改动均已完成独立复审、缺陷修复与回归验证）。
 - **明确未执行项（按授权边界保留）**：未执行真实公网抓取、未调用真实外部/付费模型、未操作真实用户库或真实浏览器资料、未执行全新机器干净副本安装与手工浏览器演示录制、未执行 `git commit` 或 `git push`。
+
+## 2026-12-17 阶段 G · 视觉与交互验收
+
+### 范围与约束
+
+在 `main` 的 `2841c7a` 上复核已有的 8 个前端文件。按 R2 验收跨页面状态和快捷键，另修复共享目录选择器的名称映射。保留原有 Vue 3、Element Plus 和服务层。数据库结构、REST、MCP 签名、写入与撤销语义保持不变。默认 v3 仍有 5 个只读工具，独立 v4 有 9 个。
+
+### 界面与交互
+
+- `frontend/src/styles/tokens.css`、`styles/theme.css`、`App.vue` 统一浅色和深色主题、状态徽章与 44 px 顶栏。Ctrl+K 在资源页聚焦列表筛选，在其他页面聚焦检索。弹窗打开时保留其键盘焦点。
+- `views/WorkspaceView.vue` 展示四项指标、来源、历史和可复制的 MCP 配置。模式查询失败显示“模式未确认”，不推断客户端连接状态。展开 JSON 后指标和配置均可见。
+- `views/ResourcesView.vue` 区分工作区和只读镜像。批量栏保留独立空间，滚到末行仍可操作。Esc 依次处理弹窗或下拉菜单、内联详情、选择篮。顶栏提示不再拦截详情关闭按钮。
+- `components/FolderPicker.vue` 将树节点标签映射到 `name`，恢复“未整理”和自建目录名称。`components/ResourceDrawer.vue` 在资源页内联，检索页保留抽屉。长来源名可悬停查看。撤销、切换资源或复制后的迟到响应不会覆盖当前详情和未保存输入。读取期间发现版本变化只重读详情与目录，复制只提交一次。
+- `components/InsightsPanel.vue` 中文显示健康、监控与异常状态。离线摘录明确标注“非 AI 生成”。证据与当前快照绑定，改址后不沿用旧卡片和事件。已暂停、结果过期、空页面保留基线分别提示。
+- `views/SearchView.vue` 支持书签与缓存正文的关键词检索。正文使用纯文本分段高亮，最多 200 个字符、每页 100 条。从书签每页 200 条切换时按正文上限重查，避免 422。失败时清除旧结果。
+
+### 验收证据
+
+- `./scripts/quality.ps1 -Mode Risk -BaseRef origin/main` 返回 0。独立复核后用延迟响应复现首次加载和复制刷新期间的撤销问题，在 v3、v4 修复回归中确认数据一致、草稿保留、无重复提交。
+- `./scripts/quality.ps1 -Mode Release` 最终 **8 通过、0 失败、0 跳过**，耗时 106.01 秒。后端锁、Python 3.12.16、Ruff、627 项 pytest、128 项 Critical 专项、TypeScript、临时生产构建与 1 项 Release 冒烟全部通过。
+- `node --test frontend/tests/drawer.test.mjs` 7 项通过。在 `backend` 执行 `python -m pytest -s tests/ui_smoke.py` 1 项通过。覆盖选择导出、版本冲突、保存中编辑、合成浏览器重扫、重导取消和合法空替换的再次确认。
+- 另用临时 Playwright 脚本检查 1366×768、1440×900、1920×1080 的布局及明暗主题。1366×768 三栏宽度依次为 248、722、396 px。拖拽与撤销、末行可见性、弹窗快捷键、正文高亮、快照更新、暂停恢复、v3/v4 隔离通过，未捕获页面异常。补充脚本和截图位于临时目录，不计入仓库自动化门禁。
+- 经确认执行 `npm --prefix frontend run build`，更新本机忽略目录 `frontend/dist`。逐字节核对回环服务返回的 HTML、`index-BUJ0wbLW.js` 和 `index-D4YR8sHB.css` 与磁盘文件一致。Vite 仍提示主包超过 500 kB，未调整告警阈值。
+
+### 隔离演示
+
+使用临时启动器调用项目的 `create_app`，仅绑定 `127.0.0.1`。新建 v4 库、合成浏览器资料和专用 Chrome 窗口分别使用独立目录。通过现有导入入口读取合成 Chrome、Edge 和 HTML 三个来源，得到 24 条去重资源、7 条跨来源重复、3 个工作区目录和 10 个工作区条目。网页使用本地合成响应，按真实服务流程生成 9 份快照、6 张离线摘录卡片和 18 段可在原文核对的证据。
+
+1. 打开“技术阅读 · 离线演示.html”中的“SQLite 技术周刊”，查看首轮基线后的新增记录“用倒排索引找回读过的文章”。
+2. 点击“立即检查”读取下一版本。页面变化后可重新生成离线摘录，核对新版证据。样例版本有限，内容不变时不重复新增。
+3. 在“智能检索”切换到正文，搜索“倒排索引”。初始演示数据命中 2 份快照。
+4. 使用官方 MCP 客户端经本机 Streamable HTTP 列出 9 个工具，实测 `search_bookmarks`、`get_page_snapshot`、`get_knowledge_cards`、`search_page_content`、`list_monitor_updates`，未增加网页读取次数。
+
+上述样例和启动器只用于本次演示。未访问真实书签库、个人浏览器资料或公网网页，未调用真实模型。尚未执行干净机器安装验收、正式录屏和比赛提交。本轮未暂存、提交或推送。

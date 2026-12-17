@@ -50,6 +50,10 @@ html.dark {
   --el-fill-color-dark: var(--bg-muted);
   --el-fill-color-darker: var(--bg-muted);
 
+  --el-disabled-bg-color: var(--bg-subtle);
+  --el-disabled-text-color: var(--text-4);
+  --el-disabled-border-color: var(--border);
+
   --el-mask-color: var(--scrim);
   --el-mask-color-extra-light: transparent;
 
@@ -195,6 +199,18 @@ p {
 /* ---- Element Plus components --------------------------------------------- */
 
 .el-button {
+  --el-button-bg-color: var(--bg-elev);
+  --el-button-text-color: var(--text);
+  --el-button-border-color: var(--border);
+  --el-button-hover-bg-color: var(--bg-subtle);
+  --el-button-hover-border-color: var(--border-strong);
+  --el-button-hover-text-color: var(--text);
+  --el-button-active-bg-color: var(--bg-muted);
+  --el-button-active-border-color: var(--border-strong);
+  --el-button-active-text-color: var(--text);
+  --el-button-disabled-bg-color: var(--bg-subtle);
+  --el-button-disabled-border-color: var(--border);
+  --el-button-disabled-text-color: var(--text-4);
   font-weight: 500;
 }
 
@@ -204,6 +220,9 @@ p {
 
 .el-button.is-text,
 .el-button.is-link {
+  --el-button-bg-color: transparent;
+  --el-button-hover-bg-color: var(--hover);
+  --el-button-disabled-bg-color: transparent;
   font-weight: 400;
 }
 
@@ -214,7 +233,32 @@ p {
   --el-button-hover-border-color: var(--brand-strong);
   --el-button-active-bg-color: var(--brand-strong);
   --el-button-active-border-color: var(--brand-strong);
+  --el-button-disabled-bg-color: color-mix(in srgb, var(--brand) 45%, var(--bg-elev));
+  --el-button-disabled-border-color: transparent;
+  --el-button-disabled-text-color: rgba(255, 255, 255, 0.72);
   --el-button-text-color: #fff;
+  --el-button-hover-text-color: #fff;
+  --el-button-active-text-color: #fff;
+}
+
+.el-button--primary.is-link,
+.el-button--primary.is-text {
+  --el-button-bg-color: transparent;
+  --el-button-text-color: var(--brand);
+  --el-button-hover-text-color: var(--brand-strong);
+  --el-button-hover-bg-color: var(--tint-brand);
+  --el-button-disabled-bg-color: transparent;
+  --el-button-disabled-text-color: var(--text-4);
+}
+
+.el-button--danger.is-link,
+.el-button--danger.is-text {
+  --el-button-bg-color: transparent;
+  --el-button-text-color: var(--err);
+  --el-button-hover-text-color: var(--err);
+  --el-button-hover-bg-color: var(--err-bg);
+  --el-button-disabled-bg-color: transparent;
+  --el-button-disabled-text-color: var(--text-4);
 }
 
 .el-input__wrapper,
@@ -404,10 +448,81 @@ p {
   stroke: var(--brand);
 }
 
+.el-checkbox {
+  --el-checkbox-bg-color: var(--bg-elev);
+  --el-checkbox-input-border: 1px solid var(--border-strong);
+  --el-checkbox-disabled-input-fill: var(--bg-subtle);
+  --el-checkbox-disabled-border-color: var(--border);
+  --el-checkbox-checked-bg-color: var(--brand);
+  --el-checkbox-checked-input-border-color: var(--brand);
+}
+
+.el-checkbox__inner {
+  border-radius: var(--radius-xs);
+  background-color: var(--bg-elev);
+  border-color: var(--border-strong);
+}
+
+.el-checkbox__input.is-disabled .el-checkbox__inner {
+  background-color: var(--bg-subtle);
+  border-color: var(--border);
+}
+
 .el-checkbox__input.is-checked .el-checkbox__inner,
 .el-checkbox__input.is-indeterminate .el-checkbox__inner {
   background: var(--brand);
   border-color: var(--brand);
+}
+
+/* Reusable quiet status pills */
+.bf-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 1px 8px;
+  border-radius: var(--radius-pill);
+  font-size: var(--text-11);
+  font-weight: 500;
+  line-height: 1.6;
+  white-space: nowrap;
+}
+
+.bf-pill-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: none;
+  background: currentColor;
+}
+
+.bf-pill--ok {
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+
+.bf-pill--warn {
+  background: var(--warn-bg);
+  color: var(--warn);
+}
+
+.bf-pill--err {
+  background: var(--err-bg);
+  color: var(--err);
+}
+
+.bf-pill--info {
+  background: var(--info-bg);
+  color: var(--info);
+}
+
+.bf-pill--brand {
+  background: var(--tint-brand);
+  color: var(--brand);
+}
+
+.bf-pill--muted {
+  background: var(--bg-subtle);
+  color: var(--text-3);
 }
 
 .el-radio__input.is-checked .el-radio__inner {
