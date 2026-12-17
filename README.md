@@ -39,20 +39,25 @@ BookmarkFlow/
 │   ├── app/
 │   │   ├── api/            REST 薄入口（无 SQL）
 │   │   ├── mcp/            MCP 薄入口，只读工具
-│   │   ├── services/       服务层：所有 SQL 与业务规则
+│   │   ├── services/       服务层：所有 SQL 与业务规则（web/ 为网页洞察子模块）
 │   │   ├── main.py         应用工厂、请求防护、前端托管
 │   │   └── __main__.py     python -m app
-│   ├── tests/              合成数据测试
+│   ├── tests/              合成数据测试（含发布冒烟与 UI 冒烟）
 │   ├── pyproject.toml
 │   └── uv.lock
 ├── frontend/
-│   └── src/{api,components,composables,views,utils}
-├── scripts/{start.ps1,dev.ps1}
+│   ├── src/{api,components,composables,views,utils,styles}
+│   └── tests/              前端交互回归测试
+├── scripts/
+│   ├── start.ps1 / dev.ps1 一键启动与开发模式
+│   └── quality.ps1 / quality-risk.py   质量门禁与风险分级
+├── .github/workflows/quality.yml       CI（后端 + 前端）
+├── .env.example            环境变量示例（复制为 .env 或本机 .env.ps1）
 ├── docs/
 │   ├── BookmarkFlow产品需求与总体设计说明书.md   需求与设计总纲
-│   ├── 技术选型与开发排期.md
-│   ├── BookmarkFlow详细设计.md                 本阶段的实现契约
-│   └── plan-重构-阶段0-1.md                    执行计划与记录
+│   ├── BookmarkFlow详细设计.md                 实现契约
+│   ├── 用户手册.md / 演示脚本.md               使用与演示
+│   └── engineering/        竞赛进度、洞察契约、质量门禁与报告
 ```
 
 运行时数据默认在 `data/`：`bookmarkflow.db`（主库）、`backups/`（删除、重导和恢复前的自动备份）。旧 demo 的数据库已改名为 `bookmarkflow.demo.bak`，不再使用。
@@ -74,7 +79,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1
 ```
 
 默认地址 http://127.0.0.1:8000（`start.ps1` 支持 `-Port`、`-DataDir`、`-Rebuild`、`-NoBrowser`）。
-本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。
+本机依赖目录等设置写在仓库根目录的 `.env.ps1`（已 git 忽略），例如 `UV_PROJECT_ENVIRONMENT`、`UV_CACHE_DIR`。全部可用环境变量见 [.env.example](.env.example)。
 
 备份与恢复（**先停止服务并关闭打开该库的 SQLite 工具**）：用 `--restore` 时传入备份绝对路径，且恢复命令必须使用与启动时相同的数据目录。参见[用户手册的撤销、备份与恢复](docs/用户手册.md#六撤销备份与恢复)中的命令和回滚方式。
 

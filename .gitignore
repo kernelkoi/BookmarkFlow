@@ -10,6 +10,7 @@ dist/
 .venv/
 .env
 .env.*
+!.env.example
 *.db-wal
 *.db-shm
 .claude/settings.local.json
