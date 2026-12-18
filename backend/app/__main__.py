@@ -85,13 +85,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ApiError, DatabaseInUseError, OSError, sqlite3.DatabaseError) as exc:
         print(startup_failure(db, exc), file=sys.stderr)
         return 1
-    uvicorn.run(
-        "app.main:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        reload_dirs=[str(APP_DIR)],
-    )
+    if args.reload:
+        uvicorn.run(
+            "app.main:app",
+            host=args.host,
+            port=args.port,
+            reload=True,
+            reload_dirs=[str(APP_DIR)],
+        )
+    else:
+        log_cfg = (
+            None if (sys.stdout is None or sys.stderr is None) else uvicorn.config.LOGGING_CONFIG
+        )
+        uvicorn.run(app, host=args.host, port=args.port, log_config=log_cfg)
     return 0
 
 

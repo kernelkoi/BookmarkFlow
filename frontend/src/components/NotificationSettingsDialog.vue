@@ -101,7 +101,8 @@ async function saveRule(): Promise<void> {
 }
 
 async function addChannel(): Promise<void> {
-  if (!newChannel.name.trim() || savingChannel.value) {
+  if (savingChannel.value) return
+  if (!newChannel.name.trim()) {
     ElMessage.warning('请填写渠道名称')
     return
   }

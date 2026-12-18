@@ -30,6 +30,7 @@ const selectedId = ref<number | null>(null)
 const readFilter = ref<'all' | 'unread'>('all')
 const kindFilter = ref<string>('all')
 const settingsOpen = ref(false)
+const markingIds = new Set<number>()
 let loadSeq = 0
 
 const selectedItem = computed(
@@ -94,7 +95,8 @@ async function loadAll(): Promise<void> {
 
 async function selectNotification(item: NotificationView): Promise<void> {
   selectedId.value = item.id
-  if (!item.is_read) {
+  if (!item.is_read && !markingIds.has(item.id)) {
+    markingIds.add(item.id)
     try {
       const updated = await api.insights.markNotificationRead(item.id, true)
       const idx = items.value.findIndex((i) => i.id === item.id)
@@ -102,6 +104,8 @@ async function selectNotification(item: NotificationView): Promise<void> {
       unreadCount.value = Math.max(0, unreadCount.value - 1)
     } catch (err) {
       reportError(err)
+    } finally {
+      markingIds.delete(item.id)
     }
   }
 }

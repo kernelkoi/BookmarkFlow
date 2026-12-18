@@ -55,3 +55,10 @@
 - **显式安全 `v3 → v4` 迁移**：在 `backend/app/db.py`、`backup.py`、`__main__.py` 新增 `migrate_v3_to_v4()` 与 `--migrate-v3-to-v4` CLI 选项；在 `BEGIN IMMEDIATE` 锁下校验 v3 结构与外键完整性、创建独立固定备份 `bookmarkflow-YYYYmmdd-HHMMSS-v3.db`、事务内安装 v4 对象并验证完整 DDL；已通过 `test_explicit_v3_to_v4_migration_preserves_data_and_supports_rollback` 验证数据保留、幂等拒绝与原备份哈希不变回滚。
 - **Tauri 2 桌面端（`desktop/src-tauri/`）**：独立 Rust Crate 复用既有 Vue 前端（`frontend/dist`）与 Python 后端 Sidecar（保留 `/agent/mcp` 接入）；实现单实例（`tauri-plugin-single-instance`）、系统托盘（`TrayIconBuilder`）、关闭窗口最小化后台运行、可配置开机自启（`tauri-plugin-autostart`）、Windows 原生通知（`tauri-plugin-notification` + 10 秒低开销未读轮询去重）、后端进程守护与指数退避崩溃自动重启及退出清理。已通过 `scripts/build-desktop.ps1 -CheckOnly`（`vue-tsc` + `vite build` + `cargo check` 0 警告 0 错误）。
 - **打包脚本与前端桥接**：新增 `scripts/build-desktop.ps1`、`frontend/src/utils/desktop.ts` 与 `frontend/src/components/DesktopRuntimeCard.vue`（仅在 Tauri 桌面环境中显示，普通浏览器访问零额外依赖与布局变化）。
+
+## 7. 最终发布验收与 Windows 安装包构建证据
+
+- **全量 Release 门禁**（`./scripts/quality.ps1 -Mode Release`）：**8 passed, 0 failed, 0 skipped (53.54s)** — 覆盖 Backend lock、Python 3.12.16、Ruff、640 项 pytest、128 项 Critical 回归、TypeScript、Vite 生产构建及 Release 冒烟（真实 ASGI 生命周期 + 静态托管 + 合成书签导入/工作区/导出/重导去重）。
+- **临时 v4 回环实机联调**：独立临时目录启动 `python -m app`（`BOOKMARKFLOW_INSIGHTS_ENABLED=true`），确认 `schema_version=4`、`MonitorScheduler` 自动运行、`/monitors` 与 `/notifications` SPA 路由返回 200，验证后彻底清理临时目录与子进程。
+- **独立 Python Sidecar 打包与冒烟**：通过 `uv run --project backend --with pyinstaller` 生成单文件 `desktop/src-tauri/binaries/bookmarkflow-backend.exe`（21.6 MB，不污染 `pyproject.toml`/`uv.lock`），修复空 stdio 下 Uvicorn 日志配置问题后脱离 Python/uv 独立启动冒烟通过（`/api/health=ok`、`schema=4`、`scheduler_running=True`、Tauri CORS 预检 `204 No Content`）。
+- **独立 Windows NSIS 安装包**：通过 `scripts/build-desktop.ps1`（Tauri 2 Release + NSIS，内嵌前端静态产物与 `bookmarkflow-backend.exe`）构建出独立安装程序 `desktop/src-tauri/target/release/bundle/nsis/BookmarkFlow_0.2.0_x64-setup.exe`（**23.13 MiB**，已由 `.gitignore` 忽略，不入库）。

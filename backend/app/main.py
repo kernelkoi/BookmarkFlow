@@ -9,7 +9,7 @@ from typing import Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -112,9 +112,8 @@ class RequestGuardMiddleware:
             origin = headers.get("origin")
             if origin is not None and origin.lower() in DESKTOP_ORIGINS:
                 if scope["method"] == "OPTIONS":
-                    resp = JSONResponse(
+                    resp = Response(
                         status_code=204,
-                        content=None,
                         headers={
                             "Access-Control-Allow-Origin": origin,
                             "Access-Control-Allow-Methods": (

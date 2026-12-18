@@ -353,11 +353,11 @@ fn resolve_sidecar_command(port: u16) -> Result<Command, String> {
         }
     }
 
-    // 2. Development fallback: run backend via `uv run --project backend python -m app`.
+    // 2. Development fallback: run backend via `uv run --directory backend python -m app`.
     let mut cmd = Command::new("uv");
     cmd.args([
         "run",
-        "--project",
+        "--directory",
         "backend",
         "python",
         "-m",
