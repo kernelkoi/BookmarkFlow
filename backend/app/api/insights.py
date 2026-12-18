@@ -1,4 +1,4 @@
-"""REST routes for competition-mode insights (pages, health, cards, content search, monitors).
+"""REST routes for insights & monitor center (pages, health, cards, search, monitors, allowlist).
 
 Routes delegate exclusively to ``app.services.web.*``; no SQL lives here.
 """
@@ -11,16 +11,18 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_db, get_fetcher
-from app.db import Database
+from app.api.deps import get_db, get_fetcher, get_scheduler
+from app.db import INSIGHTS_SCHEMA_VERSION, Database
 from app.errors import ApiError
-from app.services.web import cards, content_search, monitors, pages
+from app.services.web import allowlist, cards, content_search, monitors, pages
 from app.services.web.fetcher import SafeFetcher
+from app.services.web.monitors import MonitorScheduler
 
 router = APIRouter(prefix="/insights", tags=["insights"])
 
 DbDep = Annotated[Database, Depends(get_db)]
 FetcherDep = Annotated[SafeFetcher, Depends(get_fetcher)]
+SchedulerDep = Annotated[object | None, Depends(get_scheduler)]
 
 
 class FetchRequest(BaseModel):
@@ -32,9 +34,34 @@ class GenerateCardRequest(BaseModel):
 
 
 class UpsertMonitorRequest(BaseModel):
-    resource_id: int = Field(..., ge=1)
+    resource_id: int | None = Field(default=None, ge=1)
+    url: str | None = Field(default=None, max_length=2048)
+    name: str = Field(default="", max_length=120)
+    mode: str = Field(default="links", max_length=32)
     keyword: str = Field(default="", max_length=200)
+    config: dict[str, Any] = Field(default_factory=dict)
     interval_seconds: int = Field(default=300, ge=60, le=86_400)
+    max_retries: int = Field(default=5, ge=0, le=20)
+    authorize_url: bool = False
+
+
+class UpdateMonitorRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    mode: str | None = Field(default=None, max_length=32)
+    keyword: str | None = Field(default=None, max_length=200)
+    config: dict[str, Any] | None = None
+    interval_seconds: int | None = Field(default=None, ge=60, le=86_400)
+    max_retries: int | None = Field(default=None, ge=0, le=20)
+
+
+class UpsertAllowlistRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+    label: str = Field(default="", max_length=120)
+    enabled: bool = True
+
+
+class ToggleAllowlistRequest(BaseModel):
+    enabled: bool
 
 
 @router.get("/status")
@@ -44,6 +71,34 @@ def insights_status(db: DbDep) -> dict[str, Any]:
         "enabled": bool(db.settings.insights_enabled),
         "schema_version": db.schema_version,
     }
+
+
+@router.get("/allowlist")
+def get_allowlist(db: DbDep) -> dict[str, Any]:
+    items = allowlist.list_allowlist(db)
+    return {"items": [asdict(item) for item in items]}
+
+
+@router.post("/allowlist")
+def add_allowlist(body: UpsertAllowlistRequest, db: DbDep) -> dict[str, Any]:
+    entry = allowlist.upsert_allowlist_url(
+        db, body.url, label=body.label, enabled=body.enabled
+    )
+    return {"entry": asdict(entry)}
+
+
+@router.patch("/allowlist/{entry_id}")
+def toggle_allowlist(
+    entry_id: int, body: ToggleAllowlistRequest, db: DbDep
+) -> dict[str, Any]:
+    entry = allowlist.set_allowlist_enabled(db, entry_id, enabled=body.enabled)
+    return {"entry": asdict(entry)}
+
+
+@router.delete("/allowlist/{entry_id}")
+def remove_allowlist(entry_id: int, db: DbDep) -> dict[str, Any]:
+    allowlist.delete_allowlist_entry(db, entry_id)
+    return {"ok": True}
 
 
 @router.get("/resources/{resource_id}/page")
@@ -105,6 +160,23 @@ def search_content(
     return asdict(result)
 
 
+@router.get("/monitors/scheduler")
+def get_scheduler_status(db: DbDep, scheduler: SchedulerDep) -> dict[str, Any]:
+    if db.schema_version != INSIGHTS_SCHEMA_VERSION:
+        raise ApiError(409, "insights_disabled", "当前未启用隔离竞赛模式（第 4 版库）")
+    if isinstance(scheduler, MonitorScheduler):
+        return asdict(scheduler.status())
+    return {
+        "running": False,
+        "poll_interval_seconds": db.settings.monitor_poll_interval_seconds,
+        "started_at": None,
+        "last_tick_at": None,
+        "tick_count": 0,
+        "error_count": 0,
+        "last_error": None,
+    }
+
+
 @router.get("/monitors")
 def get_monitors(
     db: DbDep,
@@ -117,13 +189,59 @@ def get_monitors(
 
 @router.post("/monitors")
 def upsert_monitor(body: UpsertMonitorRequest, db: DbDep) -> dict[str, Any]:
-    task = monitors.upsert_monitor_task(
+    if body.resource_id is None and not (body.url and body.url.strip()):
+        raise ApiError(400, "missing_target", "必须指定已有资源 ID 或目标公开 HTTPS 网址")
+    if body.resource_id is not None:
+        task = monitors.upsert_monitor_task(
+            db,
+            body.resource_id,
+            name=body.name,
+            mode=body.mode,
+            keyword=body.keyword,
+            config=body.config,
+            interval_seconds=body.interval_seconds,
+            max_retries=body.max_retries,
+        )
+        if body.authorize_url:
+            allowlist.upsert_allowlist_url(
+                db, task.url, label=task.name or task.resource_title, enabled=True
+            )
+        return {"task": asdict(task)}
+
+    assert body.url is not None
+    task = monitors.create_monitor_for_url(
         db,
-        body.resource_id,
+        body.url,
+        name=body.name,
+        mode=body.mode,
         keyword=body.keyword,
+        config=body.config,
         interval_seconds=body.interval_seconds,
+        max_retries=body.max_retries,
+        authorize_url=body.authorize_url,
     )
     return {"task": asdict(task)}
+
+
+@router.patch("/monitors/{task_id}")
+def patch_monitor(task_id: int, body: UpdateMonitorRequest, db: DbDep) -> dict[str, Any]:
+    task = monitors.update_monitor_task(
+        db,
+        task_id,
+        name=body.name,
+        mode=body.mode,
+        keyword=body.keyword,
+        config=body.config,
+        interval_seconds=body.interval_seconds,
+        max_retries=body.max_retries,
+    )
+    return {"task": asdict(task)}
+
+
+@router.delete("/monitors/{task_id}")
+def delete_monitor(task_id: int, db: DbDep) -> dict[str, Any]:
+    monitors.delete_monitor_task(db, task_id)
+    return {"ok": True}
 
 
 @router.get("/monitors/events")

@@ -22,7 +22,9 @@ from app.db import Database
 from app.errors import ApiError
 from app.mcp.server import build_mcp_server
 from app.services.backup import database_lock
+from app.services.web.allowlist import active_db_allowlist
 from app.services.web.fetcher import SafeFetcher
+from app.services.web.monitors import MonitorScheduler
 from app.settings import REPO_ROOT, Settings, load_settings
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
@@ -247,6 +249,7 @@ def create_app(
     db = Database(settings.data_dir / "bookmarkflow.db", settings)
     fetcher = SafeFetcher(
         allowed_urls=settings.allowed_fetch_urls,
+        extra_allowlist_provider=lambda: active_db_allowlist(db),
         timeout_seconds=settings.fetch_timeout_seconds,
         max_concurrency=settings.fetch_max_concurrency,
     )
@@ -254,11 +257,24 @@ def create_app(
     mcp_app = mcp.streamable_http_app()
 
     @asynccontextmanager
-    async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        scheduler: MonitorScheduler | None = None
         with database_lock(db.path):
             db.init_schema()
-            async with mcp.session_manager.run():
-                yield
+            if settings.insights_enabled and settings.monitor_scheduler_enabled:
+                scheduler = MonitorScheduler(
+                    db,
+                    lambda: cast(SafeFetcher, app_instance.state.fetcher),
+                    poll_interval_seconds=settings.monitor_poll_interval_seconds,
+                )
+                app_instance.state.monitor_scheduler = scheduler
+                scheduler.start()
+            try:
+                async with mcp.session_manager.run():
+                    yield
+            finally:
+                if scheduler is not None:
+                    scheduler.stop()
 
     application = FastAPI(
         title="BookmarkFlow API",
@@ -277,6 +293,7 @@ def create_app(
     application.state.db = db
     application.state.settings = settings
     application.state.fetcher = fetcher
+    application.state.monitor_scheduler = None
     application.state.mcp = mcp
     application.add_middleware(RequestGuardMiddleware, settings=settings)
 

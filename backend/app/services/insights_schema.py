@@ -40,18 +40,35 @@ INSIGHTS_STATEMENTS = (
         captured_at INTEGER NOT NULL,
         UNIQUE(target_id, digest)
     )""",
+    """CREATE TABLE fetch_allowlist (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        url_norm TEXT NOT NULL UNIQUE,
+        label TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        created_at INTEGER NOT NULL
+    )""",
     """CREATE TABLE monitor_tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         target_id INTEGER NOT NULL UNIQUE REFERENCES page_targets(id),
+        name TEXT NOT NULL DEFAULT '',
+        mode TEXT NOT NULL DEFAULT 'links'
+            CHECK(mode IN (
+                'availability','links','keyword','page_text','selector','json_api','rss'
+            )),
         keyword TEXT NOT NULL,
+        config_json TEXT NOT NULL DEFAULT '{}',
         interval_seconds INTEGER NOT NULL CHECK(interval_seconds >= 60),
         paused INTEGER NOT NULL DEFAULT 0 CHECK(paused IN (0,1)),
         generation INTEGER NOT NULL DEFAULT 0,
         next_run INTEGER NOT NULL,
         baseline_id INTEGER REFERENCES page_snapshots(id),
+        baseline_state TEXT NOT NULL DEFAULT '',
         failures INTEGER NOT NULL DEFAULT 0,
+        max_retries INTEGER NOT NULL DEFAULT 5 CHECK(max_retries >= 0),
         last_error TEXT,
-        last_run INTEGER
+        last_run INTEGER,
+        created_at INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL DEFAULT 0
     )""",
     "CREATE INDEX monitor_due ON monitor_tasks(paused,next_run)",
     """CREATE TABLE monitor_runs (
@@ -60,17 +77,25 @@ INSIGHTS_STATEMENTS = (
         checked_at INTEGER NOT NULL,
         snapshot_id INTEGER REFERENCES page_snapshots(id),
         error TEXT,
-        added INTEGER NOT NULL
+        added INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL DEFAULT 0,
+        http_status INTEGER,
+        summary TEXT NOT NULL DEFAULT ''
     )""",
     "CREATE INDEX monitor_history ON monitor_runs(task_id,id)",
     """CREATE TABLE monitor_events (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id INTEGER NOT NULL REFERENCES monitor_tasks(id),
-        snapshot_id INTEGER NOT NULL REFERENCES page_snapshots(id),
+        snapshot_id INTEGER REFERENCES page_snapshots(id),
         created_at INTEGER NOT NULL,
         title TEXT NOT NULL,
         url TEXT NOT NULL,
-        UNIQUE(task_id,url)
+        event_key TEXT NOT NULL DEFAULT '',
+        kind TEXT NOT NULL DEFAULT 'new_link',
+        summary TEXT NOT NULL DEFAULT '',
+        before_text TEXT NOT NULL DEFAULT '',
+        after_text TEXT NOT NULL DEFAULT '',
+        UNIQUE(task_id,event_key)
     )""",
     """CREATE TABLE knowledge_cards (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -93,3 +118,4 @@ def reset_permissions(conn: sqlite3.Connection) -> None:
     """A restored archive cannot authorize publication or scheduled network IO."""
     conn.execute("UPDATE monitor_tasks SET paused=1,generation=generation+1")
     conn.execute("UPDATE page_targets SET shared=0,request_seq=request_seq+1")
+    conn.execute("UPDATE fetch_allowlist SET enabled=0")
