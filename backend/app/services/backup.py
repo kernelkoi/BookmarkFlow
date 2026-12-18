@@ -17,7 +17,7 @@ NAME_TIME_FORMAT = "%Y%m%d-%H%M%S"
 ISO_TIME_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 _BACKUP_NAME_RE = re.compile(r"bookmarkflow-(\d{8}-\d{6})-([A-Za-z0-9_-]+)\.db\Z")
-_FIXED_NAME_RE = re.compile(r"bookmarkflow-(\d{8}-\d{6})-v2\.db\Z")
+_FIXED_NAME_RE = re.compile(r"bookmarkflow-(\d{8}-\d{6})-v[23]\.db\Z")
 _UNSAFE_TAG_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 
@@ -83,10 +83,10 @@ def create_backup(db_path: Path, backups_dir: Path, tag: str, keep: int = 20) ->
     return target
 
 
-def create_fixed_backup(db_path: Path, fixed_dir: Path) -> Path:
+def create_fixed_backup(db_path: Path, fixed_dir: Path, *, tag: str = "v2") -> Path:
     """Copy the whole database, WAL included, into a pinned migration backup.
 
-    The file is named ``bookmarkflow-YYYYmmdd-HHMMSS-v2.db`` (UTC) in ``fixed_dir``, which
+    The file is named ``bookmarkflow-YYYYmmdd-HHMMSS-<tag>.db`` (UTC) in ``fixed_dir``, which
     callers keep outside the rotating ``backups_dir``. The target is created with
     ``O_CREAT|O_EXCL``, so two callers can never share a name; a taken name moves on to the
     next second. The copy is integrity-checked, and a failed copy deletes only the file this
@@ -95,7 +95,7 @@ def create_fixed_backup(db_path: Path, fixed_dir: Path) -> Path:
     if not db_path.is_file():
         raise FileNotFoundError(f"数据库文件不存在：{db_path}")
     fixed_dir.mkdir(parents=True, exist_ok=True)
-    target = _reserve_fixed_target(fixed_dir)
+    target = _reserve_fixed_target(fixed_dir, tag=tag)
     try:
         with (
             closing(sqlite3.connect(db_path)) as source,
@@ -115,7 +115,7 @@ def create_fixed_backup(db_path: Path, fixed_dir: Path) -> Path:
     return target
 
 
-def _reserve_fixed_target(fixed_dir: Path) -> Path:
+def _reserve_fixed_target(fixed_dir: Path, *, tag: str = "v2") -> Path:
     """Start after the newest pinned backup, then let the filesystem arbitrate collisions."""
     start = _utcnow().replace(microsecond=0)
     latest = max((_fixed_stamp_of(name) for name in _names(fixed_dir)), default="")
@@ -123,7 +123,7 @@ def _reserve_fixed_target(fixed_dir: Path) -> Path:
         latest_time = datetime.strptime(latest, NAME_TIME_FORMAT).replace(tzinfo=UTC)
         if latest_time >= start:
             start = latest_time + timedelta(seconds=1)
-    return _reserve_backup_path(fixed_dir, start, "v2")
+    return _reserve_backup_path(fixed_dir, start, tag)
 
 
 def _reserve_rotating_target(backups_dir: Path, tag: str) -> Path:

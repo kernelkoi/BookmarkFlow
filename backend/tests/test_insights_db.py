@@ -280,3 +280,50 @@ def test_url_change_and_delete_atomically_revoke_and_undo_does_not_reattach(tmp_
         assert target["request_seq"] == 4
         assert task["paused"] == 1
         assert task["generation"] == 3
+
+
+def test_explicit_v3_to_v4_migration_preserves_data_and_supports_rollback(tmp_path: Path) -> None:
+    data_dir = tmp_path / "upgrade"
+    v3_db = _make_v3_db(data_dir)
+    now = "2026-12-18T00:00:00Z"
+    with v3_db.transaction() as conn:
+        res_id = int(
+            conn.execute(
+                "INSERT INTO resources (url, url_norm, title, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?)",
+                ("https://example.com/keep", "https://example.com/keep", "Keep Me", now, now),
+            ).lastrowid
+        )
+        conn.execute(
+            "INSERT INTO ws_items (folder_id, resource_id, added_at, position) VALUES (0, ?, ?, 0)",
+            (res_id, now),
+        )
+
+    backup = v3_db.migrate_v3_to_v4()
+    assert backup.is_file()
+    assert backup.name.endswith("-v3.db")
+    backup_hash = _sha256(backup)
+
+    # Upgraded database opens cleanly in v4 mode and preserves existing bookmarks.
+    v4_db = Database(
+        data_dir / "bookmarkflow.db", Settings(data_dir=data_dir, insights_enabled=True)
+    )
+    v4_db.init_schema()
+    with v4_db.read_snapshot() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == INSIGHTS_SCHEMA_VERSION
+        title = conn.execute("SELECT title FROM resources WHERE id = ?", (res_id,)).fetchone()[0]
+        assert title == "Keep Me"
+
+    # Re-running migration on v4 fails with already_migrated.
+    with pytest.raises(ApiError) as exc_dup:
+        v4_db.migrate_v3_to_v4()
+    assert exc_dup.value.code == "already_migrated"
+
+    # Rollback to v3 using the pinned backup restores v3 cleanly and leaves backup untouched.
+    restore_backup(v3_db.path, v3_db.backups_dir, backup, expected_version=SCHEMA_VERSION)
+    assert _sha256(backup) == backup_hash
+    v3_db.init_schema()
+    with v3_db.read_snapshot() as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        title = conn.execute("SELECT title FROM resources WHERE id = ?", (res_id,)).fetchone()[0]
+        assert title == "Keep Me"
