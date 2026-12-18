@@ -611,3 +611,67 @@ export interface UpdateMonitorIn {
   interval_seconds?: number
   max_retries?: number
 }
+
+export interface NotificationView {
+  id: number
+  task_id: number | null
+  event_id: number | null
+  dedup_key: string
+  kind: string
+  severity: 'info' | 'warning' | 'critical'
+  title: string
+  body: string
+  url: string
+  before_text: string
+  after_text: string
+  task_name: string
+  is_read: boolean
+  read_at: number | null
+  created_at: number
+}
+
+export interface NotificationPage {
+  items: NotificationView[]
+  total: number
+  unread_count: number
+  limit: number
+  offset: number
+}
+
+export interface NotificationRuleView {
+  task_id: number
+  enabled: boolean
+  kinds: string[]
+  keyword_filter: string
+  quiet_start_hour: number | null
+  quiet_end_hour: number | null
+  updated_at: number
+}
+
+export interface NotificationChannelView {
+  id: number
+  channel_type: 'in_app' | 'windows_toast' | 'webhook' | 'feishu'
+  name: string
+  enabled: boolean
+  config_masked: Record<string, unknown>
+  implemented: boolean
+  created_at: number
+  updated_at: number
+}
+
+export interface UpsertNotificationRuleIn {
+  task_id?: number
+  enabled: boolean
+  kinds: string[]
+  keyword_filter: string
+  quiet_start_hour: number | null
+  quiet_end_hour: number | null
+}
+
+export interface UpsertNotificationChannelIn {
+  channel_id?: number
+  channel_type: 'in_app' | 'windows_toast' | 'webhook' | 'feishu'
+  name: string
+  enabled: boolean
+  config?: Record<string, unknown>
+}

@@ -35,6 +35,10 @@ import type {
   MoveNodeIn,
   MoveNodeOut,
   MoveResult,
+  NotificationChannelView,
+  NotificationPage,
+  NotificationRuleView,
+  NotificationView,
   Page,
   PageStatusView,
   RemoveIn,
@@ -53,6 +57,8 @@ import type {
   UpdateFolderIn,
   UpdateMonitorIn,
   UpdateResourceIn,
+  UpsertNotificationChannelIn,
+  UpsertNotificationRuleIn,
   WsFolder,
   WsFolderNode,
   WsItemRow,
@@ -277,5 +283,61 @@ export const api = {
         .then((r) => r.data.entry),
     deleteAllowlist: (entryId: number): Promise<{ ok: boolean }> =>
       http.delete<{ ok: boolean }>(`/api/insights/allowlist/${entryId}`).then((r) => r.data),
+    listNotifications: (params?: {
+      unread_only?: boolean
+      task_id?: number
+      kind?: string
+      limit?: number
+      offset?: number
+    }): Promise<NotificationPage> =>
+      http.get<NotificationPage>('/api/insights/notifications', { params }).then((r) => r.data),
+    unreadNotificationCount: (): Promise<number> =>
+      http
+        .get<{ unread_count: number }>('/api/insights/notifications/unread-count')
+        .then((r) => r.data.unread_count),
+    markNotificationRead: (notificationId: number, isRead = true): Promise<NotificationView> =>
+      http
+        .patch<{ notification: NotificationView }>(`/api/insights/notifications/${notificationId}`, {
+          is_read: isRead,
+        })
+        .then((r) => r.data.notification),
+    markAllNotificationsRead: (taskId?: number): Promise<number> =>
+      http
+        .post<{ updated: number }>('/api/insights/notifications/read-all', {
+          task_id: taskId ?? null,
+        })
+        .then((r) => r.data.updated),
+    deleteNotification: (notificationId: number): Promise<{ ok: boolean }> =>
+      http
+        .delete<{ ok: boolean }>(`/api/insights/notifications/${notificationId}`)
+        .then((r) => r.data),
+    clearReadNotifications: (): Promise<number> =>
+      http
+        .post<{ deleted: number }>('/api/insights/notifications/clear-read')
+        .then((r) => r.data.deleted),
+    getNotificationRule: (taskId = 0): Promise<NotificationRuleView> =>
+      http
+        .get<{ rule: NotificationRuleView }>('/api/insights/notifications/rules', {
+          params: { task_id: taskId },
+        })
+        .then((r) => r.data.rule),
+    saveNotificationRule: (body: UpsertNotificationRuleIn): Promise<NotificationRuleView> =>
+      http
+        .put<{ rule: NotificationRuleView }>('/api/insights/notifications/rules', body)
+        .then((r) => r.data.rule),
+    listNotificationChannels: (): Promise<NotificationChannelView[]> =>
+      http
+        .get<{ items: NotificationChannelView[] }>('/api/insights/notifications/channels')
+        .then((r) => r.data.items),
+    saveNotificationChannel: (
+      body: UpsertNotificationChannelIn,
+    ): Promise<NotificationChannelView> =>
+      http
+        .post<{ channel: NotificationChannelView }>('/api/insights/notifications/channels', body)
+        .then((r) => r.data.channel),
+    deleteNotificationChannel: (channelId: number): Promise<{ ok: boolean }> =>
+      http
+        .delete<{ ok: boolean }>(`/api/insights/notifications/channels/${channelId}`)
+        .then((r) => r.data),
   },
 }

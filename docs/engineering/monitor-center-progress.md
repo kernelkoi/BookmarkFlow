@@ -43,3 +43,9 @@
 - **Medium #5（状态回退事件 `A→B→A→B` 被唯一键静默丢弃）**：在 `page_text`/`keyword`/`selector`/`json_api` 的 `event_key` 中加入时间戳。
 - **Medium #6（`max_retries` 未生效及前置校验缺失）**：在 `create_monitor_for_url` 写入前校验 `max_retries`，连续失败达到上限时自动暂停任务并记录日志。
 - **Medium #7 & Low #10（前端 `loadAll` 轮询竞态与 v3 初始闪烁）**：为 `loadAll` 增加单调 `listSeq` 防竞态守卫，并使用 `v-else-if="insightsEnabled === true"` 消除初始闪烁。
+
+## 5. 第三阶段：统一通知系统（阶段 3）
+
+- **数据层与安全边界**：在 v4 `insights_schema.py` 新增 `notifications`、`notification_rules`、`notification_channels` 表；`notifications.dedup_key` 唯一约束保证重复通知严格去重；`reset_permissions` 在备份恢复时自动禁用全部外部通知渠道（`channel_type <> 'in_app'`）。
+- **服务与渠道扩展接口**：在 `backend/app/services/web/notifications.py` 实现应用内通知生成、自定义规则评估（全局/单任务开关、事件类型、关键词过滤、跨午夜免打扰时段）、`NotificationChannel` 协议与 `NotificationDispatcher` 注册表（预留 `windows_toast`、`webhook`、`feishu` 适配接口，外部渠道分发严格在 SQLite 事务提交后执行且单渠道异常隔离，接口返回对凭据/URL 自动打码）。
+- **前端消息中心**：新增 `/notifications`「消息中心」页面（`NotificationsView.vue`）、通知规则与渠道扩展弹窗（`NotificationSettingsDialog.vue`）及顶栏未读计数角标（仅 v4 模式请求，零 `v-html`）。
