@@ -26,6 +26,11 @@ from app.services.web.extractors import (
     parse_css_selector_list,
 )
 from app.services.web.fetcher import FetchError, FetchResult, SafeFetcher
+from app.services.web.notifications import (
+    DEFAULT_DISPATCHER,
+    NotificationView,
+    create_notifications_in_tx,
+)
 from app.services.web.pages import fetch_resource_page
 
 logger = logging.getLogger(__name__)
@@ -791,6 +796,22 @@ def run_monitor_task(
     in a short write transaction, supports all 7 deterministic monitor modes, prevents duplicate
     events, preserves baselines on empty results, and applies exponential backoff on failures.
     """
+    outcome, created_notifications = _run_monitor_task_core(
+        db, task_id, fetcher, manual=manual, now_fn=now_fn
+    )
+    if created_notifications:
+        DEFAULT_DISPATCHER.dispatch_external(db, created_notifications)
+    return outcome
+
+
+def _run_monitor_task_core(
+    db: Database,
+    task_id: int,
+    fetcher: SafeFetcher,
+    *,
+    manual: bool = False,
+    now_fn: Callable[[], int] | None = None,
+) -> tuple[MonitorRunOutcome, list[NotificationView]]:
     _require_v4(db)
     clock = now_fn or (lambda: int(time.time()))
     started_mono = time.monotonic()
@@ -804,14 +825,17 @@ def run_monitor_task(
         if task.paused:
             if manual:
                 raise ApiError(409, "monitor_paused", "监控任务已暂停，请先恢复后再检查")
-            return MonitorRunOutcome(
-                task=task,
-                added_events=(),
-                baseline_initialized=False,
-                empty_preserved_baseline=False,
-                stale_discarded=False,
-                skipped_paused=True,
-                error=None,
+            return (
+                MonitorRunOutcome(
+                    task=task,
+                    added_events=(),
+                    baseline_initialized=False,
+                    empty_preserved_baseline=False,
+                    stale_discarded=False,
+                    skipped_paused=True,
+                    error=None,
+                ),
+                [],
             )
         claimed_generation = task.generation + 1
         conn.execute(
@@ -915,14 +939,17 @@ def run_monitor_task(
             or current.target_id != target_id
             or (fetch_outcome is not None and fetch_outcome.stale_discarded)
         ):
-            return MonitorRunOutcome(
-                task=current,
-                added_events=(),
-                baseline_initialized=False,
-                empty_preserved_baseline=False,
-                stale_discarded=True,
-                skipped_paused=False,
-                error="stale_result_discarded",
+            return (
+                MonitorRunOutcome(
+                    task=current,
+                    added_events=(),
+                    baseline_initialized=False,
+                    empty_preserved_baseline=False,
+                    stale_discarded=True,
+                    skipped_paused=False,
+                    error="stale_result_discarded",
+                ),
+                [],
             )
 
         task_display_name = current.name or current.resource_title or current.url
@@ -1045,15 +1072,29 @@ def run_monitor_task(
                     run_summary,
                 ),
             )
+            notifs = (
+                create_notifications_in_tx(
+                    conn,
+                    task_id=task_id,
+                    task_name=task_display_name,
+                    events=added_events,
+                    created_at=finish_now,
+                )
+                if added_events
+                else []
+            )
             updated = _load_active_task(conn, task_id)
-            return MonitorRunOutcome(
-                task=updated,
-                added_events=tuple(added_events),
-                baseline_initialized=baseline_initialized,
-                empty_preserved_baseline=False,
-                stale_discarded=False,
-                skipped_paused=False,
-                error=err_code,
+            return (
+                MonitorRunOutcome(
+                    task=updated,
+                    added_events=tuple(added_events),
+                    baseline_initialized=baseline_initialized,
+                    empty_preserved_baseline=False,
+                    stale_discarded=False,
+                    skipped_paused=False,
+                    error=err_code,
+                ),
+                notifs,
             )
 
         # Standard failure handling for non-availability modes.
@@ -1118,14 +1159,17 @@ def run_monitor_task(
                 ),
             )
             updated = _load_active_task(conn, task_id)
-            return MonitorRunOutcome(
-                task=updated,
-                added_events=(),
-                baseline_initialized=False,
-                empty_preserved_baseline=False,
-                stale_discarded=False,
-                skipped_paused=False,
-                error=error_code,
+            return (
+                MonitorRunOutcome(
+                    task=updated,
+                    added_events=(),
+                    baseline_initialized=False,
+                    empty_preserved_baseline=False,
+                    stale_discarded=False,
+                    skipped_paused=False,
+                    error=error_code,
+                ),
+                [],
             )
 
         # Success paths by mode.
@@ -1393,15 +1437,29 @@ def run_monitor_task(
                 run_summary,
             ),
         )
+        notifs = (
+            create_notifications_in_tx(
+                conn,
+                task_id=task_id,
+                task_name=task_display_name,
+                events=added_events,
+                created_at=finish_now,
+            )
+            if added_events
+            else []
+        )
         updated = _load_active_task(conn, task_id)
-        return MonitorRunOutcome(
-            task=updated,
-            added_events=tuple(added_events),
-            baseline_initialized=baseline_initialized,
-            empty_preserved_baseline=empty_preserved_baseline,
-            stale_discarded=False,
-            skipped_paused=False,
-            error=None,
+        return (
+            MonitorRunOutcome(
+                task=updated,
+                added_events=tuple(added_events),
+                baseline_initialized=baseline_initialized,
+                empty_preserved_baseline=empty_preserved_baseline,
+                stale_discarded=False,
+                skipped_paused=False,
+                error=None,
+            ),
+            notifs,
         )
 
 

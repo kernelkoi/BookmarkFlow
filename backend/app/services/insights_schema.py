@@ -108,6 +108,45 @@ INSIGHTS_STATEMENTS = (
         created_at INTEGER NOT NULL,
         UNIQUE(snapshot_id,method,version)
     )""",
+    """CREATE TABLE notifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER REFERENCES monitor_tasks(id) ON DELETE SET NULL,
+        event_id INTEGER REFERENCES monitor_events(id) ON DELETE SET NULL,
+        dedup_key TEXT NOT NULL UNIQUE,
+        kind TEXT NOT NULL DEFAULT 'monitor_change',
+        severity TEXT NOT NULL DEFAULT 'info' CHECK(severity IN ('info','warning','critical')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL DEFAULT '',
+        url TEXT NOT NULL DEFAULT '',
+        before_text TEXT NOT NULL DEFAULT '',
+        after_text TEXT NOT NULL DEFAULT '',
+        task_name TEXT NOT NULL DEFAULT '',
+        is_read INTEGER NOT NULL DEFAULT 0 CHECK(is_read IN (0,1)),
+        read_at INTEGER,
+        created_at INTEGER NOT NULL
+    )""",
+    "CREATE INDEX notifications_unread ON notifications(is_read,id)",
+    """CREATE TABLE notification_rules (
+        task_id INTEGER PRIMARY KEY,
+        enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)),
+        kinds_json TEXT NOT NULL DEFAULT '[]',
+        keyword_filter TEXT NOT NULL DEFAULT '',
+        quiet_start_hour INTEGER
+            CHECK(quiet_start_hour IS NULL OR (quiet_start_hour >= 0 AND quiet_start_hour <= 23)),
+        quiet_end_hour INTEGER
+            CHECK(quiet_end_hour IS NULL OR (quiet_end_hour >= 0 AND quiet_end_hour <= 23)),
+        updated_at INTEGER NOT NULL DEFAULT 0
+    )""",
+    """CREATE TABLE notification_channels (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_type TEXT NOT NULL
+            CHECK(channel_type IN ('in_app','windows_toast','webhook','feishu')),
+        name TEXT NOT NULL,
+        enabled INTEGER NOT NULL DEFAULT 0 CHECK(enabled IN (0,1)),
+        config_json TEXT NOT NULL DEFAULT '{}',
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+    )""",
     f"CREATE TRIGGER revoke_delete BEFORE DELETE ON resources BEGIN {_REVOKE} END",
     f"""CREATE TRIGGER revoke_change BEFORE UPDATE OF url ON resources
         WHEN NEW.url <> OLD.url BEGIN {_REVOKE} END""",
@@ -119,3 +158,4 @@ def reset_permissions(conn: sqlite3.Connection) -> None:
     conn.execute("UPDATE monitor_tasks SET paused=1,generation=generation+1")
     conn.execute("UPDATE page_targets SET shared=0,request_seq=request_seq+1")
     conn.execute("UPDATE fetch_allowlist SET enabled=0")
+    conn.execute("UPDATE notification_channels SET enabled=0 WHERE channel_type <> 'in_app'")
