@@ -49,3 +49,9 @@
 - **数据层与安全边界**：在 v4 `insights_schema.py` 新增 `notifications`、`notification_rules`、`notification_channels` 表；`notifications.dedup_key` 唯一约束保证重复通知严格去重；`reset_permissions` 在备份恢复时自动禁用全部外部通知渠道（`channel_type <> 'in_app'`）。
 - **服务与渠道扩展接口**：在 `backend/app/services/web/notifications.py` 实现应用内通知生成、自定义规则评估（全局/单任务开关、事件类型、关键词过滤、跨午夜免打扰时段）、`NotificationChannel` 协议与 `NotificationDispatcher` 注册表（预留 `windows_toast`、`webhook`、`feishu` 适配接口，外部渠道分发严格在 SQLite 事务提交后执行且单渠道异常隔离，接口返回对凭据/URL 自动打码）。
 - **前端消息中心**：新增 `/notifications`「消息中心」页面（`NotificationsView.vue`）、通知规则与渠道扩展弹窗（`NotificationSettingsDialog.vue`）及顶栏未读计数角标（仅 v4 模式请求，零 `v-html`）。
+
+## 6. 第四阶段：桌面产品化与安全升级（阶段 4）
+
+- **显式安全 `v3 → v4` 迁移**：在 `backend/app/db.py`、`backup.py`、`__main__.py` 新增 `migrate_v3_to_v4()` 与 `--migrate-v3-to-v4` CLI 选项；在 `BEGIN IMMEDIATE` 锁下校验 v3 结构与外键完整性、创建独立固定备份 `bookmarkflow-YYYYmmdd-HHMMSS-v3.db`、事务内安装 v4 对象并验证完整 DDL；已通过 `test_explicit_v3_to_v4_migration_preserves_data_and_supports_rollback` 验证数据保留、幂等拒绝与原备份哈希不变回滚。
+- **Tauri 2 桌面端（`desktop/src-tauri/`）**：独立 Rust Crate 复用既有 Vue 前端（`frontend/dist`）与 Python 后端 Sidecar（保留 `/agent/mcp` 接入）；实现单实例（`tauri-plugin-single-instance`）、系统托盘（`TrayIconBuilder`）、关闭窗口最小化后台运行、可配置开机自启（`tauri-plugin-autostart`）、Windows 原生通知（`tauri-plugin-notification` + 10 秒低开销未读轮询去重）、后端进程守护与指数退避崩溃自动重启及退出清理。已通过 `scripts/build-desktop.ps1 -CheckOnly`（`vue-tsc` + `vite build` + `cargo check` 0 警告 0 错误）。
+- **打包脚本与前端桥接**：新增 `scripts/build-desktop.ps1`、`frontend/src/utils/desktop.ts` 与 `frontend/src/components/DesktopRuntimeCard.vue`（仅在 Tauri 桌面环境中显示，普通浏览器访问零额外依赖与布局变化）。

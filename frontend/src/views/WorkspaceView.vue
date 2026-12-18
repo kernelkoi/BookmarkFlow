@@ -7,6 +7,7 @@ import type { AuditEntry, SourceInfo, StatsOut } from '../api/types'
 import { useHistory } from '../composables/history'
 import { useBasket } from '../composables/basket'
 import ImportDialog from '../components/ImportDialog.vue'
+import DesktopRuntimeCard from '../components/DesktopRuntimeCard.vue'
 import { formatReport, formatTime } from '../utils/format'
 import { importWithConfirmation } from '../utils/importConfirmation'
 import { copyText, reportError } from '../utils/ui'
@@ -316,6 +317,8 @@ watch(revision, () => {
           </div>
           <pre v-if="showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
         </section>
+
+        <DesktopRuntimeCard />
       </div>
     </div>
 
