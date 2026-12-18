@@ -24,6 +24,7 @@ from app.services.web.content import (
 )
 
 MAX_SELECTOR_CHARS = 200
+MAX_SELECTOR_STEPS = 16
 MAX_JSON_PATH_CHARS = 200
 MAX_DIFF_EXCERPT_CHARS = 2000
 
@@ -49,6 +50,7 @@ _SELECTOR_PART_RE = re.compile(
 )
 _JSON_SEGMENT_RE = re.compile(r"""^([A-Za-z0-9_$-]+)?((?:\[\d+\])*)$""")
 _XML_FORBIDDEN_RE = re.compile(rb"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
+_XML_FORBIDDEN_TEXT_RE = re.compile(r"<!\s*(?:DOCTYPE|ENTITY)\b", re.IGNORECASE)
 
 _VOID_TAGS = frozenset(
     {
@@ -195,6 +197,10 @@ def parse_css_selector_list(selector: str) -> tuple[tuple[_SelectorStep, ...], .
             pending_combinator = "descendant"
         if not steps or pending_combinator == "child":
             raise ContentError("selector_invalid", f"无效的 CSS 选择器：{text}")
+        if len(steps) > MAX_SELECTOR_STEPS:
+            raise ContentError(
+                "selector_invalid", f"CSS 选择器层级不能超过 {MAX_SELECTOR_STEPS} 级"
+            )
         chains.append(tuple(steps))
     return tuple(chains)
 
@@ -220,25 +226,31 @@ def _matches_chain(stack: list[_ElementNode], chain: tuple[_SelectorStep, ...]) 
     if not _matches_simple(stack[-1], chain[-1].simple):
         return False
 
+    memo: dict[tuple[int, int], bool] = {}
+
     def _match_prefix(stack_idx: int, step_idx: int) -> bool:
         if step_idx == 0:
             return True
+        key = (stack_idx, step_idx)
+        cached = memo.get(key)
+        if cached is not None:
+            return cached
         combinator = chain[step_idx].combinator
         prev_simple = chain[step_idx - 1].simple
+        result = False
         if combinator == "child":
             parent_idx = stack_idx - 1
-            if parent_idx < 0:
-                return False
-            return _matches_simple(stack[parent_idx], prev_simple) and _match_prefix(
-                parent_idx, step_idx - 1
-            )
-        # descendant
-        for anc_idx in range(stack_idx - 1, -1, -1):
-            if _matches_simple(stack[anc_idx], prev_simple) and _match_prefix(
-                anc_idx, step_idx - 1
-            ):
-                return True
-        return False
+            if parent_idx >= 0 and _matches_simple(stack[parent_idx], prev_simple):
+                result = _match_prefix(parent_idx, step_idx - 1)
+        else:
+            for anc_idx in range(stack_idx - 1, -1, -1):
+                if _matches_simple(stack[anc_idx], prev_simple) and _match_prefix(
+                    anc_idx, step_idx - 1
+                ):
+                    result = True
+                    break
+        memo[key] = result
+        return result
 
     return _match_prefix(len(stack) - 1, len(chain) - 1)
 
@@ -381,11 +393,32 @@ def extract_json_value(raw_bytes: bytes, content_type: str, json_path: str = "")
     )
     try:
         parsed = json.loads(text)
+    except RecursionError as exc:
+        raise ContentError("content_too_large", "JSON 嵌套深度超过安全上限") from exc
     except ValueError as exc:
         raise ContentError("invalid_json", "响应不是合法的 JSON 格式") from exc
+
+    # Iteratively bound JSON nesting depth before path traversal or serialization.
+    json_stack: list[tuple[Any, int]] = [(parsed, 1)]
+    while json_stack:
+        item, depth = json_stack.pop()
+        if depth > MAX_NESTING_DEPTH:
+            raise ContentError("content_too_large", "JSON 嵌套深度超过安全上限")
+        if isinstance(item, dict):
+            for v in item.values():
+                if isinstance(v, (dict, list)):
+                    json_stack.append((v, depth + 1))
+        elif isinstance(item, list):
+            for v in item:
+                if isinstance(v, (dict, list)):
+                    json_stack.append((v, depth + 1))
+
     target = _resolve_json_path(parsed, json_path)
     if isinstance(target, (dict, list)):
-        canonical = json.dumps(target, ensure_ascii=False, sort_keys=True, indent=2)
+        try:
+            canonical = json.dumps(target, ensure_ascii=False, sort_keys=True, indent=2)
+        except RecursionError as exc:
+            raise ContentError("content_too_large", "JSON 嵌套深度超过安全上限") from exc
     elif target is None:
         canonical = "null"
     elif isinstance(target, bool):
@@ -446,10 +479,25 @@ def extract_rss_entries(raw_bytes: bytes, content_type: str, base_url: str) -> l
             }
         ),
     )
+    if _XML_FORBIDDEN_TEXT_RE.search(xml_text):
+        raise ContentError("unsafe_xml", "RSS/XML 包含禁止的 DOCTYPE 或实体声明")
     try:
         root = ET.fromstring(xml_text)
+    except RecursionError as exc:
+        raise ContentError("content_too_large", "RSS/XML 嵌套深度超过安全上限") from exc
     except ET.ParseError as exc:
         raise ContentError("invalid_xml", "响应不是合法的 RSS/Atom XML") from exc
+
+    # Bound element count and nesting depth iteratively to prevent CPU/memory abuse.
+    stack: list[tuple[ET.Element, int]] = [(root, 1)]
+    elem_count = 0
+    while stack:
+        elem, depth = stack.pop()
+        elem_count += 1
+        if elem_count > MAX_MARKUP_EVENTS or depth > MAX_NESTING_DEPTH:
+            raise ContentError("content_too_large", "RSS/XML 元素数量或嵌套深度超过安全上限")
+        for child in elem:
+            stack.append((child, depth + 1))
 
     entries: list[RssEntry] = []
     seen_keys: set[str] = set()

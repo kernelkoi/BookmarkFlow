@@ -68,6 +68,7 @@ const editingTask = ref<MonitorTaskView | null>(null)
 const allowlistOpen = ref(false)
 
 let pollTimer: number | null = null
+let listSeq = 0
 let detailSeq = 0
 
 function displayName(task: MonitorTaskView): string {
@@ -143,9 +144,11 @@ const summaryStats = computed(() => {
 })
 
 async function loadAll(silent = false): Promise<void> {
+  const seq = ++listSeq
   if (!silent) loading.value = true
   try {
     const st = await api.insights.status()
+    if (seq !== listSeq) return
     insightsEnabled.value = st.enabled
     if (!st.enabled) {
       tasks.value = []
@@ -156,6 +159,7 @@ async function loadAll(silent = false): Promise<void> {
       api.insights.listMonitors(),
       api.insights.schedulerStatus(),
     ])
+    if (seq !== listSeq) return
     tasks.value = monList
     scheduler.value = sched
 
@@ -171,9 +175,9 @@ async function loadAll(silent = false): Promise<void> {
       taskRuns.value = []
     }
   } catch (err) {
-    if (!silent) reportError(err)
+    if (seq === listSeq && !silent) reportError(err)
   } finally {
-    if (!silent) loading.value = false
+    if (seq === listSeq && !silent) loading.value = false
   }
 }
 
@@ -304,7 +308,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
     </div>
 
     <!-- Main Monitor Center workbench -->
-    <template v-else>
+    <template v-else-if="insightsEnabled === true">
       <header class="mc-bar">
         <div class="mc-bar-left">
           <h1 class="mc-title">网站监控</h1>

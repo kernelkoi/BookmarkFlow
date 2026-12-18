@@ -465,9 +465,128 @@ def test_extractors_security_bounds() -> None:
         )
     assert exc_xml.value.code == "unsafe_xml"
 
+    # Non-ASCII encoding (UTF-16) must not bypass DOCTYPE/ENTITY rejection.
+    utf16_xxe = "<!DOCTYPE foo [<!ENTITY xxe 'boom'>]><rss/>".encode("utf-16")
+    with pytest.raises(ContentError) as exc_utf16:
+        extract_rss_entries(
+            utf16_xxe,
+            "application/xml; charset=utf-16",
+            "https://example.com/feed.xml",
+        )
+    assert exc_utf16.value.code == "unsafe_xml"
+
+    # Deeply nested JSON must fail cleanly with content_too_large, never RecursionError.
+    deep_json = (b"[" * 1500) + b"1" + (b"]" * 1500)
+    with pytest.raises(ContentError) as exc_json:
+        extract_json_value(deep_json, "application/json", "")
+    assert exc_json.value.code == "content_too_large"
+
+    # Deeply nested XML must fail cleanly with content_too_large.
+    deep_xml = (b"<a>" * 300) + b"x" + (b"</a>" * 300)
+    with pytest.raises(ContentError) as exc_deep_xml:
+        extract_rss_entries(deep_xml, "application/xml", "https://example.com/feed.xml")
+    assert exc_deep_xml.value.code == "content_too_large"
+
     with pytest.raises(ContentError) as exc_sel:
         extract_selector_text(b"<p>hi</p>", "text/html", "div >> span")
     assert exc_sel.value.code == "selector_invalid"
 
+    # Selector chain length > 16 must be rejected; 15-step descendant on deep DOM must be fast.
+    too_long_sel = " ".join(["div"] * 17)
+    with pytest.raises(ContentError) as exc_long:
+        extract_selector_text(b"<div>ok</div>", "text/html", too_long_sel)
+    assert exc_long.value.code == "selector_invalid"
+
+    deep_html = (b"<div>" * 120) + b"<span>target</span>" + (b"</div>" * 120)
+    sel_15 = " ".join(["div"] * 14 + ["span"])
+    t0 = time.monotonic()
+    matched, _ = extract_selector_text(deep_html, "text/html", sel_15)
+    assert matched == "target"
+    assert (time.monotonic() - t0) < 1.0
+
     val, _ = extract_json_value(b'{"items":[{"id":42}]}', "application/json", "items[0].id")
     assert val == "42"
+
+
+def test_r3_regressions_304_expected_status_reversion_and_max_retries(tmp_path: Path) -> None:
+    db = _make_v4_db(tmp_path)
+    clock = [1_700_000_000]
+
+    # 1. Unexpected HTTP 304 in json_api mode must record graceful error, not crash.
+    u304 = "https://example.com/api/v304"
+    t304 = create_monitor_for_url(
+        db, u304, name="API 304", mode="json_api", authorize_url=True, now_fn=lambda: clock[0]
+    )
+    f304 = _make_fetcher(u304, [RawResponse(304, {}, b"")], db=db)
+    out304 = run_monitor_task(db, t304.id, f304, manual=True, now_fn=lambda: clock[0])
+    assert out304.error == "unexpected_not_modified"
+
+    # 2. Availability mode with expected_status=204 treats HTTP 204 as up.
+    u204 = "https://example.com/ping"
+    t204 = create_monitor_for_url(
+        db,
+        u204,
+        name="Ping 204",
+        mode="availability",
+        config={"expected_status": 204},
+        authorize_url=True,
+        now_fn=lambda: clock[0],
+    )
+    f204 = _make_fetcher(u204, [RawResponse(204, {}, b"")], db=db)
+    out204 = run_monitor_task(db, t204.id, f204, manual=True, now_fn=lambda: clock[0])
+    assert out204.error is None
+    assert out204.baseline_initialized is True
+
+    # 3. State reversion (1.0 -> 2.0 -> 1.0 -> 2.0) emits an event on every real change.
+    urev = "https://example.com/api/ver"
+    trev = create_monitor_for_url(
+        db,
+        urev,
+        name="Ver",
+        mode="json_api",
+        config={"json_path": "v"},
+        authorize_url=True,
+        now_fn=lambda: clock[0],
+    )
+    frev = _make_fetcher(
+        urev,
+        [
+            RawResponse(200, {"Content-Type": "application/json"}, b'{"v":"1.0"}'),
+            RawResponse(200, {"Content-Type": "application/json"}, b'{"v":"2.0"}'),
+            RawResponse(200, {"Content-Type": "application/json"}, b'{"v":"1.0"}'),
+            RawResponse(200, {"Content-Type": "application/json"}, b'{"v":"2.0"}'),
+        ],
+        db=db,
+    )
+    run_monitor_task(db, trev.id, frev, manual=True, now_fn=lambda: clock[0])
+    clock[0] += 60
+    r_a = run_monitor_task(db, trev.id, frev, manual=True, now_fn=lambda: clock[0])
+    clock[0] += 60
+    r_b = run_monitor_task(db, trev.id, frev, manual=True, now_fn=lambda: clock[0])
+    clock[0] += 60
+    r_c = run_monitor_task(db, trev.id, frev, manual=True, now_fn=lambda: clock[0])
+    assert len(r_a.added_events) == 1
+    assert len(r_b.added_events) == 1
+    assert len(r_c.added_events) == 1
+
+    # 4. max_retries=2 auto-pauses task on 2nd consecutive failure.
+    ufail = "https://example.com/api/fail"
+    tfail = create_monitor_for_url(
+        db,
+        ufail,
+        name="FailCap",
+        mode="json_api",
+        max_retries=2,
+        authorize_url=True,
+        now_fn=lambda: clock[0],
+    )
+    ffail = _make_fetcher(
+        ufail,
+        [RawResponse(500, {}, b"err"), RawResponse(500, {}, b"err")],
+        db=db,
+    )
+    f1 = run_monitor_task(db, tfail.id, ffail, manual=True, now_fn=lambda: clock[0])
+    assert f1.task is not None and f1.task.paused is False and f1.task.failures == 1
+    clock[0] += 300
+    f2 = run_monitor_task(db, tfail.id, ffail, manual=True, now_fn=lambda: clock[0])
+    assert f2.task is not None and f2.task.paused is True and f2.task.failures == 2

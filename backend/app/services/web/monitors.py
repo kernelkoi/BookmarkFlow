@@ -426,7 +426,7 @@ def create_monitor_for_url(
             "invalid_url",
             "目标网址必须是标准 443 端口、无凭据与查询参数的公开 HTTPS 地址",
         )
-    # Validate mode/config before mutating resources or allowlist.
+    # Validate mode/config/interval/retries before mutating resources or allowlist.
     _validate_mode_and_config(mode, keyword, config)
     if interval_seconds < MIN_INTERVAL_SECONDS or interval_seconds > MAX_INTERVAL_SECONDS:
         raise ApiError(
@@ -434,6 +434,8 @@ def create_monitor_for_url(
             "invalid_interval",
             f"监控间隔必须在 {MIN_INTERVAL_SECONDS} 到 {MAX_INTERVAL_SECONDS} 秒之间",
         )
+    if max_retries < 0 or max_retries > 20:
+        raise ApiError(400, "invalid_max_retries", "最大重试次数必须在 0 到 20 之间")
 
     with db.transaction() as conn:
         resource, _created = get_or_create_resource(conn, normalized, name.strip())
@@ -855,24 +857,30 @@ def run_monitor_task(
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
             fetcher, url, accept="text/html", manual=manual
         )
-        if raw_result is not None and not raw_result.not_modified:
-            try:
-                extracted_text, extracted_digest = extract_selector_text(
-                    raw_result.body, raw_result.content_type, str(config.get("selector", ""))
-                )
-            except ContentError as exc:
-                parse_error_code = exc.code
+        if raw_result is not None:
+            if raw_result.not_modified:
+                parse_error_code = "unexpected_not_modified"
+            else:
+                try:
+                    extracted_text, extracted_digest = extract_selector_text(
+                        raw_result.body, raw_result.content_type, str(config.get("selector", ""))
+                    )
+                except ContentError as exc:
+                    parse_error_code = exc.code
     elif mode == "json_api":
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
             fetcher, url, accept="application/json, text/plain", manual=manual
         )
-        if raw_result is not None and not raw_result.not_modified:
-            try:
-                extracted_text, extracted_digest = extract_json_value(
-                    raw_result.body, raw_result.content_type, str(config.get("json_path", ""))
-                )
-            except ContentError as exc:
-                parse_error_code = exc.code
+        if raw_result is not None:
+            if raw_result.not_modified:
+                parse_error_code = "unexpected_not_modified"
+            else:
+                try:
+                    extracted_text, extracted_digest = extract_json_value(
+                        raw_result.body, raw_result.content_type, str(config.get("json_path", ""))
+                    )
+                except ContentError as exc:
+                    parse_error_code = exc.code
     elif mode == "rss":
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
             fetcher,
@@ -880,11 +888,16 @@ def run_monitor_task(
             accept="application/rss+xml, application/atom+xml, application/xml, text/xml",
             manual=manual,
         )
-        if raw_result is not None and not raw_result.not_modified:
-            try:
-                rss_entries = extract_rss_entries(raw_result.body, raw_result.content_type, url)
-            except ContentError as exc:
-                parse_error_code = exc.code
+        if raw_result is not None:
+            if raw_result.not_modified:
+                parse_error_code = "unexpected_not_modified"
+            else:
+                try:
+                    rss_entries = extract_rss_entries(
+                        raw_result.body, raw_result.content_type, url
+                    )
+                except ContentError as exc:
+                    parse_error_code = exc.code
 
     finish_now = int(clock())
     duration_ms = max(0, int((time.monotonic() - started_mono) * 1000))
@@ -939,13 +952,20 @@ def run_monitor_task(
                 retry_after = None
             else:
                 assert raw_fetch_error is not None
-                is_up = False
-                state_code = (
-                    f"down:{raw_fetch_error.code}:{raw_fetch_error.status_code or 0}"
-                )
-                state_label = f"不可用（{raw_fetch_error.message}）"
-                err_code = raw_fetch_error.code
-                retry_after = raw_fetch_error.retry_after
+                if raw_fetch_error.status_code == expected_status:
+                    is_up = True
+                    state_code = f"up:{raw_fetch_error.status_code}"
+                    state_label = f"正常（HTTP {raw_fetch_error.status_code}）"
+                    err_code = None
+                    retry_after = None
+                else:
+                    is_up = False
+                    state_code = (
+                        f"down:{raw_fetch_error.code}:{raw_fetch_error.status_code or 0}"
+                    )
+                    state_label = f"不可用（{raw_fetch_error.message}）"
+                    err_code = raw_fetch_error.code
+                    retry_after = raw_fetch_error.retry_after
 
             prev_state = str(baseline_state.get("state", ""))
             prev_label = str(baseline_state.get("label", ""))
@@ -1057,14 +1077,30 @@ def run_monitor_task(
             next_run = finish_now + backoff
             if retry_at is not None and retry_at > next_run:
                 next_run = retry_at
-            conn.execute(
-                """
-                UPDATE monitor_tasks
-                SET failures = ?, last_error = ?, last_run = ?, next_run = ?
-                WHERE id = ?
-                """,
-                (new_failures, error_code, finish_now, next_run, task_id),
-            )
+            should_pause = current.max_retries > 0 and new_failures >= current.max_retries
+            if should_pause:
+                conn.execute(
+                    """
+                    UPDATE monitor_tasks
+                    SET failures = ?, last_error = ?, last_run = ?, next_run = ?,
+                        paused = 1, generation = generation + 1
+                    WHERE id = ?
+                    """,
+                    (new_failures, error_code, finish_now, next_run, task_id),
+                )
+                fail_summary = (
+                    f"检查失败（第 {new_failures} 次，已达重试上限并自动暂停）：{error_code}"
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE monitor_tasks
+                    SET failures = ?, last_error = ?, last_run = ?, next_run = ?
+                    WHERE id = ?
+                    """,
+                    (new_failures, error_code, finish_now, next_run, task_id),
+                )
+                fail_summary = f"检查失败（第 {new_failures} 次）：{error_code}"
             conn.execute(
                 """
                 INSERT INTO monitor_runs
@@ -1078,7 +1114,7 @@ def run_monitor_task(
                     error_code,
                     duration_ms,
                     http_status,
-                    f"检查失败（第 {new_failures} 次）：{error_code}",
+                    fail_summary,
                 ),
             )
             updated = _load_active_task(conn, task_id)
@@ -1168,7 +1204,7 @@ def run_monitor_task(
                         created_at=finish_now,
                         title=f"{snap.title or task_display_name} · 正文内容更新",
                         url=current.url,
-                        event_key=f"page_text:{snap.digest}",
+                        event_key=f"page_text:{finish_now}:{snap.digest}",
                         kind="text_changed",
                         summary=diff_summary,
                         before_text=before_ex,
@@ -1212,7 +1248,7 @@ def run_monitor_task(
                         created_at=finish_now,
                         title=f"关键词「{current.keyword}」命中更新",
                         url=current.url,
-                        event_key=f"keyword:{hit_digest}",
+                        event_key=f"keyword:{finish_now}:{hit_digest}",
                         kind="keyword_match",
                         summary=f"命中 {len(hits)} 处（{diff_summary}）",
                         before_text=before_ex,
@@ -1265,7 +1301,7 @@ def run_monitor_task(
                         created_at=finish_now,
                         title=label,
                         url=current.url,
-                        event_key=f"{mode}:{extracted_digest}",
+                        event_key=f"{mode}:{finish_now}:{extracted_digest}",
                         kind="selector_changed" if mode == "selector" else "json_changed",
                         summary=diff_summary,
                         before_text=old_text[:2000] if mode == "json_api" else before_ex,
@@ -1413,12 +1449,16 @@ def run_due_monitors(
             ).fetchall()
         outcomes: list[MonitorRunOutcome] = []
         for row in rows:
+            due_task_id = int(row["id"])
             try:
                 outcome = run_monitor_task(
-                    db, int(row["id"]), fetcher, manual=False, now_fn=clock
+                    db, due_task_id, fetcher, manual=False, now_fn=clock
                 )
                 outcomes.append(outcome)
             except ApiError:
+                continue
+            except Exception:
+                logger.exception("Unexpected error running due monitor task %s", due_task_id)
                 continue
         return outcomes
     finally:

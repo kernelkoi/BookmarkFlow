@@ -4,6 +4,11 @@
 
 ## [Unreleased]
 
+### Added
+- 监控基础设施（第一阶段）：将 `MonitorScheduler` 接入 FastAPI 应用生命周期（自动启动/优雅停止/异常恢复/重启补跑）；新增数据库持久化授权抓取白名单（`fetch_allowlist` 表与 REST CRUD，`SafeFetcher` 动态合并，备份恢复时自动禁用）；完善监控任务新建（支持已有书签或直接输入新网址）、编辑、删除、暂停、恢复、立即检查与失败重试上限控制。
+- 独立网站监控中心（第二阶段）：新增前端 `/monitors`「网站监控」页面（暖纸浅色/深色主题、后台调度状态、搜索/筛选/排序、新建/编辑任务弹窗、授权网站白名单管理弹窗、变化详情前后对比 Diff 视图与历史运行日志）；新增 7 种确定性监控模式（可用性/HTTP状态、新增链接、关键词、全页正文、CSS 选择器区域、JSON API 字段、RSS/Atom 更新）。
+- 工程文档与回归测试：新增 `backend/tests/test_monitor_center.py` 与 `docs/engineering/monitor-center-progress.md`。
+
 ## [2026-12-17]
 
 ### Added
