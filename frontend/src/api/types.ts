@@ -500,29 +500,66 @@ export interface ContentSearchResult {
   hits: ContentSearchHit[]
 }
 
+export type MonitorMode =
+  | 'availability'
+  | 'links'
+  | 'keyword'
+  | 'page_text'
+  | 'selector'
+  | 'json_api'
+  | 'rss'
+
 export interface MonitorTaskView {
   id: number
   target_id: number
   resource_id: number
   url: string
+  name: string
+  resource_title: string
+  mode: MonitorMode
   keyword: string
+  config: Record<string, unknown>
   interval_seconds: number
   paused: boolean
   generation: number
   next_run: number
   baseline_id: number | null
   failures: number
+  max_retries: number
   last_error: string | null
   last_run: number | null
+  created_at: number
+  updated_at: number
+  event_count: number
+  http_status: number | null
 }
 
 export interface MonitorEventView {
   id: number
   task_id: number
-  snapshot_id: number
+  snapshot_id: number | null
   created_at: number
   title: string
   url: string
+  event_key: string
+  kind: string
+  summary: string
+  before_text: string
+  after_text: string
+  task_name: string
+  task_mode: MonitorMode
+}
+
+export interface MonitorRunView {
+  id: number
+  task_id: number
+  checked_at: number
+  snapshot_id: number | null
+  error: string | null
+  added: number
+  duration_ms: number
+  http_status: number | null
+  summary: string
 }
 
 export interface MonitorRunOutcome {
@@ -533,4 +570,44 @@ export interface MonitorRunOutcome {
   stale_discarded: boolean
   skipped_paused: boolean
   error: string | null
+}
+
+export interface SchedulerStatusView {
+  running: boolean
+  poll_interval_seconds: number
+  started_at: number | null
+  last_tick_at: number | null
+  tick_count: number
+  error_count: number
+  last_error: string | null
+}
+
+export interface AllowlistEntryView {
+  id: number | null
+  url: string
+  label: string
+  enabled: boolean
+  source: 'database' | 'env'
+  created_at: number | null
+}
+
+export interface CreateMonitorIn {
+  resource_id?: number
+  url?: string
+  name?: string
+  mode?: MonitorMode
+  keyword?: string
+  config?: Record<string, unknown>
+  interval_seconds?: number
+  max_retries?: number
+  authorize_url?: boolean
+}
+
+export interface UpdateMonitorIn {
+  name?: string
+  mode?: MonitorMode
+  keyword?: string
+  config?: Record<string, unknown>
+  interval_seconds?: number
+  max_retries?: number
 }

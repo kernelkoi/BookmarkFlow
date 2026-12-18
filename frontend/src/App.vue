@@ -18,10 +18,11 @@ const insightsEnabled = ref(false)
 const nav = [
   { path: '/workspace', label: '工作台' },
   { path: '/resources', label: '资源管理' },
+  { path: '/monitors', label: '网站监控' },
   { path: '/search', label: '智能检索' },
 ]
 
-const isFullBleed = computed(() => route.path === '/resources')
+const isFullBleed = computed(() => route.path === '/resources' || route.path === '/monitors')
 
 async function focusSearch(): Promise<void> {
   let input = document.querySelector<HTMLInputElement>('.search-bar input, .res-filter input')
