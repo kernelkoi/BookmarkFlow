@@ -30,7 +30,15 @@ from app.settings import REPO_ROOT, Settings, load_settings
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 """Host names a request may carry; anything else is another site talking to this machine."""
 DEV_ORIGINS = frozenset({"http://localhost:5173", "http://127.0.0.1:5173"})
-"""The Vite development server, the one origin allowed to write across origins."""
+"""The Vite development server, allowed to write across origins."""
+DESKTOP_ORIGINS = frozenset(
+    {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
+)
+"""Packaged Tauri 2 local desktop webview origins allowed to call the loopback backend."""
+_DESKTOP_EXPOSE_HEADERS = (
+    "Content-Disposition, X-BookmarkFlow-Original-URL-Missing, "
+    "X-BookmarkFlow-Exported, X-BookmarkFlow-Skipped"
+)
 WRITING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 _BRACKETED_HOST = re.compile(r"\[[^\]]+\](?::\d+)?")
 """``[IPv6]`` or ``[IPv6]:port``, the one form of a host name that may hold colons."""
@@ -96,9 +104,47 @@ class RequestGuardMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            problem = guard_problem(scope["method"], Headers(scope=scope), self.settings)
+            headers = Headers(scope=scope)
+            problem = guard_problem(scope["method"], headers, self.settings)
             if problem is not None:
                 await error_response(problem)(scope, receive, send)
+                return
+            origin = headers.get("origin")
+            if origin is not None and origin.lower() in DESKTOP_ORIGINS:
+                if scope["method"] == "OPTIONS":
+                    resp = JSONResponse(
+                        status_code=204,
+                        content=None,
+                        headers={
+                            "Access-Control-Allow-Origin": origin,
+                            "Access-Control-Allow-Methods": (
+                                "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+                            ),
+                            "Access-Control-Allow-Headers": "Content-Type, Accept",
+                            "Access-Control-Expose-Headers": _DESKTOP_EXPOSE_HEADERS,
+                            "Vary": "Origin",
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                async def send_with_cors(message: dict[str, Any]) -> None:
+                    if message["type"] == "http.response.start":
+                        raw_headers = list(message.get("headers", []))
+                        raw_headers.extend(
+                            [
+                                (b"access-control-allow-origin", origin.encode("latin-1")),
+                                (
+                                    b"access-control-expose-headers",
+                                    _DESKTOP_EXPOSE_HEADERS.encode("latin-1"),
+                                ),
+                                (b"vary", b"Origin"),
+                            ]
+                        )
+                        message = {**message, "headers": raw_headers}
+                    await send(message)
+
+                await self.app(scope, receive, send_with_cors)
                 return
         await self.app(scope, receive, send)
 
@@ -138,8 +184,9 @@ def hostname_of(host: str) -> str:
 
 
 def _origin_allowed(origin: str, host: str) -> bool:
-    """Whether a write from ``origin`` may pass: the development server, or the host itself."""
-    return origin.lower() in DEV_ORIGINS or origin.lower() == f"http://{host.lower()}"
+    """Whether a write from ``origin`` may pass: dev server, Tauri desktop shell, or host itself."""
+    lower = origin.lower()
+    return lower in DEV_ORIGINS or lower in DESKTOP_ORIGINS or lower == f"http://{host.lower()}"
 
 
 # ---------------------------------------------------------------- error responses

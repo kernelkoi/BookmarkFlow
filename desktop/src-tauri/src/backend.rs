@@ -1,6 +1,5 @@
 use crate::config::{app_data_root, DesktopConfig};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -104,6 +103,17 @@ impl BackendManager {
     fn kill_child(&self) {
         if let Ok(mut guard) = self.child.lock() {
             if let Some(ref mut proc) = *guard {
+                #[cfg(windows)]
+                {
+                    let pid = proc.id();
+                    let mut tk = Command::new("taskkill");
+                    tk.args(["/F", "/T", "/PID", &pid.to_string()])
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .creation_flags(CREATE_NO_WINDOW);
+                    let _ = tk.status();
+                }
                 let _ = proc.kill();
                 let _ = proc.wait();
             }
@@ -126,7 +136,7 @@ impl BackendManager {
                     .no_proxy()
                     .build()
                     .ok();
-                let mut seen_notif_ids: HashSet<i64> = HashSet::new();
+                let mut max_seen_id: i64 = 0;
                 let mut seeded_notifs = false;
                 let mut consecutive_crashes: u32 = 0;
 
@@ -223,7 +233,7 @@ impl BackendManager {
                                         &app,
                                         client,
                                         port,
-                                        &mut seen_notif_ids,
+                                        &mut max_seen_id,
                                         &mut seeded_notifs,
                                     );
                                 }
@@ -258,7 +268,7 @@ fn poll_native_notifications(
     app: &AppHandle,
     client: &reqwest::blocking::Client,
     port: u16,
-    seen: &mut HashSet<i64>,
+    max_seen_id: &mut i64,
     seeded: &mut bool,
 ) {
     let url = format!("http://127.0.0.1:{port}/api/insights/notifications?unread_only=true&limit=5");
@@ -273,13 +283,16 @@ fn poll_native_notifications(
     };
     if !*seeded {
         for item in &page.items {
-            seen.insert(item.id);
+            if item.id > *max_seen_id {
+                *max_seen_id = item.id;
+            }
         }
         *seeded = true;
         return;
     }
     for item in page.items.iter().rev() {
-        if seen.insert(item.id) {
+        if item.id > *max_seen_id {
+            *max_seen_id = item.id;
             let summary = if item.body.is_empty() {
                 item.task_name.clone()
             } else {

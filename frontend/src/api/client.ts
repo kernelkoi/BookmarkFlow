@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { getBackendStatus, isDesktopApp } from '../utils/desktop'
 import type { ApiErrorBody } from './types'
 
 /**
@@ -20,8 +21,27 @@ export class ApiError extends Error {
   }
 }
 
-/** Same origin: the backend serves the built app, and Vite proxies `/api` and `/agent` in development. */
+/** Same origin in web mode; lazily resolves the local Tauri sidecar origin in desktop mode. */
 export const http = axios.create({ baseURL: '', timeout: 300000 })
+
+let desktopBaseUrlPromise: Promise<string> | null = null
+
+function resolveDesktopBaseUrl(): Promise<string> {
+  if (!desktopBaseUrlPromise) {
+    desktopBaseUrlPromise = getBackendStatus()
+      .then((st) => (st?.api_base ? st.api_base : ''))
+      .catch(() => '')
+  }
+  return desktopBaseUrlPromise
+}
+
+http.interceptors.request.use(async (config) => {
+  if (isDesktopApp() && !config.baseURL) {
+    const base = await resolveDesktopBaseUrl()
+    if (base) config.baseURL = base
+  }
+  return config
+})
 
 const STATUS_MESSAGES: Record<number, string> = {
   400: '请求不合法',

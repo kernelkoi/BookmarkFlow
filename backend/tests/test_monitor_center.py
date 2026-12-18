@@ -590,3 +590,30 @@ def test_r3_regressions_304_expected_status_reversion_and_max_retries(tmp_path: 
     clock[0] += 300
     f2 = run_monitor_task(db, tfail.id, ffail, manual=True, now_fn=lambda: clock[0])
     assert f2.task is not None and f2.task.paused is True and f2.task.failures == 2
+
+
+def test_desktop_tauri_origin_cors_allowed_while_foreign_origin_blocked(tmp_path: Path) -> None:
+    app = create_app(data_dir=tmp_path / "cors-v3", settings=Settings(insights_enabled=False))
+    with TestClient(app, base_url="http://127.0.0.1:8000") as client:
+        # Preflight from packaged Tauri desktop origin succeeds with CORS headers.
+        preflight = client.options("/api/resources", headers={"Origin": "http://tauri.localhost"})
+        assert preflight.status_code == 204
+        assert preflight.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+
+        # Write request from Tauri desktop origin succeeds with CORS header.
+        created = client.post(
+            "/api/resources",
+            json={"url": "https://example.com/desktop", "title": "Desktop"},
+            headers={"Origin": "http://tauri.localhost"},
+        )
+        assert created.status_code == 201
+        assert created.headers.get("access-control-allow-origin") == "http://tauri.localhost"
+
+        # Foreign origin is still strictly refused on writes with 403.
+        evil = client.post(
+            "/api/resources",
+            json={"url": "https://example.com/evil", "title": "Evil"},
+            headers={"Origin": "https://evil.example"},
+        )
+        assert evil.status_code == 403
+        assert evil.json()["detail"]["code"] == "invalid_origin"
