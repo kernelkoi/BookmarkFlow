@@ -4,6 +4,7 @@ import { useRoute, useRouter } from 'vue-router'
 import { Moon, RefreshLeft, Search, Sunny } from '@element-plus/icons-vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api } from './api'
+import brandMark from './assets/brand-mark.png'
 import { useHistory } from './composables/history'
 import { useUnreadNotifications } from './composables/notifications'
 import { useTheme } from './composables/theme'
@@ -14,6 +15,52 @@ const router = useRouter()
 const { canUndo, topEntry, undoing, undo, refresh } = useHistory()
 const { unreadCount, refreshUnread } = useUnreadNotifications()
 const { dark, toggle } = useTheme()
+
+type AppWindow = {
+  minimize: () => Promise<void>
+  toggleMaximize: () => Promise<void>
+  close: () => Promise<void>
+  isMaximized: () => Promise<boolean>
+  onResized: (handler: () => void) => Promise<() => void>
+}
+
+const appWindow: AppWindow | null = (() => {
+  const tauri = (
+    window as unknown as { __TAURI__?: { window?: { getCurrentWindow?: () => AppWindow } } }
+  ).__TAURI__
+  return tauri?.window?.getCurrentWindow?.() ?? null
+})()
+const isDesktop = appWindow !== null
+const maximized = ref(false)
+let unlistenResize: (() => void) | null = null
+let resizeTicket = 0
+
+function syncMaximized(): void {
+  if (!appWindow) return
+  const ticket = ++resizeTicket
+  appWindow
+    .isMaximized()
+    .then((value) => {
+      if (ticket === resizeTicket) maximized.value = value
+    })
+    .catch(() => {})
+}
+
+function minimizeWindow(): void {
+  appWindow?.minimize().catch(() => {})
+}
+
+function toggleMaximizeWindow(): void {
+  if (!appWindow) return
+  appWindow
+    .toggleMaximize()
+    .then(syncMaximized)
+    .catch(() => {})
+}
+
+function closeWindow(): void {
+  appWindow?.close().catch(() => {})
+}
 
 const insightsEnabled = ref(false)
 let unreadTimer: number | null = null
@@ -67,6 +114,15 @@ async function onGlobalKey(event: KeyboardEvent): Promise<void> {
 
 onMounted(() => {
   window.addEventListener('keydown', onGlobalKey)
+  if (appWindow) {
+    syncMaximized()
+    appWindow
+      .onResized(syncMaximized)
+      .then((unlisten) => {
+        unlistenResize = unlisten
+      })
+      .catch(() => {})
+  }
   refresh().catch(reportError)
   api.insights
     .status()
@@ -87,16 +143,18 @@ onMounted(() => {
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
   if (unreadTimer !== null) window.clearInterval(unreadTimer)
+  unlistenResize?.()
+  unlistenResize = null
 })
 </script>
 
 <template>
   <el-config-provider :locale="zhCn">
     <div class="app">
-      <header class="app-header">
+      <header class="app-header" data-tauri-drag-region="deep">
         <div class="app-brand-wrap">
           <router-link to="/workspace" class="app-brand">
-            <span class="app-mark">B</span>
+            <img class="app-mark" :src="brandMark" alt="" aria-hidden="true" />
             <span class="app-title">BookmarkFlow</span>
           </router-link>
         </div>
@@ -165,6 +223,58 @@ onBeforeUnmount(() => {
             />
           </el-tooltip>
         </div>
+
+        <div v-if="isDesktop" class="app-win-controls">
+          <button
+            type="button"
+            class="app-win-btn"
+            title="最小化"
+            aria-label="最小化"
+            @click="minimizeWindow"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path d="M0 5h10" stroke="currentColor" stroke-width="1" />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="app-win-btn"
+            :title="maximized ? '还原' : '最大化'"
+            :aria-label="maximized ? '还原' : '最大化'"
+            @click="toggleMaximizeWindow"
+          >
+            <svg v-if="maximized" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path
+                d="M2.5 2.5V0.5h7v7h-2M0.5 2.5h7v7h-7z"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1"
+              />
+            </svg>
+            <svg v-else width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <rect
+                x="0.5"
+                y="0.5"
+                width="9"
+                height="9"
+                fill="none"
+                stroke="currentColor"
+                stroke-width="1"
+              />
+            </svg>
+          </button>
+          <button
+            type="button"
+            class="app-win-btn app-win-btn--close"
+            title="关闭"
+            aria-label="关闭"
+            @click="closeWindow"
+          >
+            <svg width="10" height="10" viewBox="0 0 10 10" aria-hidden="true">
+              <path d="M0.5 0.5l9 9M9.5 0.5l-9 9" stroke="currentColor" stroke-width="1" />
+            </svg>
+          </button>
+        </div>
       </header>
 
       <main class="app-main" :class="{ 'is-fullbleed': isFullBleed }">
@@ -194,6 +304,7 @@ onBeforeUnmount(() => {
   padding: 0 var(--space-6);
   border-bottom: 1px solid var(--border);
   background: var(--bg);
+  user-select: none;
 }
 
 .app-brand-wrap {
@@ -213,17 +324,11 @@ onBeforeUnmount(() => {
 }
 
 .app-mark {
-  display: grid;
+  display: block;
+  flex: none;
   width: 22px;
   height: 22px;
-  place-items: center;
-  border-radius: var(--radius-sm);
-  background: var(--brand);
-  color: #fff;
-  font-family: var(--font-serif);
-  font-size: var(--text-12);
-  font-weight: 700;
-  line-height: 1;
+  object-fit: contain;
 }
 
 .app-title {
@@ -334,6 +439,47 @@ onBeforeUnmount(() => {
 
 .app-theme {
   color: var(--text-2);
+}
+
+.app-win-controls {
+  display: flex;
+  align-self: stretch;
+  margin-right: calc(var(--space-6) * -1);
+  margin-left: calc(var(--space-2) - var(--space-5));
+}
+
+.app-win-btn {
+  display: grid;
+  width: 44px;
+  height: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  cursor: default;
+  place-items: center;
+  transition:
+    background var(--motion-fast) var(--ease),
+    color var(--motion-fast) var(--ease);
+}
+
+.app-win-btn:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.app-win-btn:active {
+  background: var(--press);
+}
+
+.app-win-btn--close:hover {
+  background: #e81123;
+  color: #fff;
+}
+
+.app-win-btn--close:active {
+  background: #f1707a;
+  color: #fff;
 }
 
 .app-main {
