@@ -316,7 +316,7 @@ def workspace_stats(db) -> StatsOut
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| GET | `/api/health` | `{"status":"ok","version":"0.2.0","schema_version":3}`，不访问数据库 |
+| GET | `/api/health` | 默认返回 `{"status":"ok","version":"0.2.0","schema_version":3}`。启用 Insights 时 `schema_version` 为 4，按当前应用配置返回，不访问数据库。 |
 | GET | `/api/stats` | `StatsOut` |
 | GET | `/api/backups` | `BackupInfo[]` |
 | GET | `/api/history?limit=` | `{"items":[AuditEntry],"undo_top_id": int\|null}` |

@@ -1,6 +1,7 @@
 import { http } from './client'
 import type {
   AddItemIn,
+  AllowlistEntryView,
   BackupInfo,
   CardGenerationOutcome,
   ChildrenPage,
@@ -11,6 +12,7 @@ import type {
   CopySourceIn,
   CopySourceStructureIn,
   CreateFolderIn,
+  CreateMonitorIn,
   CreateResourceIn,
   DeleteFolderOut,
   DeleteResult,
@@ -27,11 +29,16 @@ import type {
   KnowledgeCardView,
   MonitorEventView,
   MonitorRunOutcome,
+  MonitorRunView,
   MonitorTaskView,
   MoveIn,
   MoveNodeIn,
   MoveNodeOut,
   MoveResult,
+  NotificationChannelView,
+  NotificationPage,
+  NotificationRuleView,
+  NotificationView,
   Page,
   PageStatusView,
   RemoveIn,
@@ -41,13 +48,17 @@ import type {
   ResourceRow,
   ResourcesParams,
   ScanIn,
+  SchedulerStatusView,
   SourceInfo,
   SourceItemsParams,
   StatsOut,
   StructureCopyOut,
   UndoResult,
   UpdateFolderIn,
+  UpdateMonitorIn,
   UpdateResourceIn,
+  UpsertNotificationChannelIn,
+  UpsertNotificationRuleIn,
   WsFolder,
   WsFolderNode,
   WsItemRow,
@@ -208,6 +219,12 @@ export const api = {
         .then((r) => r.data),
     listMonitors: (): Promise<MonitorTaskView[]> =>
       http.get<{ items: MonitorTaskView[] }>('/api/insights/monitors').then((r) => r.data.items),
+    schedulerStatus: (): Promise<SchedulerStatusView> =>
+      http.get<SchedulerStatusView>('/api/insights/monitors/scheduler').then((r) => r.data),
+    createMonitor: (body: CreateMonitorIn): Promise<MonitorTaskView> =>
+      http
+        .post<{ task: MonitorTaskView }>('/api/insights/monitors', body)
+        .then((r) => r.data.task),
     upsertMonitor: (
       resourceId: number,
       keyword = '',
@@ -220,6 +237,12 @@ export const api = {
           interval_seconds: intervalSeconds,
         })
         .then((r) => r.data.task),
+    updateMonitor: (taskId: number, body: UpdateMonitorIn): Promise<MonitorTaskView> =>
+      http
+        .patch<{ task: MonitorTaskView }>(`/api/insights/monitors/${taskId}`, body)
+        .then((r) => r.data.task),
+    deleteMonitor: (taskId: number): Promise<{ ok: boolean }> =>
+      http.delete<{ ok: boolean }>(`/api/insights/monitors/${taskId}`).then((r) => r.data),
     runMonitor: (taskId: number): Promise<MonitorRunOutcome> =>
       http.post<MonitorRunOutcome>(`/api/insights/monitors/${taskId}/run`).then((r) => r.data),
     pauseMonitor: (taskId: number): Promise<MonitorTaskView> =>
@@ -230,11 +253,91 @@ export const api = {
       http
         .post<{ task: MonitorTaskView }>(`/api/insights/monitors/${taskId}/resume`)
         .then((r) => r.data.task),
+    listMonitorRuns: (taskId: number, limit = 50): Promise<MonitorRunView[]> =>
+      http
+        .get<{ items: MonitorRunView[] }>(`/api/insights/monitors/${taskId}/runs`, {
+          params: { limit },
+        })
+        .then((r) => r.data.items),
     listMonitorEvents: (taskId?: number): Promise<MonitorEventView[]> =>
       http
         .get<{ items: MonitorEventView[] }>('/api/insights/monitors/events', {
           params: taskId ? { task_id: taskId } : undefined,
         })
         .then((r) => r.data.items),
+    listAllowlist: (): Promise<AllowlistEntryView[]> =>
+      http
+        .get<{ items: AllowlistEntryView[] }>('/api/insights/allowlist')
+        .then((r) => r.data.items),
+    addAllowlist: (
+      url: string,
+      label = '',
+      enabled = true,
+    ): Promise<AllowlistEntryView> =>
+      http
+        .post<{ entry: AllowlistEntryView }>('/api/insights/allowlist', { url, label, enabled })
+        .then((r) => r.data.entry),
+    toggleAllowlist: (entryId: number, enabled: boolean): Promise<AllowlistEntryView> =>
+      http
+        .patch<{ entry: AllowlistEntryView }>(`/api/insights/allowlist/${entryId}`, { enabled })
+        .then((r) => r.data.entry),
+    deleteAllowlist: (entryId: number): Promise<{ ok: boolean }> =>
+      http.delete<{ ok: boolean }>(`/api/insights/allowlist/${entryId}`).then((r) => r.data),
+    listNotifications: (params?: {
+      unread_only?: boolean
+      task_id?: number
+      kind?: string
+      limit?: number
+      offset?: number
+    }): Promise<NotificationPage> =>
+      http.get<NotificationPage>('/api/insights/notifications', { params }).then((r) => r.data),
+    unreadNotificationCount: (): Promise<number> =>
+      http
+        .get<{ unread_count: number }>('/api/insights/notifications/unread-count')
+        .then((r) => r.data.unread_count),
+    markNotificationRead: (notificationId: number, isRead = true): Promise<NotificationView> =>
+      http
+        .patch<{ notification: NotificationView }>(`/api/insights/notifications/${notificationId}`, {
+          is_read: isRead,
+        })
+        .then((r) => r.data.notification),
+    markAllNotificationsRead: (taskId?: number): Promise<number> =>
+      http
+        .post<{ updated: number }>('/api/insights/notifications/read-all', {
+          task_id: taskId ?? null,
+        })
+        .then((r) => r.data.updated),
+    deleteNotification: (notificationId: number): Promise<{ ok: boolean }> =>
+      http
+        .delete<{ ok: boolean }>(`/api/insights/notifications/${notificationId}`)
+        .then((r) => r.data),
+    clearReadNotifications: (): Promise<number> =>
+      http
+        .post<{ deleted: number }>('/api/insights/notifications/clear-read')
+        .then((r) => r.data.deleted),
+    getNotificationRule: (taskId = 0): Promise<NotificationRuleView> =>
+      http
+        .get<{ rule: NotificationRuleView }>('/api/insights/notifications/rules', {
+          params: { task_id: taskId },
+        })
+        .then((r) => r.data.rule),
+    saveNotificationRule: (body: UpsertNotificationRuleIn): Promise<NotificationRuleView> =>
+      http
+        .put<{ rule: NotificationRuleView }>('/api/insights/notifications/rules', body)
+        .then((r) => r.data.rule),
+    listNotificationChannels: (): Promise<NotificationChannelView[]> =>
+      http
+        .get<{ items: NotificationChannelView[] }>('/api/insights/notifications/channels')
+        .then((r) => r.data.items),
+    saveNotificationChannel: (
+      body: UpsertNotificationChannelIn,
+    ): Promise<NotificationChannelView> =>
+      http
+        .post<{ channel: NotificationChannelView }>('/api/insights/notifications/channels', body)
+        .then((r) => r.data.channel),
+    deleteNotificationChannel: (channelId: number): Promise<{ ok: boolean }> =>
+      http
+        .delete<{ ok: boolean }>(`/api/insights/notifications/channels/${channelId}`)
+        .then((r) => r.data),
   },
 }

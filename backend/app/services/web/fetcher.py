@@ -257,6 +257,7 @@ class SafeFetcher:
         self,
         *,
         allowed_urls: Sequence[str] = (),
+        extra_allowlist_provider: Callable[[], frozenset[str]] | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_bytes: int = MAX_INPUT_BYTES,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
@@ -265,6 +266,7 @@ class SafeFetcher:
         transport: Transport | None = None,
     ) -> None:
         self._allowed = _normalize_allowlist(allowed_urls)
+        self._extra_allowlist_provider = extra_allowlist_provider
         self._timeout = max(0.1, float(timeout_seconds))
         self._max_bytes = max(1, int(max_bytes))
         self._max_redirects = max(0, int(max_redirects))
@@ -274,7 +276,12 @@ class SafeFetcher:
 
     @property
     def allowed_urls(self) -> frozenset[str]:
-        return self._allowed
+        if self._extra_allowlist_provider is None:
+            return self._allowed
+        extra = self._extra_allowlist_provider()
+        if not extra:
+            return self._allowed
+        return self._allowed | _normalize_allowlist(tuple(extra))
 
     @contextmanager
     def acquire_slot(self) -> Iterator[None]:
@@ -292,32 +299,47 @@ class SafeFetcher:
         *,
         etag: str | None = None,
         last_modified: str | None = None,
+        accept: str = "text/html",
         _slot_acquired: bool = False,
     ) -> FetchResult:
         """Fetch an allowlisted public HTTPS URL with per-hop validation and IP pinning."""
-        if not self._allowed:
+        effective_allowed = self.allowed_urls
+        if not effective_allowed:
             raise FetchError("network_disabled", "默认关闭外联，未配置允许访问的目标清单")
 
-        current_url = self._validate_target(url)
+        current_url = self._validate_target(url, effective_allowed)
         deadline = time.monotonic() + self._timeout
 
         if _slot_acquired:
             return self._fetch_with_redirects(
-                current_url, etag=etag, last_modified=last_modified, deadline=deadline
+                current_url,
+                etag=etag,
+                last_modified=last_modified,
+                accept=accept,
+                effective_allowed=effective_allowed,
+                deadline=deadline,
             )
         with self.acquire_slot():
             return self._fetch_with_redirects(
-                current_url, etag=etag, last_modified=last_modified, deadline=deadline
+                current_url,
+                etag=etag,
+                last_modified=last_modified,
+                accept=accept,
+                effective_allowed=effective_allowed,
+                deadline=deadline,
             )
 
-    def _validate_target(self, raw_url: str) -> str:
+    def _validate_target(
+        self, raw_url: str, effective_allowed: frozenset[str] | None = None
+    ) -> str:
+        allowed = self.allowed_urls if effective_allowed is None else effective_allowed
         try:
             normalized = normalize_public_https_url(raw_url, check_length=True)
         except ContentError as exc:
             raise FetchError(exc.code, exc.message) from None
         if normalized is None:
             raise FetchError("invalid_url", "目标地址不是合法的公开 HTTPS 地址")
-        if normalized not in self._allowed:
+        if normalized not in allowed:
             raise FetchError("url_not_allowed", "目标地址不在允许访问清单中，已拒绝请求")
         return normalized
 
@@ -327,6 +349,8 @@ class SafeFetcher:
         *,
         etag: str | None,
         last_modified: str | None,
+        accept: str,
+        effective_allowed: frozenset[str],
         deadline: float,
     ) -> FetchResult:
         current_url = start_url
@@ -342,7 +366,7 @@ class SafeFetcher:
             headers: dict[str, str] = {
                 "Host": parsed.netloc,
                 "User-Agent": USER_AGENT,
-                "Accept": "text/html",
+                "Accept": accept,
                 "Accept-Encoding": "identity",
                 "Connection": "close",
             }
@@ -381,7 +405,7 @@ class SafeFetcher:
                     next_raw = urljoin(current_url, location)
                 except ValueError:
                     raise FetchError("invalid_redirect", "重定向目标地址不合法") from None
-                current_url = self._validate_target(next_raw)
+                current_url = self._validate_target(next_raw, effective_allowed)
                 continue
 
             return self._classify_response(current_url, response)

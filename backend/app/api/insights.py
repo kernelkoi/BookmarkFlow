@@ -1,4 +1,4 @@
-"""REST routes for competition-mode insights (pages, health, cards, content search, monitors).
+"""REST routes for insights & monitor center (pages, health, cards, search, monitors, allowlist).
 
 Routes delegate exclusively to ``app.services.web.*``; no SQL lives here.
 """
@@ -11,16 +11,18 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_db, get_fetcher
-from app.db import Database
+from app.api.deps import get_db, get_fetcher, get_scheduler
+from app.db import INSIGHTS_SCHEMA_VERSION, Database
 from app.errors import ApiError
-from app.services.web import cards, content_search, monitors, pages
+from app.services.web import allowlist, cards, content_search, monitors, notifications, pages
 from app.services.web.fetcher import SafeFetcher
+from app.services.web.monitors import MonitorScheduler
 
 router = APIRouter(prefix="/insights", tags=["insights"])
 
 DbDep = Annotated[Database, Depends(get_db)]
 FetcherDep = Annotated[SafeFetcher, Depends(get_fetcher)]
+SchedulerDep = Annotated[object | None, Depends(get_scheduler)]
 
 
 class FetchRequest(BaseModel):
@@ -32,9 +34,59 @@ class GenerateCardRequest(BaseModel):
 
 
 class UpsertMonitorRequest(BaseModel):
-    resource_id: int = Field(..., ge=1)
+    resource_id: int | None = Field(default=None, ge=1)
+    url: str | None = Field(default=None, max_length=2048)
+    name: str = Field(default="", max_length=120)
+    mode: str = Field(default="links", max_length=32)
     keyword: str = Field(default="", max_length=200)
+    config: dict[str, Any] = Field(default_factory=dict)
     interval_seconds: int = Field(default=300, ge=60, le=86_400)
+    max_retries: int = Field(default=5, ge=0, le=20)
+    authorize_url: bool = False
+
+
+class UpdateMonitorRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=120)
+    mode: str | None = Field(default=None, max_length=32)
+    keyword: str | None = Field(default=None, max_length=200)
+    config: dict[str, Any] | None = None
+    interval_seconds: int | None = Field(default=None, ge=60, le=86_400)
+    max_retries: int | None = Field(default=None, ge=0, le=20)
+
+
+class UpsertAllowlistRequest(BaseModel):
+    url: str = Field(..., min_length=1, max_length=2048)
+    label: str = Field(default="", max_length=120)
+    enabled: bool = True
+
+
+class ToggleAllowlistRequest(BaseModel):
+    enabled: bool
+
+
+class MarkNotificationReadRequest(BaseModel):
+    is_read: bool = True
+
+
+class ReadAllNotificationsRequest(BaseModel):
+    task_id: int | None = Field(default=None, ge=1)
+
+
+class UpsertNotificationRuleRequest(BaseModel):
+    task_id: int = Field(default=0, ge=0)
+    enabled: bool = True
+    kinds: list[str] = Field(default_factory=list)
+    keyword_filter: str = Field(default="", max_length=200)
+    quiet_start_hour: int | None = Field(default=None, ge=0, le=23)
+    quiet_end_hour: int | None = Field(default=None, ge=0, le=23)
+
+
+class UpsertNotificationChannelRequest(BaseModel):
+    channel_id: int | None = Field(default=None, ge=1)
+    channel_type: str = Field(..., max_length=32)
+    name: str = Field(..., min_length=1, max_length=80)
+    enabled: bool = False
+    config: dict[str, Any] = Field(default_factory=dict)
 
 
 @router.get("/status")
@@ -44,6 +96,34 @@ def insights_status(db: DbDep) -> dict[str, Any]:
         "enabled": bool(db.settings.insights_enabled),
         "schema_version": db.schema_version,
     }
+
+
+@router.get("/allowlist")
+def get_allowlist(db: DbDep) -> dict[str, Any]:
+    items = allowlist.list_allowlist(db)
+    return {"items": [asdict(item) for item in items]}
+
+
+@router.post("/allowlist")
+def add_allowlist(body: UpsertAllowlistRequest, db: DbDep) -> dict[str, Any]:
+    entry = allowlist.upsert_allowlist_url(
+        db, body.url, label=body.label, enabled=body.enabled
+    )
+    return {"entry": asdict(entry)}
+
+
+@router.patch("/allowlist/{entry_id}")
+def toggle_allowlist(
+    entry_id: int, body: ToggleAllowlistRequest, db: DbDep
+) -> dict[str, Any]:
+    entry = allowlist.set_allowlist_enabled(db, entry_id, enabled=body.enabled)
+    return {"entry": asdict(entry)}
+
+
+@router.delete("/allowlist/{entry_id}")
+def remove_allowlist(entry_id: int, db: DbDep) -> dict[str, Any]:
+    allowlist.delete_allowlist_entry(db, entry_id)
+    return {"ok": True}
 
 
 @router.get("/resources/{resource_id}/page")
@@ -105,6 +185,23 @@ def search_content(
     return asdict(result)
 
 
+@router.get("/monitors/scheduler")
+def get_scheduler_status(db: DbDep, scheduler: SchedulerDep) -> dict[str, Any]:
+    if db.schema_version != INSIGHTS_SCHEMA_VERSION:
+        raise ApiError(409, "insights_disabled", "当前未启用隔离竞赛模式（第 4 版库）")
+    if isinstance(scheduler, MonitorScheduler):
+        return asdict(scheduler.status())
+    return {
+        "running": False,
+        "poll_interval_seconds": db.settings.monitor_poll_interval_seconds,
+        "started_at": None,
+        "last_tick_at": None,
+        "tick_count": 0,
+        "error_count": 0,
+        "last_error": None,
+    }
+
+
 @router.get("/monitors")
 def get_monitors(
     db: DbDep,
@@ -117,13 +214,59 @@ def get_monitors(
 
 @router.post("/monitors")
 def upsert_monitor(body: UpsertMonitorRequest, db: DbDep) -> dict[str, Any]:
-    task = monitors.upsert_monitor_task(
+    if body.resource_id is None and not (body.url and body.url.strip()):
+        raise ApiError(400, "missing_target", "必须指定已有资源 ID 或目标公开 HTTPS 网址")
+    if body.resource_id is not None:
+        task = monitors.upsert_monitor_task(
+            db,
+            body.resource_id,
+            name=body.name,
+            mode=body.mode,
+            keyword=body.keyword,
+            config=body.config,
+            interval_seconds=body.interval_seconds,
+            max_retries=body.max_retries,
+        )
+        if body.authorize_url:
+            allowlist.upsert_allowlist_url(
+                db, task.url, label=task.name or task.resource_title, enabled=True
+            )
+        return {"task": asdict(task)}
+
+    assert body.url is not None
+    task = monitors.create_monitor_for_url(
         db,
-        body.resource_id,
+        body.url,
+        name=body.name,
+        mode=body.mode,
         keyword=body.keyword,
+        config=body.config,
         interval_seconds=body.interval_seconds,
+        max_retries=body.max_retries,
+        authorize_url=body.authorize_url,
     )
     return {"task": asdict(task)}
+
+
+@router.patch("/monitors/{task_id}")
+def patch_monitor(task_id: int, body: UpdateMonitorRequest, db: DbDep) -> dict[str, Any]:
+    task = monitors.update_monitor_task(
+        db,
+        task_id,
+        name=body.name,
+        mode=body.mode,
+        keyword=body.keyword,
+        config=body.config,
+        interval_seconds=body.interval_seconds,
+        max_retries=body.max_retries,
+    )
+    return {"task": asdict(task)}
+
+
+@router.delete("/monitors/{task_id}")
+def delete_monitor(task_id: int, db: DbDep) -> dict[str, Any]:
+    monitors.delete_monitor_task(db, task_id)
+    return {"ok": True}
 
 
 @router.get("/monitors/events")
@@ -163,3 +306,114 @@ def get_monitor_runs(
 ) -> dict[str, Any]:
     items = monitors.list_monitor_runs(db, task_id, limit=limit)
     return {"items": [asdict(item) for item in items]}
+
+
+@router.get("/notifications")
+def get_notifications(
+    db: DbDep,
+    unread_only: bool = False,
+    task_id: Annotated[int | None, Query(ge=1)] = None,
+    kind: Annotated[str | None, Query(max_length=32)] = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> dict[str, Any]:
+    page = notifications.list_notifications(
+        db,
+        unread_only=unread_only,
+        task_id=task_id,
+        kind=kind,
+        limit=limit,
+        offset=offset,
+    )
+    return {
+        "items": [asdict(item) for item in page.items],
+        "total": page.total,
+        "unread_count": page.unread_count,
+        "limit": page.limit,
+        "offset": page.offset,
+    }
+
+
+@router.get("/notifications/unread-count")
+def get_unread_count(db: DbDep) -> dict[str, Any]:
+    return {"unread_count": notifications.unread_notification_count(db)}
+
+
+@router.patch("/notifications/{notification_id}")
+def patch_notification(
+    notification_id: int, body: MarkNotificationReadRequest, db: DbDep
+) -> dict[str, Any]:
+    item = notifications.mark_notification_read(db, notification_id, is_read=body.is_read)
+    return {"notification": asdict(item)}
+
+
+@router.post("/notifications/read-all")
+def read_all_notifications(
+    db: DbDep, body: ReadAllNotificationsRequest | None = None
+) -> dict[str, Any]:
+    tid = body.task_id if body is not None else None
+    updated = notifications.mark_all_notifications_read(db, task_id=tid)
+    return {"updated": updated}
+
+
+@router.delete("/notifications/{notification_id}")
+def remove_notification(notification_id: int, db: DbDep) -> dict[str, Any]:
+    notifications.delete_notification(db, notification_id)
+    return {"ok": True}
+
+
+@router.post("/notifications/clear-read")
+def clear_read_notifications(db: DbDep) -> dict[str, Any]:
+    deleted = notifications.clear_read_notifications(db)
+    return {"deleted": deleted}
+
+
+@router.get("/notifications/rules")
+def get_notification_rule(
+    db: DbDep, task_id: Annotated[int, Query(ge=0)] = 0
+) -> dict[str, Any]:
+    rule = notifications.get_notification_rule(db, task_id=task_id)
+    return {"rule": asdict(rule)}
+
+
+@router.put("/notifications/rules")
+def put_notification_rule(
+    body: UpsertNotificationRuleRequest, db: DbDep
+) -> dict[str, Any]:
+    rule = notifications.upsert_notification_rule(
+        db,
+        task_id=body.task_id,
+        enabled=body.enabled,
+        kinds=body.kinds,
+        keyword_filter=body.keyword_filter,
+        quiet_start_hour=body.quiet_start_hour,
+        quiet_end_hour=body.quiet_end_hour,
+    )
+    return {"rule": asdict(rule)}
+
+
+@router.get("/notifications/channels")
+def get_notification_channels(db: DbDep) -> dict[str, Any]:
+    items = notifications.list_notification_channels(db)
+    return {"items": [asdict(item) for item in items]}
+
+
+@router.post("/notifications/channels")
+def save_notification_channel(
+    body: UpsertNotificationChannelRequest, db: DbDep
+) -> dict[str, Any]:
+    channel = notifications.upsert_notification_channel(
+        db,
+        channel_type=body.channel_type,
+        name=body.name,
+        enabled=body.enabled,
+        config=body.config,
+        channel_id=body.channel_id,
+    )
+    return {"channel": asdict(channel)}
+
+
+@router.delete("/notifications/channels/{channel_id}")
+def remove_notification_channel(channel_id: int, db: DbDep) -> dict[str, Any]:
+    notifications.delete_notification_channel(db, channel_id)
+    return {"ok": True}

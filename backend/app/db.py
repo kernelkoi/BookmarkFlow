@@ -273,6 +273,39 @@ def check_compatible_for_migration(conn: sqlite3.Connection) -> None:
         raise ApiError(500, "invalid_v2_schema", "第 2 版数据库缺少预期的表，不能升级")
 
 
+def check_compatible_for_v4_migration(conn: sqlite3.Connection) -> None:
+    """Only an intact v3 database may be upgraded explicitly to v4."""
+    tables = {
+        str(row[0])
+        for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
+    }
+    if "bookmarks" in tables and "sources" not in tables:
+        raise ApiError(500, "legacy_database", "数据文件是旧 demo 版本的库，不能升级")
+    version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+    if version == INSIGHTS_SCHEMA_VERSION:
+        raise ApiError(409, "already_migrated", "数据库已是第 4 版，无需重复升级")
+    if version != SCHEMA_VERSION:
+        raise ApiError(
+            500,
+            "unsupported_schema_version",
+            f"只能从第 {SCHEMA_VERSION} 版显式升级到第 {INSIGHTS_SCHEMA_VERSION} 版，"
+            f"当前是第 {version} 版",
+        )
+    mismatch = _verify_catalog(conn, SCHEMA_VERSION)
+    if mismatch is not None:
+        raise ApiError(
+            500,
+            "invalid_schema",
+            f"第 {SCHEMA_VERSION} 版数据库结构不完整，拒绝升级：{mismatch}",
+        )
+    orphan = conn.execute("PRAGMA foreign_key_check").fetchone()
+    if orphan is not None:
+        raise ApiError(500, "invalid_schema", f"第 3 版数据库存在外键错误：{orphan[0]} 表")
+    problem = _invalid_library_relation(conn)
+    if problem is not None:
+        raise ApiError(500, "invalid_schema", f"第 3 版数据库存在无效目录关系：{problem}")
+
+
 def validate_restore_snapshot(
     conn: sqlite3.Connection, *, expected_version: int = SCHEMA_VERSION
 ) -> None:
@@ -564,6 +597,38 @@ class Database:
                 _validate_v2_structure(conn)
                 backup = create_fixed_backup(self.path, self.fixed_backups_dir)
                 _migrate_v2_in_transaction(conn)
+                conn.commit()
+            except BaseException:
+                conn.rollback()
+                raise
+        finally:
+            conn.close()
+        return backup
+
+    def migrate_v3_to_v4(self) -> Path:
+        """Explicitly upgrade an intact v3 database to v4 after taking a pinned backup.
+
+        Holds a single ``BEGIN IMMEDIATE`` lock across validation, pinned backup creation,
+        DDL installation, and ``user_version = 4``. Any failure rolls back atomically while
+        leaving the pinned v3 backup intact for recovery.
+        """
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        conn = self.connect()
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                check_compatible_for_v4_migration(conn)
+                backup = create_fixed_backup(self.path, self.fixed_backups_dir, tag="v3")
+                for statement in INSIGHTS_STATEMENTS:
+                    conn.execute(statement)
+                _set_user_version(conn, INSIGHTS_SCHEMA_VERSION)
+                mismatch = _verify_catalog(conn, INSIGHTS_SCHEMA_VERSION)
+                if mismatch is not None:
+                    raise ApiError(
+                        500,
+                        "invalid_schema",
+                        f"升级后的第 4 版结构校验失败：{mismatch}",
+                    )
                 conn.commit()
             except BaseException:
                 conn.rollback()

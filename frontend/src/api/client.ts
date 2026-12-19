@@ -1,4 +1,5 @@
 import axios from 'axios'
+import { getBackendStatus, isDesktopApp } from '../utils/desktop'
 import type { ApiErrorBody } from './types'
 
 /**
@@ -20,8 +21,34 @@ export class ApiError extends Error {
   }
 }
 
-/** Same origin: the backend serves the built app, and Vite proxies `/api` and `/agent` in development. */
+/** Same origin in web mode; lazily resolves the local Tauri sidecar origin in desktop mode. */
 export const http = axios.create({ baseURL: '', timeout: 300000 })
+
+async function waitForSidecar(): Promise<string> {
+  const deadline = Date.now() + 15000
+  do {
+    const status = await getBackendStatus()
+    if (status?.state === 'running') return status.api_base
+    if (status?.state === 'stopped' || status?.state === 'crashed') {
+      throw new ApiError(0, 'desktop_unavailable', '桌面后端已停止，请在工作台重启后端服务')
+    }
+    await new Promise((resolve) => window.setTimeout(resolve, 250))
+  } while (Date.now() < deadline)
+  throw new ApiError(0, 'desktop_timeout', '等待桌面后端启动超时，请检查工作台的后端状态后重试')
+}
+
+// Share a cold start across concurrent requests. Never reuse a completed probe after a restart.
+let pendingBase: Promise<string> | null = null
+
+http.interceptors.request.use(async (config) => {
+  if (isDesktopApp()) {
+    pendingBase ??= waitForSidecar().finally(() => {
+      pendingBase = null
+    })
+    config.baseURL = await pendingBase
+  }
+  return config
+})
 
 const STATUS_MESSAGES: Record<number, string> = {
   400: '请求不合法',

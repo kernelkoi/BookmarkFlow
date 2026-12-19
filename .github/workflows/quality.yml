@@ -53,3 +53,20 @@ jobs:
         run: npm ci --no-audit --no-fund
       - name: Frontend checks
         run: ./scripts/quality.ps1 -Mode Full -Scope Frontend
+
+  desktop:
+    name: Desktop Rust quality
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Ensure frontendDist placeholder for Tauri check
+        run: |
+          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
+          Set-Content -Path frontend/dist/index.html -Value '<!doctype html>' -Encoding Ascii
+      - name: Rust format check
+        run: rustfmt --edition 2021 --check desktop/src-tauri/src/main.rs desktop/src-tauri/build.rs
+      - name: Cargo check (locked)
+        run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml

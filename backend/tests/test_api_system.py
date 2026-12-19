@@ -50,6 +50,22 @@ def test_health_answers_the_version_and_needs_no_database(tmp_path: Path) -> Non
     assert not app.state.db.path.exists()
 
 
+def test_health_reports_v4_before_and_after_startup(tmp_path: Path) -> None:
+    app = build_test_app(tmp_path, insights_enabled=True)
+    expected = {"status": "ok", "version": __version__, "schema_version": 4}
+    response = TestClient(app, base_url=BASE_URL).get("/api/health")
+    assert response.status_code == 200
+    assert response.json() == expected
+    assert not app.state.db.path.exists()
+
+    with TestClient(app, base_url=BASE_URL) as client:
+        assert app.state.db.path.exists()
+        response = client.get("/api/health")
+        assert response.status_code == 200
+        assert response.json() == expected
+        assert client.get("/api/insights/status").json()["schema_version"] == 4
+
+
 def test_backups_are_listed_newest_first_with_size_and_time(
     client: TestClient, fixture_bytes
 ) -> None:

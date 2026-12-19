@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { Moon, RefreshLeft, Search, Sunny } from '@element-plus/icons-vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
@@ -14,14 +14,39 @@ const { canUndo, topEntry, undoing, undo, refresh } = useHistory()
 const { dark, toggle } = useTheme()
 
 const insightsEnabled = ref(false)
+const unreadCount = ref(0)
 
 const nav = [
   { path: '/workspace', label: '工作台' },
   { path: '/resources', label: '资源管理' },
+  { path: '/monitors', label: '网站监控' },
+  { path: '/notifications', label: '消息中心' },
   { path: '/search', label: '智能检索' },
 ]
 
-const isFullBleed = computed(() => route.path === '/resources')
+const isFullBleed = computed(
+  () =>
+    route.path === '/resources' ||
+    route.path === '/monitors' ||
+    route.path === '/notifications',
+)
+
+function refreshUnread(): void {
+  if (!insightsEnabled.value) return
+  api.insights
+    .unreadNotificationCount()
+    .then((n) => {
+      unreadCount.value = n
+    })
+    .catch(() => {})
+}
+
+watch(
+  () => route.path,
+  () => {
+    refreshUnread()
+  },
+)
 
 async function focusSearch(): Promise<void> {
   let input = document.querySelector<HTMLInputElement>('.search-bar input, .res-filter input')
@@ -49,6 +74,7 @@ onMounted(() => {
     .status()
     .then((s) => {
       insightsEnabled.value = s.enabled
+      if (s.enabled) refreshUnread()
     })
     .catch(() => {
       insightsEnabled.value = false
@@ -81,6 +107,12 @@ onBeforeUnmount(() => {
             :class="{ 'is-active': route.path === item.path }"
           >
             {{ item.label }}
+            <span
+              v-if="item.path === '/notifications' && unreadCount > 0"
+              class="app-nav-badge"
+            >
+              {{ unreadCount > 99 ? '99+' : unreadCount }}
+            </span>
           </router-link>
         </nav>
 
@@ -231,6 +263,22 @@ onBeforeUnmount(() => {
   background: var(--selected);
   color: var(--text);
   font-weight: 500;
+}
+
+.app-nav-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 16px;
+  height: 16px;
+  margin-left: 6px;
+  padding: 0 5px;
+  border-radius: var(--radius-pill);
+  background: var(--brand);
+  color: #fff;
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 1;
 }
 
 .app-actions {

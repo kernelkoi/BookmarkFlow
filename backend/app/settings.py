@@ -28,6 +28,8 @@ class Settings:
     fetch_timeout_seconds: float = 10.0
     fetch_max_concurrency: int = 2
     fetch_cache_ttl_seconds: int = 3600
+    monitor_scheduler_enabled: bool = True
+    monitor_poll_interval_seconds: float = 5.0
 
 
 def _load_path(env: Mapping[str, str], name: str, default: Path) -> Path:
@@ -64,6 +66,16 @@ def _load_url_list(env: Mapping[str, str], name: str) -> tuple[str, ...]:
     return tuple(item for item in items if item)
 
 
+def _load_float(env: Mapping[str, str], name: str, default: float) -> float:
+    raw = env.get(ENV_PREFIX + name, "").strip()
+    if not raw:
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        raise ValueError(f"环境变量 {ENV_PREFIX}{name} 必须是数字，当前值：{raw}") from None
+
+
 def load_settings() -> Settings:
     """Build settings from the process environment; unset variables take defaults."""
     env = os.environ
@@ -76,4 +88,8 @@ def load_settings() -> Settings:
         backup_keep=_load_int(env, "BACKUP_KEEP", 20),
         insights_enabled=_load_bool(env, "INSIGHTS_ENABLED", False),
         allowed_fetch_urls=_load_url_list(env, "ALLOWED_FETCH_URLS"),
+        monitor_scheduler_enabled=_load_bool(env, "MONITOR_SCHEDULER_ENABLED", True),
+        monitor_poll_interval_seconds=max(
+            0.5, _load_float(env, "MONITOR_POLL_INTERVAL_SECONDS", 5.0)
+        ),
     )

@@ -28,6 +28,11 @@ def get_fetcher(request: Request) -> SafeFetcher:
     return fetcher
 
 
+def get_scheduler(request: Request) -> object | None:
+    """The lifecycle-managed ``MonitorScheduler`` bound to ``app.state.monitor_scheduler``."""
+    return getattr(request.app.state, "monitor_scheduler", None)
+
+
 def max_upload_bytes(settings: Settings) -> int:
     """``max_upload_mb`` in bytes; a negative setting allows nothing, the same as 0."""
     return max(0, settings.max_upload_mb) * MB

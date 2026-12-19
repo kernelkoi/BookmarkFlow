@@ -33,6 +33,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="只把第 2 版数据库升级到第 3 版（先制作固定备份），完成后退出、不启动服务",
     )
     parser.add_argument(
+        "--migrate-v3-to-v4",
+        action="store_true",
+        help="显式把第 3 版数据库升级到第 4 版（先制作固定备份），完成后退出、不启动服务",
+    )
+    parser.add_argument(
         "--restore",
         metavar="备份文件",
         help="从备份恢复数据库：先为当前库留一份副本，校验备份完整性，再替换。请先停止服务。",
@@ -51,6 +56,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(startup_failure(db, exc), file=sys.stderr)
             return 1
         print(f"数据库已升级到第 3 版。升级前备份：{backup}")
+        return 0
+    if args.migrate_v3_to_v4:
+        try:
+            with database_lock(db.path):
+                backup = db.migrate_v3_to_v4()
+        except (ApiError, DatabaseInUseError, OSError, sqlite3.DatabaseError) as exc:
+            print(startup_failure(db, exc), file=sys.stderr)
+            return 1
+        print(f"数据库已升级到第 4 版。升级前固定备份：{backup}")
         return 0
     if args.restore:
         try:
@@ -71,13 +85,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (ApiError, DatabaseInUseError, OSError, sqlite3.DatabaseError) as exc:
         print(startup_failure(db, exc), file=sys.stderr)
         return 1
-    uvicorn.run(
-        "app.main:app",
-        host=args.host,
-        port=args.port,
-        reload=args.reload,
-        reload_dirs=[str(APP_DIR)],
-    )
+    if args.reload:
+        uvicorn.run(
+            "app.main:app",
+            host=args.host,
+            port=args.port,
+            reload=True,
+            reload_dirs=[str(APP_DIR)],
+        )
+    else:
+        log_cfg = (
+            None if (sys.stdout is None or sys.stderr is None) else uvicorn.config.LOGGING_CONFIG
+        )
+        uvicorn.run(app, host=args.host, port=args.port, log_config=log_cfg)
     return 0
 
 

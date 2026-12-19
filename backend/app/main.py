@@ -9,7 +9,7 @@ from typing import Any, cast
 
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from starlette.datastructures import Headers
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -22,13 +22,23 @@ from app.db import Database
 from app.errors import ApiError
 from app.mcp.server import build_mcp_server
 from app.services.backup import database_lock
+from app.services.web.allowlist import active_db_allowlist
 from app.services.web.fetcher import SafeFetcher
+from app.services.web.monitors import MonitorScheduler
 from app.settings import REPO_ROOT, Settings, load_settings
 
 LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "[::1]", "::1"})
 """Host names a request may carry; anything else is another site talking to this machine."""
 DEV_ORIGINS = frozenset({"http://localhost:5173", "http://127.0.0.1:5173"})
-"""The Vite development server, the one origin allowed to write across origins."""
+"""The Vite development server, allowed to write across origins."""
+DESKTOP_ORIGINS = frozenset(
+    {"http://tauri.localhost", "https://tauri.localhost", "tauri://localhost"}
+)
+"""Packaged Tauri 2 local desktop webview origins allowed to call the loopback backend."""
+_DESKTOP_EXPOSE_HEADERS = (
+    "Content-Disposition, X-BookmarkFlow-Original-URL-Missing, "
+    "X-BookmarkFlow-Exported, X-BookmarkFlow-Skipped"
+)
 WRITING_METHODS = frozenset({"POST", "PATCH", "PUT", "DELETE"})
 _BRACKETED_HOST = re.compile(r"\[[^\]]+\](?::\d+)?")
 """``[IPv6]`` or ``[IPv6]:port``, the one form of a host name that may hold colons."""
@@ -94,9 +104,46 @@ class RequestGuardMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if scope["type"] == "http":
-            problem = guard_problem(scope["method"], Headers(scope=scope), self.settings)
+            headers = Headers(scope=scope)
+            problem = guard_problem(scope["method"], headers, self.settings)
             if problem is not None:
                 await error_response(problem)(scope, receive, send)
+                return
+            origin = headers.get("origin")
+            if origin is not None and origin.lower() in DESKTOP_ORIGINS:
+                if scope["method"] == "OPTIONS":
+                    resp = Response(
+                        status_code=204,
+                        headers={
+                            "Access-Control-Allow-Origin": origin,
+                            "Access-Control-Allow-Methods": (
+                                "GET, POST, PATCH, PUT, DELETE, OPTIONS"
+                            ),
+                            "Access-Control-Allow-Headers": "Content-Type, Accept",
+                            "Access-Control-Expose-Headers": _DESKTOP_EXPOSE_HEADERS,
+                            "Vary": "Origin",
+                        },
+                    )
+                    await resp(scope, receive, send)
+                    return
+
+                async def send_with_cors(message: dict[str, Any]) -> None:
+                    if message["type"] == "http.response.start":
+                        raw_headers = list(message.get("headers", []))
+                        raw_headers.extend(
+                            [
+                                (b"access-control-allow-origin", origin.encode("latin-1")),
+                                (
+                                    b"access-control-expose-headers",
+                                    _DESKTOP_EXPOSE_HEADERS.encode("latin-1"),
+                                ),
+                                (b"vary", b"Origin"),
+                            ]
+                        )
+                        message = {**message, "headers": raw_headers}
+                    await send(message)
+
+                await self.app(scope, receive, send_with_cors)
                 return
         await self.app(scope, receive, send)
 
@@ -136,8 +183,9 @@ def hostname_of(host: str) -> str:
 
 
 def _origin_allowed(origin: str, host: str) -> bool:
-    """Whether a write from ``origin`` may pass: the development server, or the host itself."""
-    return origin.lower() in DEV_ORIGINS or origin.lower() == f"http://{host.lower()}"
+    """Whether a write from ``origin`` may pass: dev server, Tauri desktop shell, or host itself."""
+    lower = origin.lower()
+    return lower in DEV_ORIGINS or lower in DESKTOP_ORIGINS or lower == f"http://{host.lower()}"
 
 
 # ---------------------------------------------------------------- error responses
@@ -247,6 +295,7 @@ def create_app(
     db = Database(settings.data_dir / "bookmarkflow.db", settings)
     fetcher = SafeFetcher(
         allowed_urls=settings.allowed_fetch_urls,
+        extra_allowlist_provider=lambda: active_db_allowlist(db),
         timeout_seconds=settings.fetch_timeout_seconds,
         max_concurrency=settings.fetch_max_concurrency,
     )
@@ -254,11 +303,24 @@ def create_app(
     mcp_app = mcp.streamable_http_app()
 
     @asynccontextmanager
-    async def lifespan(_application: FastAPI) -> AsyncIterator[None]:
+    async def lifespan(app_instance: FastAPI) -> AsyncIterator[None]:
+        scheduler: MonitorScheduler | None = None
         with database_lock(db.path):
             db.init_schema()
-            async with mcp.session_manager.run():
-                yield
+            if settings.insights_enabled and settings.monitor_scheduler_enabled:
+                scheduler = MonitorScheduler(
+                    db,
+                    lambda: cast(SafeFetcher, app_instance.state.fetcher),
+                    poll_interval_seconds=settings.monitor_poll_interval_seconds,
+                )
+                app_instance.state.monitor_scheduler = scheduler
+                scheduler.start()
+            try:
+                async with mcp.session_manager.run():
+                    yield
+            finally:
+                if scheduler is not None:
+                    scheduler.stop()
 
     application = FastAPI(
         title="BookmarkFlow API",
@@ -277,6 +339,7 @@ def create_app(
     application.state.db = db
     application.state.settings = settings
     application.state.fetcher = fetcher
+    application.state.monitor_scheduler = None
     application.state.mcp = mcp
     application.add_middleware(RequestGuardMiddleware, settings=settings)
 
