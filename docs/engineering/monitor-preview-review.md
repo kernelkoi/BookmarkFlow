@@ -37,3 +37,9 @@
 Webhook 和飞书暂不发送。当前 `notification_channels.config_json` 可保存原始地址和密钥，API 展示脱敏不保护数据库及备份内容。调度器提交后在同一调用链同步分发，直接接入网络会拖慢下一轮监控。恢复路径已有外部渠道自动禁用，本轮实测有效。
 
 后续需单独评审凭据移出备份、旧配置显式重新授权、受限 HTTPS POST 传输、逐目标公网地址校验与固定连接、禁止重定向、短超时、事务外有界队列、脱敏错误和用户主动测试发送。正式投递前须覆盖撤权、恢复后禁发、失败隔离及消息内容最小化。未调用真实外部服务。
+
+## 合并后打包与验收（`main@a1a31bf`）
+
+- **CI 与产物**：PR #11 合并后，`main@a1a31bf` 的 GitHub Actions `Quality` 工作流通过（run `50487911902`，4m3s）。本地重建完整安装包 `BookmarkFlow_0.2.1_x64-setup.exe`（24,293,611 字节，SHA-256 `4463F058CF7707EEE249BFFA89178E354D9991BE32FD47FCA6718F157B973E71`）及独立 Sidecar `bookmarkflow-backend.exe`（22,894,497 字节，SHA-256 `CDA227D0B0280669874DC8437751CA442C85FCD23CED485A803E3343204CB9C2`），内嵌前端 `index-BR6fjluD.js`。
+- **隔离冒烟**：在独立临时目录重定向 `LOCALAPPDATA`、`APPDATA`、`WEBVIEW2_USER_DATA_FOLDER`、`BOOKMARKFLOW_BROWSER_BASE_DIR` 启动 `a1a31bf` 桌面主程序与 Sidecar，实测监听 `127.0.0.1:8000`、`/api/health` 与 `/api/insights/status` 均为 v4、合成 HTML 导入 2 条书签正常、`/api/insights/monitors/preview` 路由就绪且未创建任务、`/agent/mcp` 返回 9 个只读工具；临时库 `PRAGMA user_version = 4`、`integrity_check = ok`、`foreign_key_check = 0`；退出后残留进程与端口监听归零，临时目录已清理。
+- **本机升级**：经用户确认，执行 `BookmarkFlow_0.2.1_x64-setup.exe /S /UPDATE /NS /D=D:\APP_CS\BookmarkFlow`，退出码 0。安装后 `bookmarkflow-backend.exe` 哈希与构建产物逐字节一致，`bookmarkflow-desktop.exe` 为 4,259,328 字节（含 NSIS bundle 标记，SHA-256 `43C89BF6A384C1E2FAF5FC6723601DC48BE3B94EB07908E7317012EE3E553F6C`），卸载注册表保持 `BookmarkFlow 0.2.1`，原桌面快捷方式哈希未变。未在验收中启动操作真实库。
