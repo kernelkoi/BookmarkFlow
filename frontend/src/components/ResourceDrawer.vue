@@ -214,6 +214,13 @@ defineExpose({ open, close, visible, detail })
           </el-button>
           <el-button size="small" :icon="Link" :disabled="!webUrl" @click="openPage">打开网页</el-button>
           <el-button size="small" :icon="CopyDocument" @click="copyLink">复制链接</el-button>
+          <router-link
+            v-if="detail.url.startsWith('https://')"
+            :to="{ path: '/monitors', query: { new: '1', url: detail.url, title: detail.title } }"
+            class="el-button el-button--small drawer-monitor-link"
+          >
+            监控此网页
+          </router-link>
         </div>
 
         <div class="drawer-block">
@@ -277,6 +284,13 @@ defineExpose({ open, close, visible, detail })
           </el-button>
           <el-button size="small" :icon="Link" :disabled="!webUrl" @click="openPage">打开网页</el-button>
           <el-button size="small" :icon="CopyDocument" @click="copyLink">复制链接</el-button>
+          <router-link
+            v-if="detail.url.startsWith('https://')"
+            :to="{ path: '/monitors', query: { new: '1', url: detail.url, title: detail.title } }"
+            class="el-button el-button--small drawer-monitor-link"
+          >
+            监控此网页
+          </router-link>
         </div>
 
         <div class="drawer-block">
@@ -387,6 +401,10 @@ defineExpose({ open, close, visible, detail })
   margin-top: var(--space-2);
   padding-bottom: var(--space-4);
   border-bottom: 1px solid var(--border);
+}
+
+.drawer-monitor-link {
+  text-decoration: none;
 }
 
 .drawer-block {

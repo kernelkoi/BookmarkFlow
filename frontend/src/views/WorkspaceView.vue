@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, Upload } from '@element-plus/icons-vue'
+import { CopyDocument, FolderOpened, Upload } from '@element-plus/icons-vue'
 import { api } from '../api'
-import type { AuditEntry, SourceInfo, StatsOut } from '../api/types'
+import type { AuditEntry, BackupInfo, SourceInfo, StatsOut } from '../api/types'
 import { useHistory } from '../composables/history'
 import { useBasket } from '../composables/basket'
 import ImportDialog from '../components/ImportDialog.vue'
@@ -41,8 +41,30 @@ const stats = ref<StatsOut | null>(null)
 const loading = ref(false)
 const busySourceId = ref<number | null>(null)
 const insightsEnabled = ref<boolean | null>(null)
+const mcpExpanded = ref(false)
 const showMcpConfig = ref(false)
+const backupsOpen = ref(false)
+const backupsLoading = ref(false)
+const backups = ref<BackupInfo[]>([])
 const importRef = ref<InstanceType<typeof ImportDialog>>()
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
+}
+
+async function openBackups(): Promise<void> {
+  backupsOpen.value = true
+  backupsLoading.value = true
+  try {
+    backups.value = await api.system.backups()
+  } catch (error) {
+    reportError(error)
+  } finally {
+    backupsLoading.value = false
+  }
+}
 
 const cards = computed(() => [
   { label: '资源总数', value: stats.value?.resources },
@@ -194,13 +216,50 @@ watch(revision, () => {
     <header class="ws-head">
       <div>
         <h1 class="ws-title">工作台</h1>
-        <p class="ws-sub">本地书签中枢 · 多来源只读镜像、可编辑工作区与 MCP 接入配置</p>
+        <p class="ws-sub">本地书签中枢 · 聚合多浏览器书签、整理工作区与自动监控网页变化</p>
       </div>
       <div class="ws-head-actions">
+        <el-button :icon="FolderOpened" @click="openBackups">本地备份</el-button>
         <router-link to="/resources" class="ws-link-btn">进入资源管理</router-link>
         <el-button type="primary" :icon="Upload" @click="importRef?.open()">导入书签</el-button>
       </div>
     </header>
+
+    <section v-if="stats && stats.sources.length === 0" class="ws-onboard">
+      <div class="ws-onboard-head">
+        <strong>快速开始</strong>
+        <span>所有数据仅保存在本机，导入过程只读，不会修改你的浏览器书签。</span>
+      </div>
+      <div class="ws-onboard-steps">
+        <button type="button" class="ws-step" @click="importRef?.open()">
+          <span class="ws-step-num">1</span>
+          <div>
+            <div class="ws-step-title">导入书签来源</div>
+            <div class="ws-step-desc">一键扫描本机 Chrome / Edge 书签，或拖入导出的 HTML 文件</div>
+          </div>
+        </button>
+        <router-link to="/resources" class="ws-step">
+          <span class="ws-step-num">2</span>
+          <div>
+            <div class="ws-step-title">整理工作区与去重</div>
+            <div class="ws-step-desc">跨来源统一检索、按目录归档，支持随时撤销</div>
+          </div>
+        </router-link>
+        <router-link :to="insightsEnabled ? '/monitors' : '/search'" class="ws-step">
+          <span class="ws-step-num">3</span>
+          <div>
+            <div class="ws-step-title">{{ insightsEnabled ? '开启网站变化监控' : '快速检索收藏' }}</div>
+            <div class="ws-step-desc">
+              {{
+                insightsEnabled
+                  ? '关注更新页、RSS 或关键词变化，自动推送桌面与消息提醒'
+                  : '按 Ctrl+K 随时检索全部已导入的书签标题与网址'
+              }}
+            </div>
+          </div>
+        </router-link>
+      </div>
+    </section>
 
     <div class="ws-metrics">
       <div v-for="card in cards" :key="card.label" class="ws-metric">
@@ -294,36 +353,72 @@ watch(revision, () => {
 
         <section class="ws-block">
           <div class="ws-block-head">
-            <div class="ws-block-title">MCP 只读接入</div>
-            <span class="bf-pill" :class="insightsEnabled ? 'bf-pill--brand' : 'bf-pill--muted'">
-              <template v-if="insightsEnabled === null">模式未确认</template>
-              <template v-else>{{ insightsEnabled ? '竞赛模式' : '标准模式' }} · {{ exposedTools.length }} 工具</template>
-            </span>
+            <div class="ws-block-title">MCP 只读接入（开发者）</div>
+            <div class="ws-mcp-head-right">
+              <span class="bf-pill" :class="insightsEnabled ? 'bf-pill--brand' : 'bf-pill--muted'">
+                <template v-if="insightsEnabled === null">模式未确认</template>
+                <template v-else>{{ insightsEnabled ? '完整模式' : '基础模式' }} · {{ exposedTools.length }} 工具</template>
+              </span>
+              <el-button link type="primary" size="small" @click="mcpExpanded = !mcpExpanded">
+                {{ mcpExpanded ? '收起' : '展开配置' }}
+              </el-button>
+            </div>
           </div>
-          <p class="ws-mcp-desc">
-            供 Claude Desktop / Cursor 等客户端通过 Streamable HTTP 只读查询本地书签，所有工具均不触发隐式外联抓取。
+          <p v-if="!mcpExpanded" class="ws-mcp-desc ws-mcp-desc--compact">
+            支持 Claude Desktop / Cursor 只读连接本地书签库，点击「展开配置」获取地址与 JSON。
           </p>
-          <div class="ws-mcp">
-            <el-input :model-value="mcpUrl" placeholder="等待桌面后端就绪" readonly class="ws-mcp-input" />
-            <el-button :icon="CopyDocument" :disabled="!mcpUrl" @click="copyMcpUrl">复制地址</el-button>
-          </div>
-          <div v-if="insightsEnabled !== null" class="ws-tools">
-            <span v-for="tool in exposedTools" :key="tool" class="ws-tool-chip">{{ tool }}</span>
-          </div>
-          <div v-if="mcpUrl" class="ws-mcp-footer">
-            <el-button link type="primary" size="small" @click="showMcpConfig = !showMcpConfig">
-              {{ showMcpConfig ? '收起客户端配置片段' : '查看客户端配置片段 (JSON)' }}
-            </el-button>
-            <el-button v-if="showMcpConfig" link size="small" @click="copyMcpConfig">
-              复制 JSON
-            </el-button>
-          </div>
-          <pre v-if="mcpUrl && showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
+          <template v-else>
+            <p class="ws-mcp-desc">
+              供 Claude Desktop / Cursor 等客户端通过 Streamable HTTP 只读查询本地书签，所有工具均不触发隐式外联抓取。
+            </p>
+            <div class="ws-mcp">
+              <el-input :model-value="mcpUrl" placeholder="等待桌面后端就绪" readonly class="ws-mcp-input" />
+              <el-button :icon="CopyDocument" :disabled="!mcpUrl" @click="copyMcpUrl">复制地址</el-button>
+            </div>
+            <div v-if="insightsEnabled !== null" class="ws-tools">
+              <span v-for="tool in exposedTools" :key="tool" class="ws-tool-chip">{{ tool }}</span>
+            </div>
+            <div v-if="mcpUrl" class="ws-mcp-footer">
+              <el-button link type="primary" size="small" @click="showMcpConfig = !showMcpConfig">
+                {{ showMcpConfig ? '收起客户端配置片段' : '查看客户端配置片段 (JSON)' }}
+              </el-button>
+              <el-button v-if="showMcpConfig" link size="small" @click="copyMcpConfig">
+                复制 JSON
+              </el-button>
+            </div>
+            <pre v-if="mcpUrl && showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
+          </template>
         </section>
 
         <DesktopRuntimeCard />
       </div>
     </div>
+
+    <el-dialog v-model="backupsOpen" title="本地自动备份" width="580px">
+      <p class="ws-backup-hint">
+        每次重导、移除来源或版本升级前，系统都会在本机自动保存一份 SQLite 快照，保障数据可回退。
+      </p>
+      <el-table
+        v-loading="backupsLoading"
+        :data="backups"
+        size="small"
+        max-height="320"
+        empty-text="还没有自动备份记录"
+      >
+        <el-table-column prop="filename" label="备份文件" min-width="220" show-overflow-tooltip />
+        <el-table-column label="大小" width="96" align="right">
+          <template #default="{ row }: { row: BackupInfo }">{{ formatBytes(row.size_bytes) }}</template>
+        </el-table-column>
+        <el-table-column label="创建时间" width="150">
+          <template #default="{ row }: { row: BackupInfo }">
+            <span class="ws-time">{{ formatTime(row.created_at) }}</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <template #footer>
+        <el-button @click="backupsOpen = false">关闭</el-button>
+      </template>
+    </el-dialog>
 
     <ImportDialog ref="importRef" @imported="invalidate" />
   </div>
@@ -355,6 +450,96 @@ watch(revision, () => {
   display: flex;
   align-items: center;
   gap: var(--space-3);
+}
+
+.ws-onboard {
+  padding: var(--space-5);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+}
+
+.ws-onboard-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  font-size: var(--text-13);
+  color: var(--text-2);
+}
+
+.ws-onboard-head strong {
+  font-size: var(--text-14);
+  color: var(--text);
+}
+
+.ws-onboard-steps {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: var(--space-4);
+}
+
+.ws-step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg);
+  color: inherit;
+  text-align: left;
+  text-decoration: none;
+  cursor: pointer;
+  transition: border-color 0.15s ease;
+}
+
+.ws-step:hover {
+  border-color: var(--brand);
+}
+
+.ws-step-num {
+  display: grid;
+  flex: none;
+  width: 22px;
+  height: 22px;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--brand);
+  color: #fff;
+  font-size: var(--text-12);
+  font-weight: 600;
+}
+
+.ws-step-title {
+  font-size: var(--text-13);
+  font-weight: 600;
+  color: var(--text);
+  margin-bottom: 2px;
+}
+
+.ws-step-desc {
+  font-size: var(--text-12);
+  color: var(--text-2);
+  line-height: 1.45;
+}
+
+.ws-mcp-head-right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.ws-mcp-desc--compact {
+  margin-bottom: 0;
+}
+
+.ws-backup-hint {
+  margin: 0 0 var(--space-4);
+  font-size: var(--text-13);
+  color: var(--text-2);
+  line-height: 1.5;
 }
 
 .ws-link-btn {

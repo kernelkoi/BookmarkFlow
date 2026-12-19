@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import type { InputInstance } from 'element-plus'
 import { Search } from '@element-plus/icons-vue'
@@ -12,6 +12,8 @@ import { reportError } from '../utils/ui'
 
 const CONTENT_PAGE_SIZES = [20, 50, 100]
 const PAGE_SIZES = [...CONTENT_PAGE_SIZES, 200]
+const RECENT_STORAGE_KEY = 'bookmarkflow.recentSearches'
+const MAX_RECENT_SEARCHES = 8
 
 const { revision } = useHistory()
 
@@ -20,6 +22,7 @@ const drawerRef = ref<InstanceType<typeof ResourceDrawer>>()
 const keyword = ref('')
 /** The query behind the rows on screen. */
 const query = ref('')
+const recentQueries = ref<string[]>([])
 const rows = ref<ResourceRow[]>([])
 const contentHits = ref<ContentSearchHit[]>([])
 const insightsEnabled = ref(false)
@@ -29,17 +32,56 @@ const loading = ref(false)
 const page = ref(1)
 const limit = ref(50)
 let requestSeq = 0
+let debounceTimer: number | null = null
+
+function loadRecentQueries(): void {
+  try {
+    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY)
+    const parsed = raw ? JSON.parse(raw) : []
+    if (Array.isArray(parsed)) {
+      recentQueries.value = parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(0, MAX_RECENT_SEARCHES)
+    }
+  } catch {
+    recentQueries.value = []
+  }
+}
+
+function recordRecentQuery(term: string): void {
+  const clean = term.trim()
+  if (!clean) return
+  const next = [clean, ...recentQueries.value.filter((q) => q !== clean)].slice(0, MAX_RECENT_SEARCHES)
+  recentQueries.value = next
+  try {
+    window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next))
+  } catch {
+    // Ignore storage quota / privacy mode failures.
+  }
+}
+
+function clearRecentQueries(): void {
+  recentQueries.value = []
+  try {
+    window.localStorage.removeItem(RECENT_STORAGE_KEY)
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+function pickRecentQuery(term: string): void {
+  keyword.value = term
+  search()
+}
 
 const isContentMode = computed(() => searchMode.value === 'content' && insightsEnabled.value)
 
 const subtitle = computed(() =>
   isContentMode.value
-    ? '按已缓存网页正文进行关键词匹配（非向量或语义检索），回车开始；点击结果打开详情'
-    : '按书签标题或地址进行关键词匹配，回车开始；点击结果打开详情',
+    ? '按已缓存网页正文进行关键词匹配（输入自动检索，点击结果打开详情）'
+    : '按书签标题或地址进行关键词匹配（输入自动检索，点击结果打开详情）',
 )
 
 const placeholder = computed(() =>
-  isContentMode.value ? '输入正文关键词（仅检索已抓取缓存的页面），回车搜索' : '输入书签标题或地址关键词，回车搜索',
+  isContentMode.value ? '输入正文关键词（仅检索已抓取缓存的页面）' : '输入书签标题或地址关键词…',
 )
 
 const namesOf = (row: ResourceRow): string => (row.source_names ?? []).join('、')
@@ -108,15 +150,24 @@ async function load(): Promise<void> {
   }
 }
 
-function search(): void {
+function search(saveHistory = true): void {
+  if (debounceTimer !== null) {
+    window.clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
   const next = keyword.value.trim()
   if (!next) return
   if (next !== query.value) page.value = 1
   query.value = next
+  if (saveHistory) recordRecentQuery(next)
   void load()
 }
 
 function clearSearch(): void {
+  if (debounceTimer !== null) {
+    window.clearTimeout(debounceTimer)
+    debounceTimer = null
+  }
   requestSeq++
   query.value = ''
   rows.value = []
@@ -149,6 +200,7 @@ function onPageSize(size: number): void {
 }
 
 onMounted(() => {
+  loadRecentQueries()
   inputRef.value?.focus()
   void api.insights
     .status()
@@ -158,6 +210,23 @@ onMounted(() => {
     .catch(() => {
       insightsEnabled.value = false
     })
+})
+
+onBeforeUnmount(() => {
+  if (debounceTimer !== null) window.clearTimeout(debounceTimer)
+})
+
+watch(keyword, (val) => {
+  if (debounceTimer !== null) window.clearTimeout(debounceTimer)
+  const trimmed = val.trim()
+  if (!trimmed) {
+    clearSearch()
+    return
+  }
+  debounceTimer = window.setTimeout(() => {
+    debounceTimer = null
+    search(false)
+  }, 350)
 })
 
 // The rows on screen go stale when something is edited or undone, e.g. in the drawer.
@@ -211,7 +280,21 @@ watch(revision, () => {
         @keyup.enter="onEnter"
         @clear="clearSearch"
       />
-      <el-button size="large" type="primary" :icon="Search" @click="search">搜索</el-button>
+      <el-button size="large" type="primary" :icon="Search" @click="search(true)">搜索</el-button>
+    </div>
+
+    <div v-if="!query && recentQueries.length > 0" class="search-recent">
+      <span class="search-recent-label">最近搜索：</span>
+      <button
+        v-for="term in recentQueries"
+        :key="term"
+        type="button"
+        class="search-recent-chip"
+        @click="pickRecentQuery(term)"
+      >
+        {{ term }}
+      </button>
+      <el-button link size="small" @click="clearRecentQueries">清空</el-button>
     </div>
 
     <div class="search-panel">
@@ -399,6 +482,35 @@ watch(revision, () => {
   display: flex;
   gap: var(--space-3);
   max-width: 780px;
+}
+
+.search-recent {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: 780px;
+}
+
+.search-recent-label {
+  font-size: var(--text-12);
+  color: var(--text-3);
+}
+
+.search-recent-chip {
+  padding: 2px 10px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  background: var(--bg-elev);
+  color: var(--text-2);
+  font-size: var(--text-12);
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.search-recent-chip:hover {
+  border-color: var(--brand);
+  color: var(--brand);
 }
 
 .search-panel {

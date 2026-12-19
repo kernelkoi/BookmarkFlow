@@ -8,6 +8,7 @@ import { reportError } from '../utils/ui'
 const props = defineProps<{
   modelValue: boolean
   editingTask: MonitorTaskView | null
+  prefill?: { url?: string; name?: string } | null
 }>()
 
 const emit = defineEmits<{
@@ -39,6 +40,40 @@ const saving = ref(false)
 const loadingResources = ref(false)
 const resourceOptions = ref<ResourceRow[]>([])
 const targetSource = ref<'url' | 'bookmark'>('url')
+const urlCleanNote = ref('')
+
+const TRACKING_PARAMS = new Set(['fbclid', 'gclid', 'spm', 'ref'])
+
+function normalizeDirectUrl(): void {
+  const raw = form.url.trim()
+  urlCleanNote.value = ''
+  if (!raw) return
+  let candidate = raw
+  const notes: string[] = []
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(candidate)) {
+    candidate = `https://${candidate}`
+    notes.push('已自动补全 https://')
+  }
+  try {
+    const parsed = new URL(candidate)
+    if (parsed.hash) {
+      parsed.hash = ''
+      notes.push('已移除页内锚点')
+    }
+    let strippedTracking = false
+    for (const key of [...parsed.searchParams.keys()]) {
+      if (key.toLowerCase().startsWith('utm_') || TRACKING_PARAMS.has(key.toLowerCase())) {
+        parsed.searchParams.delete(key)
+        strippedTracking = true
+      }
+    }
+    if (strippedTracking) notes.push('已清理追踪参数')
+    form.url = parsed.toString()
+    urlCleanNote.value = notes.join('，')
+  } catch {
+    form.url = raw
+  }
+}
 
 const form = reactive({
   resource_id: undefined as number | undefined,
@@ -93,8 +128,8 @@ watch(
     } else {
       targetSource.value = 'url'
       form.resource_id = undefined
-      form.url = ''
-      form.name = ''
+      form.url = props.prefill?.url ?? ''
+      form.name = props.prefill?.name ?? ''
       form.mode = 'links'
       form.keyword = ''
       form.selector = ''
@@ -103,6 +138,8 @@ watch(
       form.interval_seconds = 300
       form.max_retries = 5
       form.authorize_url = true
+      urlCleanNote.value = ''
+      if (form.url) normalizeDirectUrl()
       searchBookmarks('')
     }
   },
@@ -156,6 +193,7 @@ async function submit(): Promise<void> {
       })
       ElMessage.success('监控任务已创建')
     } else {
+      normalizeDirectUrl()
       if (!form.url.trim()) {
         ElMessage.warning('请输入目标公开 HTTPS 网址')
         return
@@ -204,8 +242,12 @@ async function submit(): Promise<void> {
             v-model="form.url"
             placeholder="https://example.com/releases"
             clearable
+            @blur="normalizeDirectUrl"
           />
-          <div class="mf-hint">仅支持标准 443 端口、无查询参数与凭据的公开 HTTPS 地址</div>
+          <div class="mf-hint">
+            仅支持标准 443 端口、无查询参数与凭据的公开 HTTPS 地址（粘贴时会自动补全协议并清理锚点/追踪参数）
+          </div>
+          <div v-if="urlCleanNote" class="mf-clean-note">{{ urlCleanNote }}</div>
         </el-form-item>
 
         <el-form-item v-else label="选择已有收藏（仅显示 HTTPS 资源）" required>
@@ -341,6 +383,13 @@ async function submit(): Promise<void> {
 .mf-hint {
   margin-top: 4px;
   color: var(--text-3);
+  font-size: var(--text-12);
+  line-height: 1.4;
+}
+
+.mf-clean-note {
+  margin-top: 4px;
+  color: var(--brand);
   font-size: var(--text-12);
   line-height: 1.4;
 }

@@ -4,6 +4,13 @@ import { ElMessage } from 'element-plus'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { NotificationChannelView } from '../api/types'
+import {
+  type DesktopConfig,
+  getDesktopConfig,
+  isDesktopApp,
+  sendTestNativeNotification,
+  setDesktopConfig,
+} from '../utils/desktop'
 import { reportError } from '../utils/ui'
 
 const props = defineProps<{ modelValue: boolean }>()
@@ -24,11 +31,13 @@ const EVENT_KIND_OPTIONS = [
 
 const CHANNEL_TYPE_LABELS: Record<string, string> = {
   in_app: '应用内消息中心',
-  windows_toast: 'Windows 原生通知（预留）',
-  webhook: 'Webhook（预留）',
-  feishu: '飞书机器人（预留）',
+  windows_toast: 'Windows 原生通知',
+  webhook: 'Webhook（即将支持）',
+  feishu: '飞书机器人（即将支持）',
 }
 
+const desktopMode = isDesktopApp()
+const desktopConfig = ref<DesktopConfig | null>(null)
 const activeTab = ref<'rules' | 'channels'>('rules')
 const loading = ref(false)
 const savingRule = ref(false)
@@ -45,7 +54,7 @@ const ruleForm = reactive({
 })
 
 const newChannel = reactive({
-  channel_type: 'windows_toast' as 'windows_toast' | 'webhook' | 'feishu',
+  channel_type: 'webhook' as 'windows_toast' | 'webhook' | 'feishu',
   name: '',
   webhook_url: '',
   secret: '',
@@ -54,9 +63,10 @@ const newChannel = reactive({
 async function loadAll(): Promise<void> {
   loading.value = true
   try {
-    const [rule, chList] = await Promise.all([
+    const [rule, chList, dtCfg] = await Promise.all([
       api.insights.getNotificationRule(0),
       api.insights.listNotificationChannels(),
+      desktopMode ? getDesktopConfig().catch(() => null) : Promise.resolve(null),
     ])
     ruleForm.enabled = rule.enabled
     ruleForm.kinds = [...rule.kinds]
@@ -65,10 +75,33 @@ async function loadAll(): Promise<void> {
     ruleForm.quiet_start_hour = rule.quiet_start_hour ?? 23
     ruleForm.quiet_end_hour = rule.quiet_end_hour ?? 7
     channels.value = chList
+    desktopConfig.value = dtCfg
   } catch (err) {
     reportError(err)
   } finally {
     loading.value = false
+  }
+}
+
+async function toggleDesktopNativeToast(enabled: boolean): Promise<void> {
+  if (!desktopConfig.value) return
+  try {
+    const saved = await setDesktopConfig({
+      ...desktopConfig.value,
+      native_notifications: enabled,
+    })
+    if (saved) desktopConfig.value = saved
+    ElMessage.success(enabled ? '已开启 Windows 原生桌面通知' : '已关闭 Windows 原生桌面通知')
+  } catch (err) {
+    reportError(err)
+  }
+}
+
+async function testDesktopToast(): Promise<void> {
+  try {
+    await sendTestNativeNotification()
+  } catch (err) {
+    reportError(err)
   }
 }
 
@@ -204,17 +237,31 @@ async function deleteChannel(id: number): Promise<void> {
       </el-tab-pane>
 
       <el-tab-pane label="通知渠道扩展" name="channels">
+        <div v-if="desktopMode && desktopConfig" class="ns-desktop-box">
+          <div class="ns-desktop-info">
+            <div class="ns-desktop-title">Windows 原生桌面通知</div>
+            <div class="ns-desktop-desc">监控发现新变化时直接推送系统通知横幅（已接入桌面端）</div>
+          </div>
+          <div class="ns-desktop-actions">
+            <el-button size="small" @click="testDesktopToast">测试通知</el-button>
+            <el-switch
+              :model-value="desktopConfig.native_notifications"
+              @change="(v: string | number | boolean) => toggleDesktopNativeToast(Boolean(v))"
+            />
+          </div>
+        </div>
+
         <p class="ns-intro">
-          应用内消息中心默认启用并始终可用。以下预留 Windows 原生通知、Webhook 与飞书机器人扩展接口，
+          应用内消息中心默认启用并始终可用。以下 Webhook 与飞书机器人渠道目前仅保存配置（即将支持自动外发），
           敏感凭据在展示时自动打码，且从备份恢复时自动禁用外部渠道。
         </p>
 
         <div class="ns-ch-form">
           <div class="ns-ch-row">
             <el-select v-model="newChannel.channel_type" size="small" style="width: 190px">
-              <el-option label="Windows 原生通知" value="windows_toast" />
-              <el-option label="Webhook" value="webhook" />
-              <el-option label="飞书机器人" value="feishu" />
+              <el-option v-if="!desktopMode" label="Windows 原生通知（仅桌面端）" value="windows_toast" />
+              <el-option label="Webhook（即将支持）" value="webhook" />
+              <el-option label="飞书机器人（即将支持）" value="feishu" />
             </el-select>
             <el-input
               v-model="newChannel.name"
@@ -229,7 +276,7 @@ async function deleteChannel(id: number): Promise<void> {
               :loading="savingChannel"
               @click="addChannel"
             >
-              预留配置
+              保存配置
             </el-button>
           </div>
           <div
@@ -305,6 +352,36 @@ async function deleteChannel(id: number): Promise<void> {
   font-size: var(--text-12);
   color: var(--text-2);
   line-height: 1.5;
+}
+
+.ns-desktop-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  margin-bottom: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--bg-elev);
+}
+
+.ns-desktop-title {
+  font-size: var(--text-13);
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ns-desktop-desc {
+  font-size: var(--text-12);
+  color: var(--text-2);
+}
+
+.ns-desktop-actions {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: var(--space-3);
 }
 
 .ns-ch-form {
