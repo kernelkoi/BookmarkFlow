@@ -7,6 +7,20 @@ const proxyRule = { target: backend, changeOrigin: true }
 
 export default defineConfig({
   plugins: [vue()],
+  build: {
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return undefined
+          if (id.includes('@element-plus/icons-vue')) return 'vendor-icons'
+          if (id.includes('element-plus')) return 'vendor-element-plus'
+          if (id.includes('vue-router') || id.includes('vue')) return 'vendor-vue'
+          if (id.includes('axios')) return 'vendor-http'
+          return 'vendor'
+        },
+      },
+    },
+  },
   server: {
     port: 5173,
     proxy: {

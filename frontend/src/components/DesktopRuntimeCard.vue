@@ -23,6 +23,7 @@ const config = ref<DesktopConfig>({
 })
 const restarting = ref(false)
 let pollTimer: number | null = null
+let restartRefreshTimer: number | null = null
 
 const STATE_LABELS: Record<string, { label: string; cls: string }> = {
   running: { label: '后端运行中', cls: 'bf-pill--ok' },
@@ -32,10 +33,18 @@ const STATE_LABELS: Record<string, { label: string; cls: string }> = {
   stopped: { label: '已停止', cls: 'bf-pill--muted' },
 }
 
-async function refresh(): Promise<void> {
+async function refreshStatus(): Promise<void> {
   if (!visible) return
   try {
     backend.value = await getBackendStatus()
+  } catch {
+    // Ignore transient IPC errors while shell is initializing.
+  }
+}
+
+async function loadConfig(): Promise<void> {
+  if (!visible) return
+  try {
     const cfg = await getDesktopConfig()
     if (cfg) config.value = cfg
   } catch {
@@ -59,6 +68,11 @@ async function onRestart(): Promise<void> {
   try {
     backend.value = await restartBackend()
     ElMessage.success('已触发后端重启')
+    if (restartRefreshTimer !== null) window.clearTimeout(restartRefreshTimer)
+    restartRefreshTimer = window.setTimeout(() => {
+      restartRefreshTimer = null
+      void refreshStatus()
+    }, 1500)
   } catch (err) {
     reportError(err)
   } finally {
@@ -76,12 +90,14 @@ async function onTestToast(): Promise<void> {
 
 onMounted(() => {
   if (!visible) return
-  void refresh()
-  pollTimer = window.setInterval(refresh, 5000)
+  void loadConfig()
+  void refreshStatus()
+  pollTimer = window.setInterval(refreshStatus, 5000)
 })
 
 onBeforeUnmount(() => {
   if (pollTimer !== null) window.clearInterval(pollTimer)
+  if (restartRefreshTimer !== null) window.clearTimeout(restartRefreshTimer)
 })
 </script>
 
@@ -89,13 +105,12 @@ onBeforeUnmount(() => {
   <section v-if="visible" class="dt-card">
     <div class="dt-head">
       <div class="dt-title">桌面端后台运行</div>
-      <span
-        v-if="backend"
-        class="bf-pill"
-        :class="STATE_LABELS[backend.state]?.cls ?? 'bf-pill--muted'"
-      >
-        {{ STATE_LABELS[backend.state]?.label ?? backend.state }}
-      </span>
+      <div v-if="backend" class="dt-badges">
+        <span v-if="backend.port > 0" class="dt-port">127.0.0.1:{{ backend.port }}</span>
+        <span class="bf-pill" :class="STATE_LABELS[backend.state]?.cls ?? 'bf-pill--muted'">
+          {{ STATE_LABELS[backend.state]?.label ?? backend.state }}
+        </span>
+      </div>
     </div>
 
     <div v-if="backend?.last_error" class="dt-error">
@@ -159,6 +174,18 @@ onBeforeUnmount(() => {
   font-size: var(--text-14);
   font-weight: 600;
   color: var(--text);
+}
+
+.dt-badges {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.dt-port {
+  font-family: var(--font-mono, monospace);
+  font-size: var(--text-12);
+  color: var(--text-2);
 }
 
 .dt-error {

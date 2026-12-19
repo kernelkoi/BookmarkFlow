@@ -152,6 +152,12 @@ try {
     $null = Invoke-Check 'TypeScript' $frontend $nodePath @(
         'node_modules/vue-tsc/bin/vue-tsc.js', '--noEmit'
     ) $frontendSkip
+    $frontendTests = @(
+        Get-ChildItem -Path (Join-Path $frontend 'tests') -Filter '*.test.mjs' -ErrorAction SilentlyContinue |
+            Sort-Object Name |
+            ForEach-Object { "tests/$($_.Name)" }
+    )
+    $null = Invoke-Check 'Frontend tests' $frontend $nodePath (@('--test') + $frontendTests) $frontendSkip
     $buildSkip = if ($frontendSkip) { $frontendSkip } elseif ($Mode -eq 'Quick') { 'mode' }
     $built = Invoke-Check 'Vite build' $frontend $nodePath @(
         'node_modules/vite/bin/vite.js', 'build', '--outDir', $env:BOOKMARKFLOW_RELEASE_DIST, '--emptyOutDir'
