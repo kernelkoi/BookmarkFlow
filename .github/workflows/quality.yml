@@ -70,3 +70,7 @@ jobs:
         run: rustfmt --edition 2021 --check desktop/src-tauri/src/main.rs desktop/src-tauri/build.rs
       - name: Cargo check (locked)
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Cargo clippy (locked)
+        run: cargo clippy --locked --all-targets --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Cargo test (locked)
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml

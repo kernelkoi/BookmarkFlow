@@ -1,7 +1,7 @@
 use crate::config::{app_data_root, DesktopConfig};
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -340,7 +340,7 @@ fn pick_loopback_port(preferred: u16) -> u16 {
         .unwrap_or(preferred)
 }
 
-fn spawn_backend_process(port: u16, data_dir: &PathBuf) -> Result<Child, String> {
+fn spawn_backend_process(port: u16, data_dir: &Path) -> Result<Child, String> {
     let mut cmd = resolve_sidecar_command(port)?;
     cmd.env("BOOKMARKFLOW_HOST", "127.0.0.1")
         .env("BOOKMARKFLOW_PORT", port.to_string())
