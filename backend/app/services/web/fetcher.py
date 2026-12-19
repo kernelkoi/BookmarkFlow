@@ -343,6 +343,14 @@ class SafeFetcher:
             raise FetchError("url_not_allowed", "目标地址不在允许访问清单中，已拒绝请求")
         return normalized
 
+    def _check_current_grants(self, start_url: str, current_url: str) -> None:
+        # Initial grants cap authority. Recheck the original and current targets
+        # after queueing and DNS without holding a database lock over network I/O.
+        if self._extra_allowlist_provider is not None:
+            allowed = self.allowed_urls
+            if start_url not in allowed or current_url not in allowed:
+                raise FetchError("url_not_allowed", "网址授权已变更，请重新检查授权")
+
     def _fetch_with_redirects(
         self,
         start_url: str,
@@ -355,6 +363,7 @@ class SafeFetcher:
     ) -> FetchResult:
         current_url = start_url
         for hop in range(self._max_redirects + 1):
+            self._check_current_grants(start_url, current_url)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise FetchError("timeout", "网络请求超时")
@@ -362,6 +371,10 @@ class SafeFetcher:
             parsed = urlsplit(current_url)
             hostname = parsed.hostname or ""
             pinned_ip = _resolve_public_ip(hostname, self._resolver)
+            self._check_current_grants(start_url, current_url)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise FetchError("timeout", "网络请求超时")
 
             headers: dict[str, str] = {
                 "Host": parsed.netloc,

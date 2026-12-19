@@ -591,6 +591,17 @@ export interface AllowlistEntryView {
   created_at: number | null
 }
 
+export interface MonitorPreview {
+  http_status: number
+  matched: boolean
+  summary: string
+  sample: string
+}
+
+export type MonitorPreviewIn = Pick<CreateMonitorIn, 'resource_id' | 'mode' | 'keyword' | 'config'> & {
+  url: string
+}
+
 export interface CreateMonitorIn {
   resource_id?: number
   url?: string

@@ -6,7 +6,7 @@ import { api } from '../api'
 import type { AllowlistEntryView } from '../api/types'
 import { reportError } from '../utils/ui'
 
-const props = defineProps<{ modelValue: boolean }>()
+const props = defineProps<{ modelValue: boolean; prefillUrl?: string }>()
 const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
   (e: 'changed'): void
@@ -32,7 +32,11 @@ async function load(): Promise<void> {
 watch(
   () => props.modelValue,
   (open) => {
-    if (open) load()
+    if (open) {
+      newUrl.value = props.prefillUrl ?? ''
+      newLabel.value = ''
+      load()
+    }
   },
 )
 

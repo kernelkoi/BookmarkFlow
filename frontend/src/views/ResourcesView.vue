@@ -147,8 +147,8 @@ const view = shallowRef<View>({ kind: 'ws', folderId: null })
 const dropKey = ref<string | null>(null)
 
 const parents = new Map<string, TreeNodeModel | null>()
-/** Folder trees of the sources that have been expanded. */
-const sourceTrees = new Map<number, TreeNodeModel[]>()
+/** Keep the API snapshot separate: el-tree splices nodes out of its data even on copy. */
+const sourceTrees = new Map<number, FolderNode[]>()
 /** Revision and order fidelity of sources read so far; a legacy source has no revision. */
 const sourceMeta = new Map<number, SourceMeta>()
 const loadingSources = new Set<number>()
@@ -193,7 +193,7 @@ function sourceRoot(source: SourceInfo): TreeNodeModel {
     folderCount: source.folder_count,
   }
   const loaded = sourceTrees.get(source.id)
-  if (loaded) root.children = loaded
+  if (loaded) root.children = sourceNodes(source.id, loaded)
   else if (source.folder_count > 0) root.children = [{ key: `ph-${source.id}`, kind: 'placeholder', label: '加载中…' }]
   return root
 }
@@ -220,8 +220,8 @@ function expandedKeys(): string[] {
 /** Re-read a cached source tree; a source that is gone drops out of the cache. */
 async function reloadSourceTree(sourceId: number, seq: number): Promise<void> {
   try {
-    const nodes = sourceNodes(sourceId, await api.sources.tree(sourceId))
-    if (seq === treeSeq) sourceTrees.set(sourceId, nodes)
+    const folders = await api.sources.tree(sourceId)
+    if (seq === treeSeq) sourceTrees.set(sourceId, folders)
   } catch {
     if (seq !== treeSeq) return
     sourceTrees.delete(sourceId)
@@ -294,8 +294,9 @@ async function loadSourceTree(sourceId: number): Promise<void> {
   if (loadingSources.has(sourceId)) return
   loadingSources.add(sourceId)
   try {
-    const nodes = sourceNodes(sourceId, await api.sources.tree(sourceId))
-    sourceTrees.set(sourceId, nodes)
+    const folders = await api.sources.tree(sourceId)
+    sourceTrees.set(sourceId, folders)
+    const nodes = sourceNodes(sourceId, folders)
     treeRef.value?.updateKeyChildren(`src-${sourceId}`, nodes)
     const map = new Map(index.value)
     register(nodes, index.value.get(`src-${sourceId}`) ?? null, map)
@@ -1301,7 +1302,10 @@ function onPanelDragLeave(event: DragEvent): void {
 }
 
 function onPanelDrop(event: DragEvent): void {
-  if (!draggedRow) return
+  if (!draggedRow) {
+    treeDropKey = rowDropTarget(event)?.key ?? null
+    return
+  }
   event.preventDefault()
   event.stopPropagation()
   const row = draggedRow
@@ -1459,8 +1463,16 @@ function rowClassName({ row }: { row: Row }): string {
 
 // --- tree nodes (el-tree's own dragging) ---
 
+// el-tree emits node-drop on dragend even when the pointer left the tree or Esc cancelled.
+let treeDropKey: string | null = null
+
+function onNodeDragStart(): void {
+  treeDropKey = null
+}
+
 /** Workspace folders move; source folders, roots included, are copied as a whole. */
 const allowDrag: AllowDragFunction = (dragging) => {
+  if (acting.value) return false
   const kind = modelOf(dragging.data).kind
   return kind === 'ws-folder' || kind === 'source' || kind === 'source-folder'
 }
@@ -1493,7 +1505,12 @@ function onNodeDrop(draggingNode: DragNode, dropNode: DragNode, dropType: NodeDr
   const drag = toRaw(modelOf(draggingNode.data))
   const target = toRaw(modelOf(dropNode.data))
   const targetFolderId = dropType === 'inner' ? folderIdOf(target) : folderIdOf(parents.get(target.key) ?? null)
-  if (targetFolderId === null) return
+  if (treeDropKey !== target.key || targetFolderId === null || acting.value) {
+    // Discard the optimistic move without writing to the workspace or the undo history.
+    void loadTree().catch(reportError)
+    return
+  }
+  acting.value = true
   void (async () => {
     try {
       if (drag.kind === 'ws-folder') {
@@ -1532,6 +1549,8 @@ function onNodeDrop(draggingNode: DragNode, dropNode: DragNode, dropType: NodeDr
       } else {
         reportError(error)
       }
+    } finally {
+      acting.value = false
     }
     // el-tree has already moved the node on screen; rebuild it from the server either way.
     await invalidate()
@@ -1614,6 +1633,7 @@ watch(
         :current-node-key="currentKey"
         @node-click="onNodeClick"
         @node-expand="onNodeExpand"
+        @node-drag-start="onNodeDragStart"
         @node-drop="onNodeDrop"
       >
         <template #default="{ data }">

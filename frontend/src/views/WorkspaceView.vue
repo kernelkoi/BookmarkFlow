@@ -45,6 +45,7 @@ const mcpExpanded = ref(false)
 const showMcpConfig = ref(false)
 const backupsOpen = ref(false)
 const backupsLoading = ref(false)
+const backupsFailed = ref(false)
 const backups = ref<BackupInfo[]>([])
 const importRef = ref<InstanceType<typeof ImportDialog>>()
 
@@ -56,10 +57,14 @@ function formatBytes(bytes: number): string {
 
 async function openBackups(): Promise<void> {
   backupsOpen.value = true
+  if (backupsLoading.value) return
+  backupsFailed.value = false
+  backups.value = []
   backupsLoading.value = true
   try {
     backups.value = await api.system.backups()
   } catch (error) {
+    backupsFailed.value = true
     reportError(error)
   } finally {
     backupsLoading.value = false
@@ -396,14 +401,14 @@ watch(revision, () => {
 
     <el-dialog v-model="backupsOpen" title="本地自动备份" width="580px">
       <p class="ws-backup-hint">
-        每次重导、移除来源或版本升级前，系统都会在本机自动保存一份 SQLite 快照，保障数据可回退。
+        这里仅列出数据目录中 backups 文件夹的轮换备份。升级前的固定备份单独保存在 backups-migration 文件夹。
       </p>
       <el-table
         v-loading="backupsLoading"
         :data="backups"
         size="small"
         max-height="320"
-        empty-text="还没有自动备份记录"
+        :empty-text="backupsFailed ? '备份列表加载失败' : '还没有轮换备份记录'"
       >
         <el-table-column prop="filename" label="备份文件" min-width="220" show-overflow-tooltip />
         <el-table-column label="大小" width="96" align="right">
@@ -415,7 +420,17 @@ watch(revision, () => {
           </template>
         </el-table-column>
       </el-table>
+      <details class="ws-restore">
+        <summary>如何安全恢复备份</summary>
+        <ol>
+          <li>核对文件名、时间和大小。列表仅显示文件信息，未校验备份完整性。</li>
+          <li>完全退出桌面端（含托盘），停止服务，关闭数据库工具，再另存当前数据目录。</li>
+          <li>按用户手册第六节，使用相同库版本和数据目录执行 --restore，传入备份绝对路径。请勿直接覆盖数据库文件。</li>
+          <li>恢复 v4 后，先核对授权网站和通知渠道，再手动恢复监控任务。</li>
+        </ol>
+      </details>
       <template #footer>
+        <el-button v-if="backupsFailed" @click="openBackups">重试</el-button>
         <el-button @click="backupsOpen = false">关闭</el-button>
       </template>
     </el-dialog>
@@ -533,6 +548,18 @@ watch(revision, () => {
 
 .ws-mcp-desc--compact {
   margin-bottom: 0;
+}
+
+.ws-restore {
+  margin-top: var(--space-4);
+  color: var(--text-2);
+  font-size: var(--text-13);
+  line-height: 1.6;
+}
+
+.ws-restore summary {
+  cursor: pointer;
+  color: var(--brand);
 }
 
 .ws-backup-hint {

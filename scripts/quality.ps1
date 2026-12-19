@@ -145,7 +145,8 @@ try {
     $criticalSkip = if ($pytestSkip) { $pytestSkip } elseif ($Mode -notin @('Critical', 'Release')) { 'mode' }
     $null = Invoke-Check 'Critical regressions' $backend $python ($pytest + @(
         '--basetemp', (Join-Path $temp 'critical'), 'tests/test_db.py', 'tests/test_backup.py',
-        'tests/test_api_system.py', 'tests/test_history.py', 'tests/test_critical_regressions.py'
+        'tests/test_api_system.py', 'tests/test_history.py', 'tests/test_critical_regressions.py',
+        'tests/test_monitor_preview.py', 'tests/test_web_fetcher.py'
     )) $criticalSkip
 
     # Resolve local binaries directly: never substitute a package from npm cache or global PATH.

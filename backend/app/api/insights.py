@@ -8,7 +8,7 @@ from __future__ import annotations
 from dataclasses import asdict
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_db, get_fetcher, get_scheduler
@@ -31,6 +31,20 @@ class FetchRequest(BaseModel):
 
 class GenerateCardRequest(BaseModel):
     force: bool = False
+
+
+class PreviewConfig(BaseModel, extra="forbid"):
+    selector: str = Field(default="", max_length=200)
+    json_path: str = Field(default="", max_length=200)
+    expected_status: int = Field(default=200, ge=100, le=599, strict=True)
+
+
+class PreviewMonitorRequest(BaseModel, extra="forbid"):
+    resource_id: int | None = Field(default=None, ge=1, le=2**63 - 1, strict=True)
+    url: str = Field(min_length=1, max_length=2048)
+    mode: str = Field(default="links", min_length=1, max_length=32)
+    keyword: str = Field(default="", max_length=200)
+    config: PreviewConfig = Field(default_factory=PreviewConfig)
 
 
 class UpsertMonitorRequest(BaseModel):
@@ -212,6 +226,17 @@ def get_monitors(
     return {"items": [asdict(item) for item in items]}
 
 
+@router.post("/monitors/preview")
+def preview_monitor(
+    body: PreviewMonitorRequest, db: DbDep, fetcher: FetcherDep, response: Response
+) -> monitors.MonitorPreview:
+    response.headers["Cache-Control"] = "no-store"
+    return monitors.preview_monitor(
+        db, fetcher, resource_id=body.resource_id, url=body.url,
+        mode=body.mode, keyword=body.keyword, config=body.config.model_dump(),
+    )
+
+
 @router.post("/monitors")
 def upsert_monitor(body: UpsertMonitorRequest, db: DbDep) -> dict[str, Any]:
     if body.resource_id is None and not (body.url and body.url.strip()):
@@ -220,6 +245,7 @@ def upsert_monitor(body: UpsertMonitorRequest, db: DbDep) -> dict[str, Any]:
         task = monitors.upsert_monitor_task(
             db,
             body.resource_id,
+            expected_url=body.url,
             name=body.name,
             mode=body.mode,
             keyword=body.keyword,

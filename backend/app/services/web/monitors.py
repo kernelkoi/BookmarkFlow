@@ -17,13 +17,20 @@ from app.db import INSIGHTS_SCHEMA_VERSION, Database
 from app.errors import ApiError
 from app.services.library.resources import get_or_create_resource
 from app.services.web.allowlist import upsert_allowlist_url
-from app.services.web.content import ContentError, PageLink, normalize_public_https_url
+from app.services.web.content import (
+    ContentError,
+    PageLink,
+    extract_page,
+    normalize_public_https_url,
+)
 from app.services.web.extractors import (
+    RssEntry,
     build_text_diff,
     extract_json_value,
     extract_rss_entries,
     extract_selector_text,
     parse_css_selector_list,
+    parse_json_path,
 )
 from app.services.web.fetcher import FetchError, FetchResult, SafeFetcher
 from app.services.web.notifications import (
@@ -38,9 +45,16 @@ logger = logging.getLogger(__name__)
 MIN_INTERVAL_SECONDS = 60
 MAX_INTERVAL_SECONDS = 86_400
 MAX_BACKOFF_SECONDS = 86_400
-VALID_MODES = frozenset(
-    {"availability", "links", "keyword", "page_text", "selector", "json_api", "rss"}
-)
+_ACCEPT = {
+    "availability": "text/html, */*;q=0.5",
+    "links": "text/html",
+    "keyword": "text/html",
+    "page_text": "text/html",
+    "selector": "text/html",
+    "json_api": "application/json, text/plain",
+    "rss": "application/rss+xml, application/atom+xml, application/xml, text/xml",
+}
+VALID_MODES = frozenset(_ACCEPT)
 
 
 @dataclass(frozen=True, slots=True)
@@ -255,6 +269,12 @@ def _matches_keyword(link: PageLink, keyword: str) -> bool:
     return needle in link.text.lower() or needle in link.url.lower()
 
 
+def _matches_feed(entry: RssEntry, needle: str) -> bool:
+    return not needle or any(
+        needle in field.lower() for field in (entry.title, entry.summary, entry.url)
+    )
+
+
 def _matches_text_keyword(text: str, keyword: str) -> list[str]:
     needle = keyword.strip().lower()
     if not needle:
@@ -278,6 +298,7 @@ def upsert_monitor_task(
     db: Database,
     resource_id: int,
     *,
+    expected_url: str | None = None,
     name: str = "",
     mode: str = "links",
     keyword: str = "",
@@ -313,6 +334,8 @@ def upsert_monitor_task(
         raw_url = str(res_row["url"])
         try:
             normalized = normalize_public_https_url(raw_url, check_length=True)
+            if expected_url is not None and normalized != normalize_public_https_url(expected_url):
+                raise ApiError(409, "resource_url_changed", "收藏网址已变更，请刷新后重试")
         except ContentError as exc:
             raise ApiError(400, exc.code, exc.message) from None
         if normalized is None:
@@ -452,6 +475,7 @@ def create_monitor_for_url(
     return upsert_monitor_task(
         db,
         resource_id,
+        expected_url=normalized,
         name=name,
         mode=mode,
         keyword=keyword,
@@ -782,6 +806,108 @@ def _fetch_raw_outside_tx(
         return None, exc
 
 
+@dataclass(frozen=True, slots=True)
+class MonitorPreview:
+    http_status: int
+    matched: bool
+    summary: str
+    sample: str = ""
+
+
+def _preview_content(
+    result: FetchResult, url: str, mode: str, keyword: str, config: Mapping[str, Any]
+) -> MonitorPreview:
+    if result.not_modified:
+        raise ApiError(502, "unexpected_not_modified", "站点未返回正文，无法预览")
+    body, media = result.body, result.content_type
+    if mode == "selector":
+        text, _ = extract_selector_text(body, media, config["selector"])
+        summary = "已提取选中区域" if text.strip() else "选择器未匹配到可见文本"
+    elif mode == "json_api":
+        text, _ = extract_json_value(body, media, config["json_path"])
+        if not text.strip():
+            summary = "字段值为空字符串" if not text else "字段值仅含空白字符"
+            return MonitorPreview(result.status_code, True, summary)
+        summary = "已提取 JSON 值"
+    elif mode == "rss":
+        entries = extract_rss_entries(body, media, url)
+        needle = keyword.strip().lower()
+        items = [e.title or e.url or e.summary for e in entries if _matches_feed(e, needle)]
+        summary = f"命中 {len(items)} / {len(entries)} 条订阅"
+        text = "\n".join(items)
+    else:
+        page = extract_page(body, url=result.final_url, content_type=media)
+        if mode == "links":
+            items = [p.text or p.url for p in page.links if _matches_keyword(p, keyword)]
+            summary = f"命中 {len(items)} / {len(page.links)} 条链接"
+            text = "\n".join(items)
+        elif mode == "keyword":
+            hits = _matches_text_keyword(f"{page.title}\n{page.text}", keyword)
+            summary = f"命中 {len(hits)} 行（最多统计 20 行）"
+            text = "\n".join(hits)
+            # A long paragraph may match far beyond the start of the sample.
+            pos = text.lower().find(keyword.strip().lower())
+            if pos > 100:
+                text = "…" + text[pos - 100:]
+        else:
+            text = page.text
+            summary = f"已提取 {len(text)} 字正文" if text.strip() else "未提取到正文"
+    sample = text if len(text) <= 500 else text[:499] + "…"
+    return MonitorPreview(result.status_code, bool(text.strip()), summary, sample)
+
+
+def preview_monitor(
+    db: Database,
+    fetcher: SafeFetcher,
+    *,
+    resource_id: int | None,
+    url: str,
+    mode: str,
+    keyword: str,
+    config: Mapping[str, Any],
+) -> MonitorPreview:
+    """One explicit read using existing grants. Never claim a task or persist a snapshot."""
+    _require_v4(db)
+    mode, cfg = _validate_mode_and_config(mode, keyword, config)
+    try:
+        normalized = normalize_public_https_url(url)
+        if resource_id is not None:
+            with db.read_snapshot() as conn:
+                row = conn.execute(
+                    "SELECT url FROM resources WHERE id = ?", (resource_id,)
+                ).fetchone()
+                if row is None:
+                    raise ApiError(404, "resource_not_found", "找不到收藏资源")
+                if normalize_public_https_url(str(row["url"])) != normalized:
+                    raise ApiError(409, "resource_url_changed", "收藏网址已变更，请刷新后重试")
+        if mode == "json_api":
+            parse_json_path(cfg["json_path"])
+    except ContentError as exc:
+        raise ApiError(400, exc.code, exc.message) from None
+    if not normalized:
+        raise ApiError(400, "invalid_url", "请输入无凭据与查询参数的公开 HTTPS 地址（443）")
+
+    result, failure = _fetch_raw_outside_tx(fetcher, normalized, accept=_ACCEPT[mode], manual=True)
+    if mode == "availability":
+        status = result.status_code if result else failure.status_code if failure else None
+        if status is not None:
+            expected = cfg["expected_status"]
+            matched = status in (expected, 304)
+            return MonitorPreview(status, matched, "可用" if matched else f"期望 HTTP {expected}")
+    if failure is not None:
+        raise ApiError(502, failure.code, failure.message)
+    assert result is not None
+    try:
+        return _preview_content(result, normalized, mode, keyword, cfg)
+    except ContentError as exc:
+        message = (
+            "响应格式与监控模式不符" if exc.code == "unsupported_content_type" else exc.message
+        )
+        raise ApiError(422, exc.code, message) from None
+    except (ValueError, AssertionError) as exc:
+        raise ApiError(422, "invalid_content", "无法解析站点返回的内容") from exc
+
+
 def run_monitor_task(
     db: Database,
     task_id: int,
@@ -875,11 +1001,11 @@ def _run_monitor_task_core(
             fetch_api_error = exc
     elif mode == "availability":
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
-            fetcher, url, accept="text/html, */*;q=0.5", manual=manual
+            fetcher, url, accept=_ACCEPT[mode], manual=manual
         )
     elif mode == "selector":
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
-            fetcher, url, accept="text/html", manual=manual
+            fetcher, url, accept=_ACCEPT[mode], manual=manual
         )
         if raw_result is not None:
             if raw_result.not_modified:
@@ -893,7 +1019,7 @@ def _run_monitor_task_core(
                     parse_error_code = exc.code
     elif mode == "json_api":
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
-            fetcher, url, accept="application/json, text/plain", manual=manual
+            fetcher, url, accept=_ACCEPT[mode], manual=manual
         )
         if raw_result is not None:
             if raw_result.not_modified:
@@ -909,7 +1035,7 @@ def _run_monitor_task_core(
         raw_result, raw_fetch_error = _fetch_raw_outside_tx(
             fetcher,
             url,
-            accept="application/rss+xml, application/atom+xml, application/xml, text/xml",
+            accept=_ACCEPT[mode],
             manual=manual,
         )
         if raw_result is not None:
@@ -1382,11 +1508,7 @@ def _run_monitor_task_core(
                 for entry in rss_entries:
                     if entry.key in known_keys:
                         continue
-                    if needle and (
-                        needle not in entry.title.lower()
-                        and needle not in entry.summary.lower()
-                        and needle not in entry.url.lower()
-                    ):
+                    if not _matches_feed(entry, needle):
                         continue
                     ev = _insert_event(
                         conn,

@@ -70,6 +70,12 @@ const formOpen = ref(false)
 const editingTask = ref<MonitorTaskView | null>(null)
 const prefillTask = ref<{ url?: string; name?: string } | null>(null)
 const allowlistOpen = ref(false)
+const grantUrl = ref('')
+
+function openAllowlist(url = ''): void {
+  grantUrl.value = url
+  allowlistOpen.value = true
+}
 
 let pollTimer: number | null = null
 let listSeq = 0
@@ -348,7 +354,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
         </div>
 
         <div class="mc-bar-actions">
-          <el-button size="small" :icon="Key" @click="allowlistOpen = true">授权网站</el-button>
+          <el-button size="small" :icon="Key" @click="openAllowlist()">授权网站</el-button>
           <el-button size="small" :icon="Refresh" :loading="loading" @click="loadAll()">
             刷新
           </el-button>
@@ -604,9 +610,10 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
       v-model="formOpen"
       :editing-task="editingTask"
       :prefill="prefillTask"
+      @authorize="openAllowlist"
       @saved="onSaved"
     />
-    <AllowlistDialog v-model="allowlistOpen" @changed="loadAll(true)" />
+    <AllowlistDialog v-model="allowlistOpen" :prefill-url="grantUrl" @changed="loadAll(true)" />
   </div>
 </template>
 

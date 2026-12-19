@@ -352,18 +352,18 @@ def extract_selector_text(raw_bytes: bytes, content_type: str, selector: str) ->
     return combined, _sha256_text(combined)
 
 
-def _resolve_json_path(data: Any, path: str) -> Any:
+def parse_json_path(path: str) -> list[tuple[str | None, list[int]]]:
     cleaned = path.strip()
     if not cleaned:
-        return data
+        return []
     if len(cleaned) > MAX_JSON_PATH_CHARS:
         raise ContentError("invalid_json_path", "JSON 路径长度超过 200 字符")
     if cleaned.startswith("$."):
         cleaned = cleaned[2:]
     elif cleaned == "$":
-        return data
+        return []
 
-    current = data
+    steps = []
     for segment in cleaned.split("."):
         if not segment:
             raise ContentError("invalid_json_path", f"无效的 JSON 路径：{path}")
@@ -371,13 +371,19 @@ def _resolve_json_path(data: Any, path: str) -> Any:
         if m is None:
             raise ContentError("invalid_json_path", f"不支持的 JSON 路径片段：{segment}")
         key = m.group(1)
-        indices = re.findall(r"\[(\d+)\]", m.group(2) or "")
+        indices = [int(idx) for idx in re.findall(r"\[(\d+)\]", m.group(2) or "")]
+        steps.append((key, indices))
+    return steps
+
+
+def _resolve_json_path(data: Any, path: str) -> Any:
+    current = data
+    for key, indices in parse_json_path(path):
         if key:
             if not isinstance(current, dict) or key not in current:
                 raise ContentError("json_path_not_found", f"JSON 字段不存在：{path}")
             current = current[key]
-        for idx_str in indices:
-            idx = int(idx_str)
+        for idx in indices:
             if not isinstance(current, list) or idx < 0 or idx >= len(current):
                 raise ContentError("json_path_not_found", f"JSON 数组下标越界：{path}")
             current = current[idx]
