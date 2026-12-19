@@ -8,6 +8,7 @@ import { reportError } from '../utils/ui'
 const props = defineProps<{
   modelValue: boolean
   editingTask: MonitorTaskView | null
+  prefill?: { url?: string; name?: string } | null
 }>()
 
 const emit = defineEmits<{
@@ -127,8 +128,8 @@ watch(
     } else {
       targetSource.value = 'url'
       form.resource_id = undefined
-      form.url = ''
-      form.name = ''
+      form.url = props.prefill?.url ?? ''
+      form.name = props.prefill?.name ?? ''
       form.mode = 'links'
       form.keyword = ''
       form.selector = ''
@@ -138,6 +139,7 @@ watch(
       form.max_retries = 5
       form.authorize_url = true
       urlCleanNote.value = ''
+      if (form.url) normalizeDirectUrl()
       searchBookmarks('')
     }
   },

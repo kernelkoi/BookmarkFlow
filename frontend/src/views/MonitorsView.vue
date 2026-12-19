@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import {
   Delete,
@@ -63,8 +64,11 @@ const statusFilter = ref<'all' | 'active' | 'paused' | 'failing'>('all')
 const sortBy = ref<'events' | 'next_run' | 'last_run' | 'name' | 'failures'>('events')
 
 // Dialogs
+const route = useRoute()
+const router = useRouter()
 const formOpen = ref(false)
 const editingTask = ref<MonitorTaskView | null>(null)
+const prefillTask = ref<{ url?: string; name?: string } | null>(null)
 const allowlistOpen = ref(false)
 
 let pollTimer: number | null = null
@@ -207,7 +211,19 @@ function selectTask(task: MonitorTaskView): void {
 
 function openCreate(): void {
   editingTask.value = null
+  prefillTask.value = null
   formOpen.value = true
+}
+
+function consumePrefillQuery(): void {
+  if (route.query.new !== '1' || typeof route.query.url !== 'string' || !route.query.url.trim()) return
+  editingTask.value = null
+  prefillTask.value = {
+    url: route.query.url.trim(),
+    name: typeof route.query.title === 'string' ? route.query.title.trim() : '',
+  }
+  formOpen.value = true
+  void router.replace({ path: '/monitors' })
 }
 
 function openEdit(task: MonitorTaskView): void {
@@ -278,7 +294,9 @@ async function removeTask(task: MonitorTaskView): Promise<void> {
 }
 
 onMounted(() => {
-  loadAll()
+  void loadAll().then(() => {
+    if (insightsEnabled.value) consumePrefillQuery()
+  })
   pollTimer = window.setInterval(() => {
     if (insightsEnabled.value && !formOpen.value && !allowlistOpen.value) {
       loadAll(true)
@@ -585,6 +603,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
     <MonitorFormDialog
       v-model="formOpen"
       :editing-task="editingTask"
+      :prefill="prefillTask"
       @saved="onSaved"
     />
     <AllowlistDialog v-model="allowlistOpen" @changed="loadAll(true)" />
