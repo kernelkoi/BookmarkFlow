@@ -290,3 +290,93 @@ def test_enforces_concurrency_limit() -> None:
         release.set()
         t.join(timeout=2.0)
         time.sleep(0.01)
+
+
+def test_validate_local_proxy_url_accepts_only_loopback_http() -> None:
+    from app.services.web.fetcher import validate_local_proxy_url
+
+    assert validate_local_proxy_url(None) is None
+    assert validate_local_proxy_url("   ") is None
+    assert validate_local_proxy_url("http://127.0.0.1:7897") == "http://127.0.0.1:7897"
+    assert validate_local_proxy_url("HTTP://localhost:7897/") == "http://localhost:7897"
+    assert validate_local_proxy_url("http://[::1]:7897") == "http://[::1]:7897"
+
+    for bad in (
+        "https://127.0.0.1:7897",
+        "socks5://127.0.0.1:7897",
+        "http://192.168.1.2:7897",
+        "http://proxy.example.com:7897",
+        "http://user:pass@127.0.0.1:7897",
+        "http://127.0.0.1",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:7897/path",
+        "http://127.0.0.1:7897?x=1",
+    ):
+        with pytest.raises(ValueError):
+            validate_local_proxy_url(bad)
+
+
+def test_proxy_mode_bypasses_local_fake_ip_dns_but_blocks_internal_targets() -> None:
+    seen: list[PinnedRequest] = []
+
+    def fake_ip_resolver(_host: str, _port: int) -> list[str]:
+        return ["198.18.0.10"]
+
+    def transport(req: PinnedRequest) -> RawResponse:
+        seen.append(req)
+        return RawResponse(200, {"Content-Type": "text/html"}, b"<h1>via proxy</h1>")
+
+    fetcher = SafeFetcher(
+        allowed_urls=[URL_A, "https://intranet.local/a", "https://127.0.0.1/a"],
+        proxy_url="http://127.0.0.1:7897",
+        resolver=fake_ip_resolver,
+        transport=transport,
+    )
+    assert fetcher.proxy_url == "http://127.0.0.1:7897"
+
+    # Public hostname succeeds even if local DNS would return Clash Fake-IP 198.18.0.10.
+    result = fetcher.fetch(URL_A)
+    assert result.status_code == 200
+    assert result.body == b"<h1>via proxy</h1>"
+    assert len(seen) == 1 and seen[0].hostname == "example.com" and seen[0].pinned_ip == ""
+
+    # Local/internal hostnames, standard & legacy IPv4 literals are still blocked.
+    for blocked_target in (
+        "https://intranet.local/a",
+        "https://127.0.0.1/a",
+        "https://127.1/a",
+        "https://0177.0.0.1/a",
+        "https://0x7f.0.0.1/a",
+    ):
+        strict_fetcher = SafeFetcher(
+            allowed_urls=[blocked_target],
+            proxy_url="http://127.0.0.1:7897",
+            resolver=fake_ip_resolver,
+            transport=transport,
+        )
+        with pytest.raises(FetchError) as exc_blocked:
+            strict_fetcher.fetch(blocked_target)
+        assert exc_blocked.value.code == "blocked_address"
+
+
+def test_proxy_mode_blocks_redirect_to_unlisted_target_and_settings_ignores_env_http_proxy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.settings import load_settings
+
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9999")
+    monkeypatch.delenv("BOOKMARKFLOW_FETCH_PROXY", raising=False)
+    assert load_settings().fetch_proxy_url is None
+
+    monkeypatch.setenv("BOOKMARKFLOW_FETCH_PROXY", "http://127.0.0.1:7897/")
+    assert load_settings().fetch_proxy_url == "http://127.0.0.1:7897"
+
+    fetcher = SafeFetcher(
+        allowed_urls=[URL_A],
+        proxy_url="http://127.0.0.1:7897",
+        transport=lambda _r: RawResponse(302, {"Location": URL_B}),
+    )
+    with pytest.raises(FetchError) as exc:
+        fetcher.fetch(URL_A)
+    assert exc.value.code == "url_not_allowed"

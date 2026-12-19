@@ -8,6 +8,7 @@ pub struct DesktopConfig {
     pub close_to_tray: bool,
     pub autostart: bool,
     pub native_notifications: bool,
+    pub fetch_proxy_url: String,
 }
 
 impl Default for DesktopConfig {
@@ -16,7 +17,60 @@ impl Default for DesktopConfig {
             close_to_tray: true,
             autostart: false,
             native_notifications: true,
+            fetch_proxy_url: String::new(),
         }
+    }
+}
+
+pub fn validate_local_proxy_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let rest = if trimmed
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("http://"))
+    {
+        &trimmed[7..]
+    } else {
+        return Err("抓取代理仅支持本机 HTTP 代理（如 http://127.0.0.1:7897）".to_string());
+    };
+    if rest.contains('@') || rest.contains('?') || rest.contains('#') {
+        return Err("抓取代理不能包含用户名、密码、查询参数或锚点".to_string());
+    }
+    let authority = rest.strip_suffix('/').unwrap_or(rest);
+    if authority.contains('/') {
+        return Err("抓取代理地址不能包含路径".to_string());
+    }
+    let (host, port_str) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (h, p) = after_bracket
+            .split_once("]:")
+            .ok_or_else(|| "抓取代理必须指定端口（如 http://[::1]:7897）".to_string())?;
+        (h.to_ascii_lowercase(), p)
+    } else {
+        let (h, p) = authority
+            .rsplit_once(':')
+            .ok_or_else(|| "抓取代理必须指定端口（如 http://127.0.0.1:7897）".to_string())?;
+        if h.contains(':') {
+            return Err("IPv6 代理地址必须使用方括号（如 http://[::1]:7897）".to_string());
+        }
+        (h.to_ascii_lowercase(), p)
+    };
+    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
+        return Err("抓取代理仅允许本机回环地址（127.0.0.1 / localhost / ::1）".to_string());
+    }
+    if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("抓取代理端口必须在 1–65535 之间".to_string());
+    }
+    let port: u16 = port_str
+        .parse()
+        .ok()
+        .filter(|&p| p >= 1)
+        .ok_or_else(|| "抓取代理端口必须在 1–65535 之间".to_string())?;
+    if host == "::1" {
+        Ok(format!("http://[::1]:{port}"))
+    } else {
+        Ok(format!("http://{host}:{port}"))
     }
 }
 
@@ -39,7 +93,9 @@ pub fn load_config() -> DesktopConfig {
     let Ok(raw) = fs::read_to_string(&path) else {
         return DesktopConfig::default();
     };
-    serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_default()
+    let mut cfg = serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_default();
+    cfg.fetch_proxy_url = validate_local_proxy_url(&cfg.fetch_proxy_url).unwrap_or_default();
+    cfg
 }
 
 pub fn save_config(cfg: &DesktopConfig) -> Result<(), String> {
@@ -84,6 +140,7 @@ mod tests {
         assert!(cfg.close_to_tray);
         assert!(!cfg.autostart);
         assert!(cfg.native_notifications);
+        assert!(cfg.fetch_proxy_url.is_empty());
     }
 
     #[test]
@@ -93,6 +150,42 @@ mod tests {
         assert!(cfg.close_to_tray);
         assert!(cfg.autostart);
         assert!(cfg.native_notifications);
+        assert!(cfg.fetch_proxy_url.is_empty());
+    }
+
+    #[test]
+    fn validate_local_proxy_url_accepts_only_loopback_http() {
+        assert_eq!(validate_local_proxy_url("").unwrap(), "");
+        assert_eq!(validate_local_proxy_url("  ").unwrap(), "");
+        assert_eq!(
+            validate_local_proxy_url("http://127.0.0.1:7897").unwrap(),
+            "http://127.0.0.1:7897"
+        );
+        assert_eq!(
+            validate_local_proxy_url("HTTP://localhost:7897/").unwrap(),
+            "http://localhost:7897"
+        );
+        assert_eq!(
+            validate_local_proxy_url("http://[::1]:7897").unwrap(),
+            "http://[::1]:7897"
+        );
+
+        for bad in [
+            "https://127.0.0.1:7897",
+            "socks5://127.0.0.1:7897",
+            "http://192.168.1.1:7897",
+            "http://proxy.example.com:7897",
+            "http://user:pass@127.0.0.1:7897",
+            "http://127.0.0.1",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:7897/path",
+            "http://127.0.0.1:7897?a=1",
+        ] {
+            assert!(
+                validate_local_proxy_url(bad).is_err(),
+                "expected proxy URL to be rejected: {bad}"
+            );
+        }
     }
 
     #[test]

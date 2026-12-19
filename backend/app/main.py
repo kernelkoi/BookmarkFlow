@@ -296,6 +296,7 @@ def create_app(
     fetcher = SafeFetcher(
         allowed_urls=settings.allowed_fetch_urls,
         extra_allowlist_provider=lambda: active_db_allowlist(db),
+        proxy_url=settings.fetch_proxy_url,
         timeout_seconds=settings.fetch_timeout_seconds,
         max_concurrency=settings.fetch_max_concurrency,
     )

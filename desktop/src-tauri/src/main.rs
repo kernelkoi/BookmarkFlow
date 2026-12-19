@@ -4,7 +4,7 @@ mod backend;
 mod config;
 
 use backend::{BackendManager, BackendStatus};
-use config::{load_config, save_config, DesktopConfig};
+use config::{load_config, save_config, validate_local_proxy_url, DesktopConfig};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -37,8 +37,9 @@ fn get_desktop_config(state: State<'_, AppState>) -> DesktopConfig {
 fn set_desktop_config(
     app: AppHandle,
     state: State<'_, AppState>,
-    next: DesktopConfig,
+    mut next: DesktopConfig,
 ) -> Result<DesktopConfig, String> {
+    next.fetch_proxy_url = validate_local_proxy_url(&next.fetch_proxy_url)?;
     let autostart_mgr = app.autolaunch();
     if next.autostart {
         let _ = autostart_mgr.enable();

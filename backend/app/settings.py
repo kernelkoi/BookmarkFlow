@@ -25,6 +25,7 @@ class Settings:
     backup_keep: int = 20
     insights_enabled: bool = False
     allowed_fetch_urls: tuple[str, ...] = ()
+    fetch_proxy_url: str | None = None
     fetch_timeout_seconds: float = 10.0
     fetch_max_concurrency: int = 2
     fetch_cache_ttl_seconds: int = 3600
@@ -76,6 +77,15 @@ def _load_float(env: Mapping[str, str], name: str, default: float) -> float:
         raise ValueError(f"环境变量 {ENV_PREFIX}{name} 必须是数字，当前值：{raw}") from None
 
 
+def _load_local_proxy(env: Mapping[str, str], name: str) -> str | None:
+    raw = env.get(ENV_PREFIX + name, "").strip()
+    if not raw:
+        return None
+    from app.services.web.fetcher import validate_local_proxy_url
+
+    return validate_local_proxy_url(raw)
+
+
 def load_settings() -> Settings:
     """Build settings from the process environment; unset variables take defaults."""
     env = os.environ
@@ -88,6 +98,7 @@ def load_settings() -> Settings:
         backup_keep=_load_int(env, "BACKUP_KEEP", 20),
         insights_enabled=_load_bool(env, "INSIGHTS_ENABLED", False),
         allowed_fetch_urls=_load_url_list(env, "ALLOWED_FETCH_URLS"),
+        fetch_proxy_url=_load_local_proxy(env, "FETCH_PROXY"),
         monitor_scheduler_enabled=_load_bool(env, "MONITOR_SCHEDULER_ENABLED", True),
         monitor_poll_interval_seconds=max(
             0.5, _load_float(env, "MONITOR_POLL_INTERVAL_SECONDS", 5.0)

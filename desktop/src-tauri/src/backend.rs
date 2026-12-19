@@ -1,4 +1,4 @@
-use crate::config::{app_data_root, DesktopConfig};
+use crate::config::{app_data_root, validate_local_proxy_url, DesktopConfig};
 use serde::{Deserialize, Serialize};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
@@ -157,6 +157,10 @@ impl BackendManager {
                         (st.port, PathBuf::from(&st.data_dir))
                     };
 
+                    let proxy_url = config
+                        .lock()
+                        .map(|c| c.fetch_proxy_url.clone())
+                        .unwrap_or_default();
                     update_state(&app, &status, "starting", None);
                     // stop() must either prevent the spawn or see the new child to reap it.
                     let spawned = {
@@ -164,7 +168,8 @@ impl BackendManager {
                         if stop_flag.load(Ordering::SeqCst) {
                             break;
                         }
-                        spawn_backend_process(port, &data_dir).map(|proc| *slot = Some(proc))
+                        spawn_backend_process(port, &data_dir, &proxy_url)
+                            .map(|proc| *slot = Some(proc))
                     };
                     if let Err(err) = spawned {
                         consecutive_crashes += 1;
@@ -340,7 +345,7 @@ fn pick_loopback_port(preferred: u16) -> u16 {
         .unwrap_or(preferred)
 }
 
-fn spawn_backend_process(port: u16, data_dir: &Path) -> Result<Child, String> {
+fn spawn_backend_process(port: u16, data_dir: &Path, proxy_url: &str) -> Result<Child, String> {
     let mut cmd = resolve_sidecar_command(port)?;
     cmd.env("BOOKMARKFLOW_HOST", "127.0.0.1")
         .env("BOOKMARKFLOW_PORT", port.to_string())
@@ -350,6 +355,15 @@ fn spawn_backend_process(port: u16, data_dir: &Path) -> Result<Child, String> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
+    if let Ok(valid_proxy) = validate_local_proxy_url(proxy_url) {
+        if !valid_proxy.is_empty() {
+            cmd.env("BOOKMARKFLOW_FETCH_PROXY", valid_proxy);
+        } else {
+            cmd.env_remove("BOOKMARKFLOW_FETCH_PROXY");
+        }
+    } else {
+        cmd.env_remove("BOOKMARKFLOW_FETCH_PROXY");
+    }
 
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);

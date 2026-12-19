@@ -1,4 +1,4 @@
-"""Allowlisted, IP-pinned, bounded HTTPS fetcher with no proxy, cookie, or compression."""
+"""Allowlisted, bounded HTTPS fetcher (IP-pinned by default, or explicit loopback HTTP proxy)."""
 
 from __future__ import annotations
 
@@ -88,6 +88,70 @@ _BLOCKED_V6_NETWORKS = (
     ipaddress.IPv6Network("2002::/16"),  # 6to4
     ipaddress.IPv6Network("2001::/32"),  # Teredo
 )
+_LOCAL_PROXY_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_BLOCKED_HOST_SUFFIXES = (".localhost", ".local", ".internal", ".lan", ".home.arpa")
+
+
+def validate_local_proxy_url(raw: str | None) -> str | None:
+    """Validate and normalize an explicit loopback HTTP proxy URL, or return None when empty."""
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not text:
+        return None
+    try:
+        parsed = urlsplit(text)
+    except ValueError:
+        raise ValueError("抓取代理地址格式无效") from None
+    if parsed.scheme.lower() != "http":
+        raise ValueError("抓取代理仅支持本机 HTTP 代理（如 http://127.0.0.1:7897）")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("抓取代理不支持携带用户名或密码")
+    if parsed.path not in ("", "/") or parsed.query or parsed.fragment:
+        raise ValueError("抓取代理地址不能包含路径、查询参数或锚点")
+    host = (parsed.hostname or "").lower()
+    if host not in _LOCAL_PROXY_HOSTS:
+        raise ValueError("抓取代理仅允许本机回环地址（127.0.0.1 / localhost / ::1）")
+    try:
+        port = parsed.port
+    except ValueError:
+        raise ValueError("抓取代理端口无效") from None
+    if port is None or port < 1 or port > 65535:
+        raise ValueError("抓取代理必须指定 1–65535 之间的端口")
+    if host == "::1":
+        return f"http://[::1]:{port}"
+    return f"http://{host}:{port}"
+
+
+def _validate_proxy_target_host(hostname: str) -> None:
+    """Reject IP literals pointing to non-public space and obvious local/internal hostnames."""
+    bare = hostname[1:-1] if hostname.startswith("[") and hostname.endswith("]") else hostname
+    try:
+        ipaddress.ip_address(bare)
+    except ValueError:
+        # Reject legacy/non-standard IPv4 forms such as 127.1, 0177.0.0.1, or 0x7f.0.0.1.
+        try:
+            socket.inet_aton(bare)
+        except OSError:
+            pass
+        else:
+            raise FetchError(
+                "blocked_address", "目标地址解析到非公网或受限 IP，已拒绝访问"
+            ) from None
+        lower = bare.rstrip(".").lower()
+        tld = lower.rsplit(".", 1)[-1] if "." in lower else ""
+        if (
+            not lower
+            or lower == "localhost"
+            or "." not in lower
+            or tld.isdigit()
+            or tld.startswith("0x")
+            or lower.endswith(_BLOCKED_HOST_SUFFIXES)
+        ):
+            raise FetchError("blocked_address", "目标地址为本机或内网域名，已拒绝访问") from None
+        return
+    if not _is_public_ip(bare):
+        raise FetchError("blocked_address", "目标地址解析到非公网或受限 IP，已拒绝访问")
 
 
 def _is_public_ip(raw_ip: str) -> bool:
@@ -186,17 +250,9 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _default_transport(request: PinnedRequest) -> RawResponse:
-    """Direct TLS connection to ``request.pinned_ip``; ignores env proxies and cookies."""
-    deadline = time.monotonic() + request.timeout_seconds
-    context = ssl.create_default_context()
-    conn = _PinnedHTTPSConnection(
-        hostname=request.hostname,
-        pinned_ip=request.pinned_ip,
-        port=request.port,
-        timeout=request.timeout_seconds,
-        context=context,
-    )
+def _execute_https_request(
+    conn: http.client.HTTPSConnection, request: PinnedRequest, deadline: float
+) -> RawResponse:
     try:
         conn.request("GET", request.path, headers=dict(request.headers))
         resp = conn.getresponse()
@@ -238,6 +294,38 @@ def _default_transport(request: PinnedRequest) -> RawResponse:
         conn.close()
 
 
+def _default_transport(request: PinnedRequest) -> RawResponse:
+    """Direct TLS connection to ``request.pinned_ip``; ignores env proxies and cookies."""
+    deadline = time.monotonic() + request.timeout_seconds
+    context = ssl.create_default_context()
+    conn = _PinnedHTTPSConnection(
+        hostname=request.hostname,
+        pinned_ip=request.pinned_ip,
+        port=request.port,
+        timeout=request.timeout_seconds,
+        context=context,
+    )
+    return _execute_https_request(conn, request, deadline)
+
+
+def _make_proxy_transport(proxy_host: str, proxy_port: int) -> Transport:
+    """Build an HTTPS CONNECT transport via an explicit loopback HTTP proxy."""
+
+    def _transport(request: PinnedRequest) -> RawResponse:
+        deadline = time.monotonic() + request.timeout_seconds
+        context = ssl.create_default_context()
+        conn = http.client.HTTPSConnection(
+            proxy_host,
+            proxy_port,
+            timeout=request.timeout_seconds,
+            context=context,
+        )
+        conn.set_tunnel(request.hostname, request.port)
+        return _execute_https_request(conn, request, deadline)
+
+    return _transport
+
+
 def _normalize_allowlist(allowed_urls: Sequence[str]) -> frozenset[str]:
     valid: set[str] = set()
     for raw in allowed_urls:
@@ -258,6 +346,7 @@ class SafeFetcher:
         *,
         allowed_urls: Sequence[str] = (),
         extra_allowlist_provider: Callable[[], frozenset[str]] | None = None,
+        proxy_url: str | None = None,
         timeout_seconds: float = DEFAULT_TIMEOUT_SECONDS,
         max_bytes: int = MAX_INPUT_BYTES,
         max_redirects: int = DEFAULT_MAX_REDIRECTS,
@@ -267,12 +356,24 @@ class SafeFetcher:
     ) -> None:
         self._allowed = _normalize_allowlist(allowed_urls)
         self._extra_allowlist_provider = extra_allowlist_provider
+        self._proxy_url = validate_local_proxy_url(proxy_url)
         self._timeout = max(0.1, float(timeout_seconds))
         self._max_bytes = max(1, int(max_bytes))
         self._max_redirects = max(0, int(max_redirects))
         self._semaphore = threading.BoundedSemaphore(max(1, int(max_concurrency)))
         self._resolver = resolver or _default_resolver
-        self._transport = transport or _default_transport
+        if transport is not None:
+            self._transport = transport
+        elif self._proxy_url is not None:
+            parsed_proxy = urlsplit(self._proxy_url)
+            assert parsed_proxy.hostname is not None and parsed_proxy.port is not None
+            self._transport = _make_proxy_transport(parsed_proxy.hostname, parsed_proxy.port)
+        else:
+            self._transport = _default_transport
+
+    @property
+    def proxy_url(self) -> str | None:
+        return self._proxy_url
 
     @property
     def allowed_urls(self) -> frozenset[str]:
@@ -370,7 +471,11 @@ class SafeFetcher:
 
             parsed = urlsplit(current_url)
             hostname = parsed.hostname or ""
-            pinned_ip = _resolve_public_ip(hostname, self._resolver)
+            if self._proxy_url is not None:
+                _validate_proxy_target_host(hostname)
+                pinned_ip = ""
+            else:
+                pinned_ip = _resolve_public_ip(hostname, self._resolver)
             self._check_current_grants(start_url, current_url)
             remaining = deadline - time.monotonic()
             if remaining <= 0:

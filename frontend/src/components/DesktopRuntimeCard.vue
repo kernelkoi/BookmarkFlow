@@ -20,7 +20,10 @@ const config = ref<DesktopConfig>({
   close_to_tray: true,
   autostart: false,
   native_notifications: true,
+  fetch_proxy_url: '',
 })
+const proxyDraft = ref('')
+const savingProxy = ref(false)
 const restarting = ref(false)
 let pollTimer: number | null = null
 let restartRefreshTimer: number | null = null
@@ -46,7 +49,10 @@ async function loadConfig(): Promise<void> {
   if (!visible) return
   try {
     const cfg = await getDesktopConfig()
-    if (cfg) config.value = cfg
+    if (cfg) {
+      config.value = cfg
+      proxyDraft.value = cfg.fetch_proxy_url ?? ''
+    }
   } catch {
     // Ignore transient IPC errors while shell is initializing.
   }
@@ -60,6 +66,31 @@ async function updateConfig(patch: Partial<DesktopConfig>): Promise<void> {
     ElMessage.success('桌面端设置已保存')
   } catch (err) {
     reportError(err)
+  }
+}
+
+async function saveProxyAndRestart(): Promise<void> {
+  savingProxy.value = true
+  try {
+    const next: DesktopConfig = { ...config.value, fetch_proxy_url: proxyDraft.value.trim() }
+    const saved = await setDesktopConfig(next)
+    if (saved) {
+      config.value = saved
+      proxyDraft.value = saved.fetch_proxy_url ?? ''
+    }
+    backend.value = await restartBackend()
+    ElMessage.success(
+      saved?.fetch_proxy_url ? '本机代理已保存并正在重启后端生效' : '已清除本机代理并正在重启后端恢复直连',
+    )
+    if (restartRefreshTimer !== null) window.clearTimeout(restartRefreshTimer)
+    restartRefreshTimer = window.setTimeout(() => {
+      restartRefreshTimer = null
+      void refreshStatus()
+    }, 1500)
+  } catch (err) {
+    reportError(err)
+  } finally {
+    savingProxy.value = false
   }
 }
 
@@ -160,6 +191,22 @@ onBeforeUnmount(() => {
       </label>
     </div>
 
+    <div class="dt-proxy">
+      <div class="dt-proxy-label">本机抓取代理（可选，解决 TUN/Fake-IP 下监控外网受阻）</div>
+      <div class="dt-proxy-row">
+        <el-input
+          v-model="proxyDraft"
+          size="small"
+          clearable
+          placeholder="例如 http://127.0.0.1:7897（留空默认直连）"
+          @keyup.enter="saveProxyAndRestart"
+        />
+        <el-button size="small" type="primary" plain :loading="savingProxy" @click="saveProxyAndRestart">
+          保存并重启
+        </el-button>
+      </div>
+    </div>
+
     <div v-if="backend?.data_dir" class="dt-path">
       <span>{{ backend.data_dir }}</span>
       <el-button size="small" link type="primary" @click="copyDataDir">复制数据目录</el-button>
@@ -246,5 +293,21 @@ onBeforeUnmount(() => {
 .dt-actions {
   display: flex;
   gap: var(--space-2);
+}
+
+.dt-proxy {
+  margin-bottom: var(--space-3);
+}
+
+.dt-proxy-label {
+  margin-bottom: var(--space-1);
+  font-size: var(--text-12);
+  color: var(--text-2);
+}
+
+.dt-proxy-row {
+  display: flex;
+  gap: var(--space-2);
+  align-items: center;
 }
 </style>

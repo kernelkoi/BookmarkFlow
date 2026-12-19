@@ -20,6 +20,7 @@ export interface DesktopConfig {
   close_to_tray: boolean
   autostart: boolean
   native_notifications: boolean
+  fetch_proxy_url: string
 }
 
 interface TauriInternals {
