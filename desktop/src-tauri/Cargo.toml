@@ -1,6 +1,6 @@
 [package]
 name = "bookmarkflow-desktop"
-version = "0.2.0"
+version = "0.2.1"
 description = "BookmarkFlow Desktop — Personal Internet Resource Manager & Smart Website Monitor"
 authors = ["BookmarkFlow"]
 edition = "2021"

@@ -27,7 +27,7 @@ let pollTimer: number | null = null
 const STATE_LABELS: Record<string, { label: string; cls: string }> = {
   running: { label: '后端运行中', cls: 'bf-pill--ok' },
   starting: { label: '正在启动', cls: 'bf-pill--warn' },
-  restarting: { label: '异常自动重启中', cls: 'bf-pill--warn' },
+  restarting: { label: '后端重启中', cls: 'bf-pill--warn' },
   crashed: { label: '后端已异常退出', cls: 'bf-pill--err' },
   stopped: { label: '已停止', cls: 'bf-pill--muted' },
 }

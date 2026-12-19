@@ -30,11 +30,7 @@ fn restart_backend(state: State<'_, AppState>) -> BackendStatus {
 
 #[tauri::command]
 fn get_desktop_config(state: State<'_, AppState>) -> DesktopConfig {
-    state
-        .config
-        .lock()
-        .map(|c| c.clone())
-        .unwrap_or_default()
+    state.config.lock().map(|c| c.clone()).unwrap_or_default()
 }
 
 #[tauri::command]
@@ -104,7 +100,8 @@ fn main() {
             let state = app.state::<AppState>();
             state.backend.start_supervisor(handle.clone());
 
-            let open_item = MenuItem::with_id(app, "open", "打开 BookmarkFlow", true, None::<&str>)?;
+            let open_item =
+                MenuItem::with_id(app, "open", "打开 BookmarkFlow", true, None::<&str>)?;
             let restart_item =
                 MenuItem::with_id(app, "restart", "重启后端服务", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "退出应用", true, None::<&str>)?;
@@ -146,11 +143,7 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 let state = window.state::<AppState>();
-                let close_to_tray = state
-                    .config
-                    .lock()
-                    .map(|c| c.close_to_tray)
-                    .unwrap_or(true);
+                let close_to_tray = state.config.lock().map(|c| c.close_to_tray).unwrap_or(true);
                 if close_to_tray {
                     api.prevent_close();
                     let _ = window.hide();

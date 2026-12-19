@@ -6,7 +6,7 @@ from fastapi import APIRouter, Depends, Path
 
 from app import __version__
 from app.api.deps import get_db
-from app.db import SCHEMA_VERSION, Database
+from app.db import Database
 from app.schemas import (
     AuditEntryOut,
     BackupInfoOut,
@@ -26,12 +26,12 @@ HistoryId = Annotated[int, Path(ge=1)]
 
 
 @router.get("/health")
-def health() -> HealthOut:
-    """Liveness check. Reads nothing, so it answers as long as the process does.
+def health(db: Annotated[Database, Depends(get_db)]) -> HealthOut:
+    """Report the configured schema version without opening the database.
 
     It is the only route on this path: a second one would shadow it (a defect of the old demo).
     """
-    return HealthOut(version=__version__, schema_version=SCHEMA_VERSION)
+    return HealthOut(version=__version__, schema_version=db.schema_version)
 
 
 @router.get("/stats")

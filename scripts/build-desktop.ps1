@@ -9,13 +9,17 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+if ($SkipFrontend -and -not $CheckOnly) {
+    throw 'Installer builds require a fresh frontend. Use -SkipFrontend only with -CheckOnly.'
+}
 $Root = Split-Path -Parent $PSScriptRoot
 Push-Location $Root
 try {
     $uvLocal = Join-Path $Root 'uv-local.ps1'
     if (Test-Path $uvLocal) { . $uvLocal }
 
-    if (-not $SkipFrontend) {
+    # Tauri runs beforeBuildCommand for every bundle, including direct CLI builds.
+    if ($CheckOnly -and -not $SkipFrontend) {
         Write-Host '==> Building Vue 3 frontend (frontend/dist)...' -ForegroundColor Cyan
         npm --prefix frontend run build
         if ($LASTEXITCODE -ne 0) { throw 'Frontend build failed.' }
@@ -53,14 +57,13 @@ try {
         } else {
             Write-Host '==> Building Tauri 2 Windows NSIS installer...' -ForegroundColor Cyan
             $sidecarPath = Join-Path $Root 'desktop\src-tauri\binaries\bookmarkflow-backend.exe'
-            $extraArgs = @()
-            $tempCfg = $null
-            if (Test-Path $sidecarPath) {
-                $tempCfg = Join-Path $env:TEMP 'bookmarkflow-tauri-resources.json'
-                '{"bundle":{"resources":["binaries/bookmarkflow-backend.exe"]}}' | Set-Content -Path $tempCfg -Encoding Ascii
-                $extraArgs = @('--config', $tempCfg)
+            if (-not (Test-Path -LiteralPath $sidecarPath -PathType Leaf)) {
+                throw 'Standalone backend missing. Rebuild without -SkipSidecar.'
             }
+            $tempCfg = Join-Path $env:TEMP ("bookmarkflow-tauri-{0}.json" -f [guid]::NewGuid())
             try {
+                '{"bundle":{"resources":["binaries/bookmarkflow-backend.exe"]}}' | Set-Content -LiteralPath $tempCfg -Encoding Ascii
+                $extraArgs = @('--config', $tempCfg)
                 $tauriCli = Get-Command cargo-tauri -ErrorAction SilentlyContinue
                 if ($null -ne $tauriCli) {
                     cargo tauri build @extraArgs

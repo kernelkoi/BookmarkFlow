@@ -29,6 +29,12 @@ pub struct BackendStatus {
 }
 
 #[derive(Debug, Deserialize)]
+struct BackendHealth {
+    status: String,
+    schema_version: u32,
+}
+
+#[derive(Debug, Deserialize)]
 struct UnreadPage {
     items: Vec<UnreadNotification>,
 }
@@ -88,20 +94,24 @@ impl BackendManager {
     }
 
     pub fn request_restart(&self) {
-        self.restart_flag.store(true, Ordering::SeqCst);
-        self.kill_child();
+        // The supervisor owns the restart. Never report the old process as ready
+        // while a restart is pending, even if its last health probe is in flight.
+        if let Ok(mut st) = self.status.lock() {
+            st.state = "restarting".to_string();
+            self.restart_flag.store(true, Ordering::SeqCst);
+        }
     }
 
     pub fn stop(&self) {
         self.stop_flag.store(true, Ordering::SeqCst);
-        self.kill_child();
+        Self::kill_child(&self.child);
         if let Ok(mut st) = self.status.lock() {
             st.state = "stopped".to_string();
         }
     }
 
-    fn kill_child(&self) {
-        if let Ok(mut guard) = self.child.lock() {
+    fn kill_child(child: &Mutex<Option<Child>>) {
+        if let Ok(mut guard) = child.lock() {
             if let Some(ref mut proc) = *guard {
                 #[cfg(windows)]
                 {
@@ -133,6 +143,7 @@ impl BackendManager {
             .spawn(move || {
                 let http = reqwest::blocking::Client::builder()
                     .timeout(Duration::from_secs(3))
+                    .redirect(reqwest::redirect::Policy::none())
                     .no_proxy()
                     .build()
                     .ok();
@@ -147,23 +158,25 @@ impl BackendManager {
                     };
 
                     update_state(&app, &status, "starting", None);
-                    match spawn_backend_process(port, &data_dir) {
-                        Ok(proc) => {
-                            if let Ok(mut guard) = child_slot.lock() {
-                                *guard = Some(proc);
-                            }
+                    // stop() must either prevent the spawn or see the new child to reap it.
+                    let spawned = {
+                        let mut slot = child_slot.lock().unwrap();
+                        if stop_flag.load(Ordering::SeqCst) {
+                            break;
                         }
-                        Err(err) => {
-                            consecutive_crashes += 1;
+                        spawn_backend_process(port, &data_dir).map(|proc| *slot = Some(proc))
+                    };
+                    if let Err(err) = spawned {
+                        consecutive_crashes += 1;
+                        if consecutive_crashes > MAX_AUTO_RESTARTS {
                             update_state(&app, &status, "crashed", Some(err));
-                            if consecutive_crashes > MAX_AUTO_RESTARTS {
-                                wait_for_manual_restart(&stop_flag, &restart_flag);
-                                consecutive_crashes = 0;
-                                continue;
-                            }
-                            sleep_interruptible(&stop_flag, 2000);
+                            wait_for_manual_restart(&stop_flag, &restart_flag);
+                            consecutive_crashes = 0;
                             continue;
                         }
+                        update_state(&app, &status, "restarting", Some(err));
+                        sleep_interruptible(&stop_flag, 2000);
+                        continue;
                     }
 
                     // Monitor child process health and poll for native notifications.
@@ -176,6 +189,7 @@ impl BackendManager {
                         if restart_flag.swap(false, Ordering::SeqCst) {
                             consecutive_crashes = 0;
                             update_state(&app, &status, "restarting", None);
+                            Self::kill_child(&child_slot);
                             break;
                         }
 
@@ -216,12 +230,15 @@ impl BackendManager {
                         if let Some(ref client) = http {
                             if !became_healthy {
                                 let health_url = format!("http://127.0.0.1:{port}/api/health");
-                                if let Ok(resp) = client.get(&health_url).send() {
-                                    if resp.status().is_success() {
-                                        became_healthy = true;
-                                        consecutive_crashes = 0;
-                                        update_state(&app, &status, "running", None);
-                                    }
+                                let ready = client.get(&health_url).send().is_ok_and(|resp| {
+                                    resp.status().is_success()
+                                        && resp.json::<BackendHealth>().is_ok_and(|health| {
+                                            health.status == "ok" && health.schema_version == 4
+                                        })
+                                });
+                                if ready && update_state(&app, &status, "running", None) {
+                                    became_healthy = true;
+                                    consecutive_crashes = 0;
                                 }
                             } else if ticks % 10 == 0 {
                                 let enabled = config
@@ -254,14 +271,18 @@ fn update_state(
     status: &Arc<Mutex<BackendStatus>>,
     new_state: &str,
     last_error: Option<String>,
-) {
+) -> bool {
     let snapshot = {
         let mut st = status.lock().unwrap();
+        if new_state == "running" && st.state != "starting" {
+            return false;
+        }
         st.state = new_state.to_string();
         st.last_error = last_error;
         st.clone()
     };
     let _ = app.emit("backend-status-changed", snapshot);
+    true
 }
 
 fn poll_native_notifications(
@@ -271,7 +292,8 @@ fn poll_native_notifications(
     max_seen_id: &mut i64,
     seeded: &mut bool,
 ) {
-    let url = format!("http://127.0.0.1:{port}/api/insights/notifications?unread_only=true&limit=5");
+    let url =
+        format!("http://127.0.0.1:{port}/api/insights/notifications?unread_only=true&limit=5");
     let Ok(resp) = client.get(&url).send() else {
         return;
     };

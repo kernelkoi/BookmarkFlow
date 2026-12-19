@@ -8,6 +8,7 @@ import { useHistory } from '../composables/history'
 import { useBasket } from '../composables/basket'
 import ImportDialog from '../components/ImportDialog.vue'
 import DesktopRuntimeCard from '../components/DesktopRuntimeCard.vue'
+import { desktopMcpUrl, isDesktopApp } from '../utils/desktop'
 import { formatReport, formatTime } from '../utils/format'
 import { importWithConfirmation } from '../utils/importConfirmation'
 import { copyText, reportError } from '../utils/ui'
@@ -15,9 +16,11 @@ import { copyText, reportError } from '../utils/ui'
 const { items: historyItems, undoTopId, undoing, undo, revision, invalidate } = useHistory()
 const basket = useBasket()
 
-// Vite serves the app from another port in development, so the backend address is fixed there;
-// in production the backend serving this page is the MCP host.
-const MCP_URL = import.meta.env.DEV ? 'http://127.0.0.1:8000/agent/mcp' : `${window.location.origin}/agent/mcp`
+// The packaged WebView serves static files. Its origin is never an MCP endpoint.
+const mcpUrl = computed(() => {
+  if (isDesktopApp()) return desktopMcpUrl.value
+  return import.meta.env.DEV ? 'http://127.0.0.1:8000/agent/mcp' : `${window.location.origin}/agent/mcp`
+})
 
 const CORE_MCP_TOOLS = [
   'list_sources',
@@ -57,7 +60,7 @@ const mcpConfigSnippet = computed(() =>
     {
       mcpServers: {
         bookmarkflow: {
-          url: MCP_URL,
+          url: mcpUrl.value,
         },
       },
     },
@@ -156,7 +159,7 @@ async function removeSource(source: SourceInfo): Promise<void> {
 }
 
 async function copyMcpUrl(): Promise<void> {
-  if (await copyText(MCP_URL)) ElMessage.success('已复制接入地址')
+  if (await copyText(mcpUrl.value)) ElMessage.success('已复制接入地址')
   else ElMessage.error('复制失败')
 }
 
@@ -301,13 +304,13 @@ watch(revision, () => {
             供 Claude Desktop / Cursor 等客户端通过 Streamable HTTP 只读查询本地书签，所有工具均不触发隐式外联抓取。
           </p>
           <div class="ws-mcp">
-            <el-input :model-value="MCP_URL" readonly class="ws-mcp-input" />
-            <el-button :icon="CopyDocument" @click="copyMcpUrl">复制地址</el-button>
+            <el-input :model-value="mcpUrl" placeholder="等待桌面后端就绪" readonly class="ws-mcp-input" />
+            <el-button :icon="CopyDocument" :disabled="!mcpUrl" @click="copyMcpUrl">复制地址</el-button>
           </div>
           <div v-if="insightsEnabled !== null" class="ws-tools">
             <span v-for="tool in exposedTools" :key="tool" class="ws-tool-chip">{{ tool }}</span>
           </div>
-          <div class="ws-mcp-footer">
+          <div v-if="mcpUrl" class="ws-mcp-footer">
             <el-button link type="primary" size="small" @click="showMcpConfig = !showMcpConfig">
               {{ showMcpConfig ? '收起客户端配置片段' : '查看客户端配置片段 (JSON)' }}
             </el-button>
@@ -315,7 +318,7 @@ watch(revision, () => {
               复制 JSON
             </el-button>
           </div>
-          <pre v-if="showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
+          <pre v-if="mcpUrl && showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
         </section>
 
         <DesktopRuntimeCard />
