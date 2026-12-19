@@ -7,6 +7,11 @@ const proxyRule = { target: backend, changeOrigin: true }
 
 export default defineConfig({
   plugins: [vue()],
+  resolve: {
+    // The package root constructs the full installer even for named service imports.
+    // Keep locale and per-component style subpaths untouched.
+    alias: [{ find: /^element-plus$/, replacement: 'element-plus/es/components/index.mjs' }],
+  },
   build: {
     rollupOptions: {
       output: {

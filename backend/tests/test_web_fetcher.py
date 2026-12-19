@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
@@ -16,6 +17,60 @@ URL_B = "https://example.com/news/v2"
 
 def _public_resolver(_host: str, _port: int) -> list[str]:
     return [PUBLIC_IP]
+
+
+def test_revoked_while_waiting_for_slot_never_reaches_dns() -> None:
+    checked = threading.Event()
+    grants = {URL_A}
+    resolved = []
+
+    def provider() -> frozenset[str]:
+        snapshot = frozenset(grants)
+        checked.set()
+        return snapshot
+
+    fetcher = SafeFetcher(
+        max_concurrency=1,
+        extra_allowlist_provider=provider,
+        resolver=lambda host, port: resolved.append(host) or [PUBLIC_IP],
+        transport=lambda req: pytest.fail("revoked target reached transport"),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with fetcher.acquire_slot():
+            pending = pool.submit(fetcher.fetch, URL_A)
+            assert checked.wait(3)
+            grants.clear()
+        with pytest.raises(FetchError, match="授权") as exc:
+            pending.result(timeout=3)
+    assert exc.value.code == "url_not_allowed"
+    assert not resolved
+
+
+@pytest.mark.parametrize("change", ["dns", "start", "target", "new_grant"])
+def test_grants_can_only_shrink_during_a_fetch(change: str) -> None:
+    grants = {URL_A} if change == "new_grant" else {URL_A, URL_B}
+    calls: list[str] = []
+
+    def resolver(host: str, port: int) -> list[str]:
+        if change == "dns":
+            grants.clear()
+        return [PUBLIC_IP]
+
+    def transport(request: PinnedRequest) -> RawResponse:
+        calls.append(request.url)
+        if change == "new_grant":
+            grants.add(URL_B)
+        else:
+            grants.discard(URL_A if change == "start" else URL_B)
+        return RawResponse(302, {"Location": URL_B})
+
+    fetcher = SafeFetcher(
+        extra_allowlist_provider=lambda: frozenset(grants), resolver=resolver, transport=transport
+    )
+    with pytest.raises(FetchError) as exc:
+        fetcher.fetch(URL_A)
+    assert exc.value.code == "url_not_allowed"
+    assert calls == ([] if change == "dns" else [URL_A])
 
 
 def test_default_fetcher_refuses_all_outbound_requests() -> None:

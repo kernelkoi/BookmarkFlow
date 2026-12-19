@@ -12,7 +12,7 @@ import {
   sendTestNativeNotification,
   setDesktopConfig,
 } from '../utils/desktop'
-import { reportError } from '../utils/ui'
+import { copyText, reportError } from '../utils/ui'
 
 const visible = isDesktopApp()
 const backend = ref<DesktopBackendStatus | null>(null)
@@ -78,6 +78,20 @@ async function onRestart(): Promise<void> {
   } finally {
     restarting.value = false
   }
+}
+
+async function copyDataDir(): Promise<void> {
+  const path = backend.value?.data_dir
+  if (!path) return
+  try {
+    if (await copyText(path)) {
+      ElMessage.success('已复制数据目录，可粘贴到文件资源管理器地址栏')
+      return
+    }
+  } catch {
+    // The WebView can deny clipboard access. The path remains selectable.
+  }
+  ElMessage.warning('复制失败，请手动选取目录路径')
 }
 
 async function onTestToast(): Promise<void> {
@@ -146,6 +160,10 @@ onBeforeUnmount(() => {
       </label>
     </div>
 
+    <div v-if="backend?.data_dir" class="dt-path">
+      <span>{{ backend.data_dir }}</span>
+      <el-button size="small" link type="primary" @click="copyDataDir">复制数据目录</el-button>
+    </div>
     <div class="dt-actions">
       <el-button size="small" :icon="RefreshRight" :loading="restarting" @click="onRestart">
         重启后端服务
@@ -156,6 +174,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.dt-path {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-12);
+  color: var(--text-2);
+}
+
+.dt-path span {
+  overflow-wrap: anywhere;
+  user-select: text;
+}
+
 .dt-card {
   padding: var(--space-5);
   border: 1px solid var(--border);

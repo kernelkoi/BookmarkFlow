@@ -28,6 +28,8 @@ import type {
   ItemRow,
   KnowledgeCardView,
   MonitorEventView,
+  MonitorPreview,
+  MonitorPreviewIn,
   MonitorRunOutcome,
   MonitorRunView,
   MonitorTaskView,
@@ -221,6 +223,8 @@ export const api = {
       http.get<{ items: MonitorTaskView[] }>('/api/insights/monitors').then((r) => r.data.items),
     schedulerStatus: (): Promise<SchedulerStatusView> =>
       http.get<SchedulerStatusView>('/api/insights/monitors/scheduler').then((r) => r.data),
+    previewMonitor: (body: MonitorPreviewIn): Promise<MonitorPreview> =>
+      http.post<MonitorPreview>('/api/insights/monitors/preview', body).then((r) => r.data),
     createMonitor: (body: CreateMonitorIn): Promise<MonitorTaskView> =>
       http
         .post<{ task: MonitorTaskView }>('/api/insights/monitors', body)

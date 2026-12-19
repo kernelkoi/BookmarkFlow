@@ -2,7 +2,8 @@
 import { computed, reactive, ref, watch } from 'vue'
 import { ElMessage } from 'element-plus'
 import { api } from '../api'
-import type { MonitorMode, MonitorTaskView, ResourceRow } from '../api/types'
+import { ApiError } from '../api/client'
+import type { MonitorMode, MonitorPreview, MonitorTaskView, ResourceRow } from '../api/types'
 import { reportError } from '../utils/ui'
 
 const props = defineProps<{
@@ -14,6 +15,7 @@ const props = defineProps<{
 const emit = defineEmits<{
   (e: 'update:modelValue', v: boolean): void
   (e: 'saved', task: MonitorTaskView): void
+  (e: 'authorize', url: string): void
 }>()
 
 const MODE_OPTIONS: Array<{ value: MonitorMode; label: string; desc: string }> = [
@@ -39,6 +41,11 @@ const INTERVAL_PRESETS = [
 const saving = ref(false)
 const loadingResources = ref(false)
 const resourceOptions = ref<ResourceRow[]>([])
+const selectedBookmarkUrl = ref('')
+
+function selectBookmark(id: number): void {
+  selectedBookmarkUrl.value = resourceOptions.value.find((item) => item.id === id)?.url ?? ''
+}
 const targetSource = ref<'url' | 'bookmark'>('url')
 const urlCleanNote = ref('')
 
@@ -111,6 +118,7 @@ watch(
   () => props.modelValue,
   (open) => {
     if (!open) return
+    selectedBookmarkUrl.value = ''
     const task = props.editingTask
     if (task) {
       targetSource.value = 'bookmark'
@@ -152,16 +160,86 @@ function buildConfig(): Record<string, unknown> {
   return {}
 }
 
-async function submit(): Promise<void> {
-  if (saving.value) return
+const preview = ref<MonitorPreview | null>(null)
+const previewError = ref('')
+const previewing = ref(false)
+const needsGrant = ref(false)
+let previewSequence = 0
+
+function clearPreview(): void {
+  previewSequence++
+  preview.value = null
+  previewError.value = ''
+  previewing.value = false
+  needsGrant.value = false
+}
+
+watch(
+  () => [props.modelValue, props.editingTask, targetSource.value, form.resource_id,
+    form.url, selectedBookmarkUrl.value, form.mode, form.keyword,
+    form.selector, form.json_path, form.expected_status],
+  clearPreview,
+  { flush: 'sync' },
+)
+
+const previewUrl = computed(() => targetSource.value === 'url' || isEdit.value
+  ? form.url.trim()
+  : selectedBookmarkUrl.value)
+
+function authorize(): void {
+  clearPreview()
+  emit('authorize', previewUrl.value)
+}
+
+function validateDraft(): boolean {
   if (form.mode === 'selector' && !form.selector.trim()) {
     ElMessage.warning('请填写 CSS 选择器')
-    return
+    return false
   }
   if (form.mode === 'keyword' && !form.keyword.trim()) {
     ElMessage.warning('关键词监控必须填写关键词')
-    return
+    return false
   }
+  if (targetSource.value === 'url') {
+    normalizeDirectUrl()
+    if (!form.url.trim()) {
+      ElMessage.warning('请输入目标公开 HTTPS 网址')
+      return false
+    }
+  } else if (!form.resource_id || !previewUrl.value) {
+    ElMessage.warning('请选择一个收藏资源并确认网址')
+    return false
+  }
+  return true
+}
+
+async function runPreview(): Promise<void> {
+  if (previewing.value || saving.value || !validateDraft()) return
+  clearPreview()
+  const seq = previewSequence
+  previewing.value = true
+  try {
+    const result = await api.insights.previewMonitor({
+      url: previewUrl.value,
+      ...(targetSource.value === 'bookmark' ? { resource_id: form.resource_id } : {}),
+      mode: form.mode,
+      keyword: form.keyword.trim(),
+      config: buildConfig(),
+    })
+    if (seq === previewSequence) preview.value = result
+  } catch (err) {
+    if (seq !== previewSequence) return
+    needsGrant.value = err instanceof ApiError && ['network_disabled', 'url_not_allowed'].includes(err.code)
+    previewError.value = needsGrant.value
+      ? '请先授权目标网址及跳转地址，再重新试抓。授权会保留在本机。'
+      : err instanceof ApiError ? err.message : '试抓失败，请稍后重试'
+  } finally {
+    if (seq === previewSequence) previewing.value = false
+  }
+}
+
+async function submit(): Promise<void> {
+  if (saving.value || previewing.value || !validateDraft()) return
 
   saving.value = true
   try {
@@ -176,30 +254,10 @@ async function submit(): Promise<void> {
         max_retries: form.max_retries,
       })
       ElMessage.success('监控任务已更新')
-    } else if (targetSource.value === 'bookmark') {
-      if (!form.resource_id) {
-        ElMessage.warning('请选择一个收藏资源')
-        return
-      }
-      saved = await api.insights.createMonitor({
-        resource_id: form.resource_id,
-        name: form.name.trim(),
-        mode: form.mode,
-        keyword: form.keyword.trim(),
-        config: buildConfig(),
-        interval_seconds: form.interval_seconds,
-        max_retries: form.max_retries,
-        authorize_url: form.authorize_url,
-      })
-      ElMessage.success('监控任务已创建')
     } else {
-      normalizeDirectUrl()
-      if (!form.url.trim()) {
-        ElMessage.warning('请输入目标公开 HTTPS 网址')
-        return
-      }
       saved = await api.insights.createMonitor({
-        url: form.url.trim(),
+        url: previewUrl.value,
+        ...(targetSource.value === 'bookmark' ? { resource_id: form.resource_id } : {}),
         name: form.name.trim(),
         mode: form.mode,
         keyword: form.keyword.trim(),
@@ -225,6 +283,8 @@ async function submit(): Promise<void> {
     :model-value="modelValue"
     :title="dialogTitle"
     width="540px"
+    top="5vh"
+    class="mf-dialog"
     destroy-on-close
     @update:model-value="(v: boolean) => emit('update:modelValue', v)"
   >
@@ -247,12 +307,13 @@ async function submit(): Promise<void> {
           <div class="mf-hint">
             仅支持标准 443 端口、无查询参数与凭据的公开 HTTPS 地址（粘贴时会自动补全协议并清理锚点/追踪参数）
           </div>
-          <div v-if="urlCleanNote" class="mf-clean-note">{{ urlCleanNote }}</div>
+          <div class="mf-clean-note" role="status">{{ urlCleanNote }}</div>
         </el-form-item>
 
         <el-form-item v-else label="选择已有收藏（仅显示 HTTPS 资源）" required>
           <el-select
             v-model="form.resource_id"
+            @change="selectBookmark"
             filterable
             remote
             reserve-keyword
@@ -273,6 +334,7 @@ async function submit(): Promise<void> {
               </div>
             </el-option>
           </el-select>
+          <div v-if="selectedBookmarkUrl" class="mf-hint mf-target">{{ selectedBookmarkUrl }}</div>
         </el-form-item>
       </template>
 
@@ -347,14 +409,26 @@ async function submit(): Promise<void> {
 
       <el-form-item v-if="!isEdit">
         <el-checkbox v-model="form.authorize_url">
-          同时将该网址加入本机授权白名单（允许后台定时抓取）
+          创建时将该网址加入本机授权白名单（允许后台定时抓取）
         </el-checkbox>
       </el-form-item>
     </el-form>
 
     <template #footer>
+      <div class="mf-preview" role="status" aria-live="polite">
+        <template v-if="preview">
+          <strong :class="{ 'mf-warning': !preview.matched }">HTTP {{ preview.http_status }} · {{ preview.summary }}</strong>
+          <pre v-if="preview.sample">{{ preview.sample }}</pre>
+        </template>
+        <template v-else-if="previewError">
+          <span class="mf-warning">{{ previewError }}</span>
+          <el-button v-if="needsGrant" link type="primary" @click="authorize">授权网站</el-button>
+        </template>
+        <span v-else>{{ previewing ? '正在抓取并解析…' : '试抓仅访问已授权网址，不保存结果。' }}</span>
+      </div>
+      <el-button :loading="previewing" :disabled="saving" @click="runPreview">试抓预览</el-button>
       <el-button @click="emit('update:modelValue', false)">取消</el-button>
-      <el-button type="primary" :loading="saving" @click="submit">
+      <el-button type="primary" :loading="saving" :disabled="previewing" @click="submit">
         {{ isEdit ? '保存修改' : '创建监控' }}
       </el-button>
     </template>
@@ -362,6 +436,37 @@ async function submit(): Promise<void> {
 </template>
 
 <style scoped>
+:global(.mf-dialog.el-dialog) {
+  display: flex;
+  flex-direction: column;
+  max-height: 90vh;
+  max-width: 96vw;
+}
+
+:global(.mf-dialog .el-dialog__body) {
+  overflow-y: auto;
+}
+
+.mf-preview {
+  margin-bottom: var(--space-3);
+  text-align: left;
+  font-size: var(--text-13);
+  color: var(--text-2);
+  overflow-wrap: anywhere;
+}
+
+.mf-warning {
+  color: var(--el-color-warning-dark-2);
+}
+
+.mf-preview pre {
+  margin: 6px 0 0;
+  max-height: 15vh;
+  overflow-y: auto;
+  white-space: pre-wrap;
+  font-family: var(--font-mono);
+}
+
 .mf-form :deep(.el-form-item) {
   margin-bottom: var(--space-5);
 }
@@ -387,7 +492,13 @@ async function submit(): Promise<void> {
   line-height: 1.4;
 }
 
+.mf-target {
+  overflow-wrap: anywhere;
+}
+
 .mf-clean-note {
+  width: 100%;
+  min-height: 1.4em;
   margin-top: 4px;
   color: var(--brand);
   font-size: var(--text-12);

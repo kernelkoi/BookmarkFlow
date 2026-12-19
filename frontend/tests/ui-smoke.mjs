@@ -184,6 +184,37 @@ try {
   }
   assert.deepEqual(attempts, [false, false, true])
   console.log('PASS replacement prompt, cancellation and explicit empty import retry')
+
+  const dragSource = Buffer.from('<DL><DT><H3>Drag folder</H3>' + html('drag', 1) + '</DL>')
+  assert.equal(await upload(dragSource), source)
+  await page.goto(origin + '/resources?source=' + source)
+  const folder = page.locator('.kind-source-folder').filter({ hasText: 'Drag folder' })
+  const workspace = tree('ws')
+  await visible(folder)
+  await workspace.click()
+  const copies = []
+  page.on('request', request => {
+    if (request.url().endsWith('/api/workspace/nodes/copy-source')) copies.push(request.postDataJSON())
+  })
+  await folder.dragTo(workspace)
+  await visible(title('Drag folder'))
+  await visible(folder)
+  assert.equal(copies.length, 1)
+
+  // Hover over the same destination, then release outside the tree. No second copy.
+  const dest = await workspace.boundingBox()
+  const outside = await title('Drag folder').boundingBox()
+  await folder.hover()
+  await page.mouse.down()
+  await page.mouse.move(dest.x + dest.width / 2, dest.y + dest.height / 2, { steps: 12 })
+  await visible(page.locator('.el-tree-node.is-drop-inner').filter({ has: workspace }))
+  await page.mouse.move(outside.x, outside.y)
+  await page.mouse.up()
+  await visible(folder)
+  assert.equal(copies.length, 1)
+  const folders = await (await page.request.get(origin + '/api/workspace/tree')).json()
+  assert.deepEqual(folders.map(node => node.name), ['Drag folder'])
+  console.log('PASS tree copy preserves the source and releasing outside does not duplicate it')
   assert.deepEqual(errors, [])
 } catch (error) {
   console.error((await page.locator('body').innerText()).slice(0, 650), errors)
