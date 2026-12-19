@@ -294,10 +294,26 @@ def _execute_https_request(
         conn.close()
 
 
+def _create_ssl_context() -> ssl.SSLContext:
+    """Create a strict TLS context combining OS roots and certifi CA bundle when available."""
+    context = ssl.create_default_context()
+    try:
+        import certifi
+    except ImportError:
+        return context
+    cafile = certifi.where()
+    if cafile:
+        try:
+            context.load_verify_locations(cafile=cafile)
+        except OSError:
+            pass
+    return context
+
+
 def _default_transport(request: PinnedRequest) -> RawResponse:
     """Direct TLS connection to ``request.pinned_ip``; ignores env proxies and cookies."""
     deadline = time.monotonic() + request.timeout_seconds
-    context = ssl.create_default_context()
+    context = _create_ssl_context()
     conn = _PinnedHTTPSConnection(
         hostname=request.hostname,
         pinned_ip=request.pinned_ip,
@@ -313,7 +329,7 @@ def _make_proxy_transport(proxy_host: str, proxy_port: int) -> Transport:
 
     def _transport(request: PinnedRequest) -> RawResponse:
         deadline = time.monotonic() + request.timeout_seconds
-        context = ssl.create_default_context()
+        context = _create_ssl_context()
         conn = http.client.HTTPSConnection(
             proxy_host,
             proxy_port,

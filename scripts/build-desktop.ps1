@@ -44,6 +44,7 @@ try {
             --collect-submodules mcp.shared `
             --collect-submodules mcp.types `
             --exclude-module mcp.cli `
+            --collect-data certifi `
             --collect-submodules app `
             (Join-Path $Root 'backend\app\__main__.py')
         if ($LASTEXITCODE -ne 0) { throw 'Sidecar build failed.' }
