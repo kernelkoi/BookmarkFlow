@@ -28,13 +28,7 @@ import {
 } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
-import type {
-  ExportIn,
-  FolderNode,
-  NodeRef,
-  SourceInfo,
-  WsFolderNode,
-} from '../api/types'
+import type { ExportIn, FolderNode, NodeRef } from '../api/types'
 import { useBasket, workspaceKey, type BasketEntry } from '../composables/basket'
 import { useHistory } from '../composables/history'
 import AddBookmarkDialog from '../components/AddBookmarkDialog.vue'
@@ -50,68 +44,25 @@ import {
   type Row,
   type RowContext,
 } from './resourceNodes'
+import {
+  canAcceptRowDrop,
+  canAllowTreeDrop,
+  crumbPathOf,
+  folderIdOf,
+  indexTree,
+  registerNodes,
+  sourceNodes,
+  sourceRoot,
+  viewOf,
+  workspaceNodes,
+  type DropMode,
+  type SourceMeta,
+  type TreeNodeModel,
+  type View,
+  type WsFolderNodeModel,
+} from './resourceTree'
 
 // ---- shapes -----------------------------------------------------------------
-
-interface NodeBase {
-  key: string
-  label: string
-}
-
-/** "全部资源": a pseudo node listing every resource. */
-type AllNode = NodeBase & { kind: 'all'; count: number }
-/** Workspace root; its direct entries are the "未整理" items. */
-type WsRootNode = NodeBase & { kind: 'ws'; count: number; children: TreeNodeModel[] }
-type WsFolderNodeModel = NodeBase & {
-  kind: 'ws-folder'
-  /** Nested item total. */
-  count: number
-  folderId: number
-  position: number
-  children: TreeNodeModel[]
-}
-/** Caption row above the sources; it cannot be selected or dropped on. */
-type HeaderNode = NodeBase & { kind: 'header' }
-/** Source root: stands for the whole source. */
-type SourceNode = NodeBase & {
-  kind: 'source'
-  count: number
-  sourceId: number
-  importedAt: string
-  folderCount: number
-  children?: TreeNodeModel[]
-}
-type SourceFolderNode = NodeBase & {
-  kind: 'source-folder'
-  count: number
-  sourceId: number
-  sourceFolderId: number
-  children: TreeNodeModel[]
-}
-/** Stand-in child of a source root until its folder tree is loaded. */
-type PlaceholderNode = NodeBase & { kind: 'placeholder' }
-
-type TreeNodeModel =
-  | AllNode
-  | WsRootNode
-  | WsFolderNodeModel
-  | HeaderNode
-  | SourceNode
-  | SourceFolderNode
-  | PlaceholderNode
-
-/** What the table lists. A null folder means "the root" or, for a source, the whole source. */
-type View =
-  | { kind: 'all' }
-  | { kind: 'ws'; folderId: number | null }
-  | { kind: 'source'; sourceId: number; folderId: number | null }
-
-type SourceMeta = {
-  fidelity: 'original' | 'legacy'
-  revision: number | null
-}
-
-type DropMode = 'before' | 'after' | 'inside'
 
 type DragNode = Parameters<AllowDragFunction>[0]
 
@@ -157,60 +108,11 @@ let sourceSignature: string | null = null
 let expandNext: string | null = null
 let treeSeq = 0
 
-function workspaceNodes(list: WsFolderNode[] | null | undefined): TreeNodeModel[] {
-  return (list ?? []).map((folder) => ({
-    key: `ws-${folder.id}`,
-    kind: 'ws-folder',
-    label: folder.name,
-    count: folder.total,
-    folderId: folder.id,
-    position: folder.position,
-    children: workspaceNodes(folder.children),
-  }))
-}
-
-function sourceNodes(sourceId: number, list: FolderNode[] | null | undefined): TreeNodeModel[] {
-  return (list ?? []).map((folder) => ({
-    key: `src-${sourceId}-${folder.id}`,
-    kind: 'source-folder',
-    label: folder.name,
-    count: folder.total,
-    sourceId,
-    sourceFolderId: folder.id,
-    children: sourceNodes(sourceId, folder.children),
-  }))
-}
-
-/** The root node of one source; without a cached tree it holds a placeholder so that it can be expanded. */
-function sourceRoot(source: SourceInfo): TreeNodeModel {
-  const root: SourceNode = {
-    key: `src-${source.id}`,
-    kind: 'source',
-    label: source.name,
-    count: source.item_count,
-    sourceId: source.id,
-    importedAt: source.imported_at,
-    folderCount: source.folder_count,
-  }
-  const loaded = sourceTrees.get(source.id)
-  if (loaded) root.children = sourceNodes(source.id, loaded)
-  else if (source.folder_count > 0) root.children = [{ key: `ph-${source.id}`, kind: 'placeholder', label: '加载中…' }]
-  return root
-}
-
-function register(nodes: TreeNodeModel[], parent: TreeNodeModel | null, into: Map<string, TreeNodeModel>): void {
-  for (const node of nodes) {
-    into.set(node.key, node)
-    parents.set(node.key, parent)
-    register('children' in node ? node.children ?? [] : [], node, into)
-  }
-}
-
 function rebuildIndex(): void {
+  const built = indexTree(treeData.value)
   parents.clear()
-  const map = new Map<string, TreeNodeModel>()
-  register(treeData.value, null, map)
-  index.value = map
+  for (const [key, parent] of built.parents) parents.set(key, parent)
+  index.value = built.index
 }
 
 function expandedKeys(): string[] {
@@ -263,7 +165,7 @@ async function loadTree(): Promise<void> {
       children: workspaceNodes(wsTree),
     },
     { key: 'sources', kind: 'header', label: '来源' },
-    ...sourceList.map(sourceRoot),
+    ...sourceList.map((source) => sourceRoot(source, sourceTrees.get(source.id))),
   ]
   rebuildIndex()
   if (!index.value.has(currentKey.value)) {
@@ -299,7 +201,7 @@ async function loadSourceTree(sourceId: number): Promise<void> {
     const nodes = sourceNodes(sourceId, folders)
     treeRef.value?.updateKeyChildren(`src-${sourceId}`, nodes)
     const map = new Map(index.value)
-    register(nodes, index.value.get(`src-${sourceId}`) ?? null, map)
+    registerNodes(nodes, index.value.get(`src-${sourceId}`) ?? null, map, parents)
     index.value = map
   } catch (error) {
     // Without children the root turns back into a leaf.
@@ -318,23 +220,6 @@ async function ensureSourceTree(sourceId: number): Promise<void> {
 function onNodeExpand(data: TreeNodeData): void {
   const node = modelOf(data)
   if (node.kind === 'source' && !sourceTrees.has(node.sourceId)) void loadSourceTree(node.sourceId)
-}
-
-function viewOf(node: TreeNodeModel): View {
-  switch (node.kind) {
-    case 'all':
-      return { kind: 'all' }
-    case 'ws':
-      return { kind: 'ws', folderId: null }
-    case 'ws-folder':
-      return { kind: 'ws', folderId: node.folderId }
-    case 'source':
-      return { kind: 'source', sourceId: node.sourceId, folderId: null }
-    case 'source-folder':
-      return { kind: 'source', sourceId: node.sourceId, folderId: node.sourceFolderId }
-    default:
-      return { kind: 'ws', folderId: null }
-  }
 }
 
 function resetFilter(): void {
@@ -414,17 +299,7 @@ function onNodeClick(data: TreeNodeData): void {
 // ---- breadcrumb -------------------------------------------------------------
 
 /** The tree path of the list on screen; it comes from the left tree already loaded. */
-const crumbPath = computed<TreeNodeModel[]>(() => {
-  const node = index.value.get(currentKey.value)
-  if (!node) return []
-  const path: TreeNodeModel[] = []
-  let current: TreeNodeModel | null = node
-  while (current) {
-    path.unshift(current)
-    current = parents.get(current.key) ?? null
-  }
-  return path
-})
+const crumbPath = computed<TreeNodeModel[]>(() => crumbPathOf(currentKey.value, index.value, parents))
 
 const crumbs = computed(() =>
   crumbPath.value.filter((node) => node.kind === 'all' || node.kind === 'ws' || node.kind === 'ws-folder' || node.kind === 'source' || node.kind === 'source-folder'),
@@ -1237,13 +1112,6 @@ async function deleteFolder(data: TreeNodeData): Promise<void> {
 
 let draggedRow: Row | null = null
 
-/** Only the workspace root and workspace folders accept drops; `0` is the root. */
-function folderIdOf(node: TreeNodeModel | null | undefined): number | null {
-  if (!node) return null
-  if (node.kind === 'ws') return 0
-  return node.kind === 'ws-folder' ? node.folderId : null
-}
-
 function parentFolderIdOf(key: string): number {
   const parent = parents.get(key) ?? null
   return folderIdOf(parent) ?? 0
@@ -1273,13 +1141,8 @@ function rowDropTarget(event: DragEvent): TreeNodeModel | null {
   return key ? (index.value.get(key) ?? null) : null
 }
 
-/** Moving a workspace row onto the folder it already lives in has no effect, so it is not a target. */
 function acceptsRow(node: TreeNodeModel, row: Row): boolean {
-  const targetFolder = folderIdOf(node)
-  if (targetFolder === null) return false
-  const alreadyThere =
-    row.context === 'workspace' && view.value.kind === 'ws' && view.value.folderId === (targetFolder === 0 ? null : targetFolder)
-  return !alreadyThere
+  return canAcceptRowDrop(node, row, view.value)
 }
 
 // The handlers sit on the panel in the capture phase: el-tree cancels the default of every dragover
@@ -1477,26 +1340,9 @@ const allowDrag: AllowDragFunction = (dragging) => {
   return kind === 'ws-folder' || kind === 'source' || kind === 'source-folder'
 }
 
-function isInSubtree(rootKey: string, node: TreeNodeModel): boolean {
-  let current: TreeNodeModel | null = node
-  while (current) {
-    if (current.key === rootKey) return true
-    current = parents.get(current.key) ?? null
-  }
-  return false
-}
-
 const allowDrop: AllowDropFunction = (dragging, dropNode, type) => {
-  const drag = modelOf(dragging.data)
-  const target = modelOf(dropNode.data)
-  if (folderIdOf(target) === null) return false
-  if (drag.kind === 'ws-folder') {
-    if (type === 'inner') return !isInSubtree(drag.key, target)
-    // Being ordered before or after the workspace root itself means nothing.
-    return target.kind === 'ws-folder'
-  }
-  // A source subtree lands inside a workspace folder; ordering it next to one means nothing.
-  return type === 'inner'
+  if (type !== 'prev' && type !== 'inner' && type !== 'next') return false
+  return canAllowTreeDrop(modelOf(dragging.data), modelOf(dropNode.data), type, parents)
 }
 
 function onNodeDrop(draggingNode: DragNode, dropNode: DragNode, dropType: NodeDropType): void {

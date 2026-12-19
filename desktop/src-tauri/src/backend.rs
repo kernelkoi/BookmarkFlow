@@ -406,3 +406,66 @@ fn wait_for_manual_restart(stop: &AtomicBool, restart: &AtomicBool) {
         thread::sleep(Duration::from_millis(250));
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn pick_loopback_port_falls_back_when_preferred_is_busy() {
+        let occupied = TcpListener::bind(("127.0.0.1", 0)).expect("bind ephemeral port");
+        let busy_port = occupied.local_addr().expect("local addr").port();
+
+        let picked = pick_loopback_port(busy_port);
+        assert_ne!(picked, busy_port);
+        assert!(picked > 0);
+        drop(occupied);
+    }
+
+    #[test]
+    fn request_restart_and_stop_update_status_and_flags() {
+        let manager = BackendManager {
+            status: Arc::new(Mutex::new(BackendStatus {
+                state: "starting".to_string(),
+                port: 18080,
+                api_base: "http://127.0.0.1:18080".to_string(),
+                mcp_url: "http://127.0.0.1:18080/agent/mcp".to_string(),
+                data_dir: String::new(),
+                restart_count: 0,
+                last_error: None,
+            })),
+            child: Arc::new(Mutex::new(None)),
+            stop_flag: Arc::new(AtomicBool::new(false)),
+            restart_flag: Arc::new(AtomicBool::new(false)),
+            config: Arc::new(Mutex::new(DesktopConfig::default())),
+        };
+
+        assert_eq!(manager.status().state, "starting");
+        manager.request_restart();
+        assert_eq!(manager.status().state, "restarting");
+        assert!(manager.restart_flag.load(Ordering::SeqCst));
+
+        manager.stop();
+        assert_eq!(manager.status().state, "stopped");
+        assert!(manager.stop_flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn sleep_interruptible_exits_immediately_when_stopped() {
+        let stop = AtomicBool::new(true);
+        let started = Instant::now();
+        sleep_interruptible(&stop, 5_000);
+        assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn wait_for_manual_restart_consumes_restart_flag_and_exits() {
+        let stop = AtomicBool::new(false);
+        let restart = AtomicBool::new(true);
+        let started = Instant::now();
+        wait_for_manual_restart(&stop, &restart);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(!restart.load(Ordering::SeqCst));
+    }
+}
