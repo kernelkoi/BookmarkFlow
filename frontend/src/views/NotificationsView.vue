@@ -5,6 +5,7 @@ import { ElMessage, ElMessageBox } from 'element-plus'
 import { Check, Delete, Link, Refresh, Setting } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { NotificationView } from '../api/types'
+import { useUnreadNotifications } from '../composables/notifications'
 import NotificationSettingsDialog from '../components/NotificationSettingsDialog.vue'
 import { isWebUrl } from '../utils/format'
 import { reportError } from '../utils/ui'
@@ -20,6 +21,7 @@ const KIND_LABELS: Record<string, string> = {
 }
 
 const router = useRouter()
+const { setUnreadCount } = useUnreadNotifications()
 const insightsEnabled = ref<boolean | null>(null)
 const loading = ref(false)
 const items = ref<NotificationView[]>([])
@@ -69,6 +71,7 @@ async function loadAll(): Promise<void> {
       items.value = []
       total.value = 0
       unreadCount.value = 0
+      setUnreadCount(0)
       return
     }
     const page = await api.insights.listNotifications({
@@ -81,6 +84,7 @@ async function loadAll(): Promise<void> {
     items.value = page.items
     total.value = page.total
     unreadCount.value = page.unread_count
+    setUnreadCount(page.unread_count)
     if (selectedId.value !== null && !page.items.some((i) => i.id === selectedId.value)) {
       selectedId.value = page.items[0]?.id ?? null
     } else if (selectedId.value === null && page.items.length > 0) {
@@ -102,6 +106,7 @@ async function selectNotification(item: NotificationView): Promise<void> {
       const idx = items.value.findIndex((i) => i.id === item.id)
       if (idx !== -1) items.value[idx] = updated
       unreadCount.value = Math.max(0, unreadCount.value - 1)
+      setUnreadCount(unreadCount.value)
     } catch (err) {
       reportError(err)
     } finally {

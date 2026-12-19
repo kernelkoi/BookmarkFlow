@@ -5,16 +5,18 @@ import { Moon, RefreshLeft, Search, Sunny } from '@element-plus/icons-vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
 import { api } from './api'
 import { useHistory } from './composables/history'
+import { useUnreadNotifications } from './composables/notifications'
 import { useTheme } from './composables/theme'
 import { reportError } from './utils/ui'
 
 const route = useRoute()
 const router = useRouter()
 const { canUndo, topEntry, undoing, undo, refresh } = useHistory()
+const { unreadCount, refreshUnread } = useUnreadNotifications()
 const { dark, toggle } = useTheme()
 
 const insightsEnabled = ref(false)
-const unreadCount = ref(0)
+let unreadTimer: number | null = null
 
 const nav = [
   { path: '/workspace', label: '工作台' },
@@ -31,25 +33,21 @@ const isFullBleed = computed(
     route.path === '/notifications',
 )
 
-function refreshUnread(): void {
-  if (!insightsEnabled.value) return
-  api.insights
-    .unreadNotificationCount()
-    .then((n) => {
-      unreadCount.value = n
-    })
-    .catch(() => {})
-}
+const hasInlineFilter = computed(
+  () => route.path === '/resources' || route.path === '/monitors',
+)
 
 watch(
   () => route.path,
   () => {
-    refreshUnread()
+    void refreshUnread(insightsEnabled.value)
   },
 )
 
 async function focusSearch(): Promise<void> {
-  let input = document.querySelector<HTMLInputElement>('.search-bar input, .res-filter input')
+  let input = document.querySelector<HTMLInputElement>(
+    '.search-bar input, .res-filter input, .mc-search input',
+  )
   if (!input) {
     await router.push('/search')
     await nextTick()
@@ -74,7 +72,12 @@ onMounted(() => {
     .status()
     .then((s) => {
       insightsEnabled.value = s.enabled
-      if (s.enabled) refreshUnread()
+      if (s.enabled) {
+        void refreshUnread(true)
+        unreadTimer = window.setInterval(() => {
+          void refreshUnread(insightsEnabled.value)
+        }, 30000)
+      }
     })
     .catch(() => {
       insightsEnabled.value = false
@@ -83,6 +86,7 @@ onMounted(() => {
 
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onGlobalKey)
+  if (unreadTimer !== null) window.clearInterval(unreadTimer)
 })
 </script>
 
@@ -95,7 +99,6 @@ onBeforeUnmount(() => {
             <span class="app-mark">B</span>
             <span class="app-title">BookmarkFlow</span>
           </router-link>
-          <span v-if="insightsEnabled" class="bf-pill bf-pill--brand app-mode-badge">竞赛模式 v4</span>
         </div>
 
         <nav class="app-nav" aria-label="主导航">
@@ -124,7 +127,7 @@ onBeforeUnmount(() => {
             @click="focusSearch"
           >
             <el-icon class="app-cmd-icon"><Search /></el-icon>
-            <span class="app-cmd-text">{{ isFullBleed ? '筛选当前列表…' : insightsEnabled ? '搜索书签或正文…' : '搜索书签…' }}</span>
+            <span class="app-cmd-text">{{ hasInlineFilter ? '筛选当前列表…' : insightsEnabled ? '搜索书签或正文…' : '搜索书签…' }}</span>
             <kbd class="app-kbd">Ctrl K</kbd>
           </button>
 
