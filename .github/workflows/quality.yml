@@ -67,7 +67,7 @@ jobs:
           New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
           Set-Content -Path frontend/dist/index.html -Value '<!doctype html>' -Encoding Ascii
       - name: Rust format check
-        run: rustfmt --edition 2021 --check desktop/src-tauri/src/main.rs desktop/src-tauri/build.rs
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
       - name: Cargo check (locked)
         run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
       - name: Cargo clippy (locked)

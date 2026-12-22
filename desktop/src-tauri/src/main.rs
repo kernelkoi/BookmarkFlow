@@ -6,7 +6,9 @@ mod export;
 
 use backend::{BackendManager, BackendStatus};
 use base64::Engine as _;
-use config::{load_config, save_config, validate_export_dir, validate_local_proxy_url, DesktopConfig};
+use config::{
+    load_config, save_config, validate_export_dir, validate_local_proxy_url, DesktopConfig,
+};
 use export::SavedExport;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -75,7 +77,10 @@ fn get_default_export_dir(app: AppHandle) -> String {
 }
 
 #[tauri::command]
-async fn pick_export_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+async fn pick_export_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<String>, String> {
     let current = state
         .config
         .lock()
