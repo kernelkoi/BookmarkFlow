@@ -23,6 +23,7 @@ from app.errors import ApiError
 from app.mcp.server import build_mcp_server
 from app.services.backup import database_lock
 from app.services.web.allowlist import active_db_allowlist
+from app.services.web.browser import BrowserRenderer
 from app.services.web.fetcher import SafeFetcher
 from app.services.web.monitors import MonitorScheduler
 from app.settings import REPO_ROOT, Settings, load_settings
@@ -300,6 +301,7 @@ def create_app(
         timeout_seconds=settings.fetch_timeout_seconds,
         max_concurrency=settings.fetch_max_concurrency,
     )
+    browser_renderer = BrowserRenderer(fetcher)
     mcp = build_mcp_server(db)
     mcp_app = mcp.streamable_http_app()
 
@@ -312,6 +314,7 @@ def create_app(
                 scheduler = MonitorScheduler(
                     db,
                     lambda: cast(SafeFetcher, app_instance.state.fetcher),
+                    renderer=lambda: app_instance.state.browser_renderer,
                     poll_interval_seconds=settings.monitor_poll_interval_seconds,
                 )
                 app_instance.state.monitor_scheduler = scheduler
@@ -340,6 +343,7 @@ def create_app(
     application.state.db = db
     application.state.settings = settings
     application.state.fetcher = fetcher
+    application.state.browser_renderer = browser_renderer
     application.state.monitor_scheduler = None
     application.state.mcp = mcp
     application.add_middleware(RequestGuardMiddleware, settings=settings)

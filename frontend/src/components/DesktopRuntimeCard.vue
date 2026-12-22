@@ -1,18 +1,21 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Bell, RefreshRight } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
+import { RefreshRight } from '@element-plus/icons-vue'
 import {
   type DesktopBackendStatus,
   type DesktopConfig,
   getBackendStatus,
+  getDefaultExportDir,
   getDesktopConfig,
   isDesktopApp,
+  pickExportDir,
   restartBackend,
-  sendTestNativeNotification,
   setDesktopConfig,
 } from '../utils/desktop'
 import { copyText, reportError } from '../utils/ui'
+
+withDefaults(defineProps<{ flat?: boolean }>(), { flat: false })
 
 const visible = isDesktopApp()
 const backend = ref<DesktopBackendStatus | null>(null)
@@ -21,9 +24,12 @@ const config = ref<DesktopConfig>({
   autostart: false,
   native_notifications: true,
   fetch_proxy_url: '',
+  export_dir: '',
 })
 const proxyDraft = ref('')
 const savingProxy = ref(false)
+const pickingExportDir = ref(false)
+const defaultExportDir = ref('')
 const restarting = ref(false)
 let pollTimer: number | null = null
 let restartRefreshTimer: number | null = null
@@ -58,15 +64,44 @@ async function loadConfig(): Promise<void> {
   }
 }
 
-async function updateConfig(patch: Partial<DesktopConfig>): Promise<void> {
+async function loadDefaultExportDir(): Promise<void> {
+  if (!visible) return
+  try {
+    defaultExportDir.value = await getDefaultExportDir()
+  } catch {
+    // The card still explains the default in plain words if the path is unavailable.
+  }
+}
+
+async function updateConfig(
+  patch: Partial<DesktopConfig>,
+  successMessage = '桌面端设置已保存',
+): Promise<void> {
   const next: DesktopConfig = { ...config.value, ...patch }
   try {
     const saved = await setDesktopConfig(next)
     if (saved) config.value = saved
-    ElMessage.success('桌面端设置已保存')
+    ElMessage.success(successMessage)
   } catch (err) {
     reportError(err)
   }
+}
+
+async function chooseExportDir(): Promise<void> {
+  pickingExportDir.value = true
+  try {
+    const picked = await pickExportDir()
+    if (!picked) return
+    await updateConfig({ export_dir: picked }, `导出默认文件夹已设为：${picked}`)
+  } catch (err) {
+    reportError(err)
+  } finally {
+    pickingExportDir.value = false
+  }
+}
+
+async function clearExportDir(): Promise<void> {
+  await updateConfig({ export_dir: '' }, '已恢复默认导出位置（系统下载文件夹）')
 }
 
 async function saveProxyAndRestart(): Promise<void> {
@@ -125,17 +160,10 @@ async function copyDataDir(): Promise<void> {
   ElMessage.warning('复制失败，请手动选取目录路径')
 }
 
-async function onTestToast(): Promise<void> {
-  try {
-    await sendTestNativeNotification()
-  } catch (err) {
-    reportError(err)
-  }
-}
-
 onMounted(() => {
   if (!visible) return
   void loadConfig()
+  void loadDefaultExportDir()
   void refreshStatus()
   pollTimer = window.setInterval(refreshStatus, 5000)
 })
@@ -147,7 +175,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section v-if="visible" class="dt-card">
+  <section v-if="visible" class="dt-card" :class="{ 'is-flat': flat }">
     <div class="dt-head">
       <div class="dt-title">桌面端后台运行</div>
       <div v-if="backend" class="dt-badges">
@@ -179,16 +207,6 @@ onBeforeUnmount(() => {
           @change="(v: string | number | boolean) => updateConfig({ autostart: Boolean(v) })"
         />
       </label>
-      <label class="dt-row">
-        <span>监控变化推送 Windows 原生桌面通知</span>
-        <el-switch
-          :model-value="config.native_notifications"
-          size="small"
-          @change="
-            (v: string | number | boolean) => updateConfig({ native_notifications: Boolean(v) })
-          "
-        />
-      </label>
     </div>
 
     <div class="dt-proxy">
@@ -207,6 +225,24 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div class="dt-proxy">
+      <div class="dt-proxy-label">默认导出文件夹（导出文件自动保存到此，留空则保存到系统下载文件夹）</div>
+      <div class="dt-proxy-row">
+        <el-input
+          :model-value="config.export_dir"
+          size="small"
+          readonly
+          :placeholder="defaultExportDir ? `系统下载文件夹：${defaultExportDir}` : '系统下载文件夹'"
+        />
+        <el-button size="small" :loading="pickingExportDir" @click="chooseExportDir">
+          选择文件夹
+        </el-button>
+        <el-button v-if="config.export_dir" size="small" plain @click="clearExportDir">
+          恢复默认
+        </el-button>
+      </div>
+    </div>
+
     <div v-if="backend?.data_dir" class="dt-path">
       <span>{{ backend.data_dir }}</span>
       <el-button size="small" link type="primary" @click="copyDataDir">复制数据目录</el-button>
@@ -215,7 +251,6 @@ onBeforeUnmount(() => {
       <el-button size="small" :icon="RefreshRight" :loading="restarting" @click="onRestart">
         重启后端服务
       </el-button>
-      <el-button size="small" :icon="Bell" @click="onTestToast">测试原生通知</el-button>
     </div>
   </section>
 </template>
@@ -237,8 +272,15 @@ onBeforeUnmount(() => {
 .dt-card {
   padding: var(--space-5);
   border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-xl);
   background: var(--bg-elev);
+}
+
+.dt-card.is-flat {
+  padding: 0;
+  border: none;
+  border-radius: 0;
+  background: transparent;
 }
 
 .dt-head {

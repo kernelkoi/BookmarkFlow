@@ -1,4 +1,4 @@
-import { ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import { ApiError } from '../api/client'
 import type { ImportReport } from '../api/types'
 
@@ -15,7 +15,7 @@ export async function importWithConfirmation(
     }
     try {
       await ElMessageBox.confirm(
-        `${error.message} 本批次包含「${names.join('」、「')}」。继续会允许本批次内所有空快照清空对应来源的书签。工作区不变，替换前自动备份，之前的操作将无法撤销。`,
+        `${error.message} 本批次包含「${names.join('」、「')}」。继续会允许本批次内所有空快照清空对应来源的书签。「我的文件夹」不受影响，替换前自动备份，之前的操作将无法撤销。`,
         '确认空导入',
         { type: 'warning', confirmButtonText: '清空并替换', cancelButtonText: '取消' },
       )

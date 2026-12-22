@@ -1,13 +1,30 @@
+<script lang="ts">
+import { shallowRef } from 'vue'
+import type { ImportReport } from '../api/types'
+
+/** Outcome of one import step (browser scan or HTML upload). */
+interface StepOutcome {
+  name: string
+  reports: ImportReport[]
+  error: string
+  /** URL nodes the browser held before import; lets the result explain skipped/merged counts. */
+  expected?: number
+}
+
+// Retain the latest report in memory when the import page navigates to the library.
+const lastBatch = shallowRef<StepOutcome[]>([])
+</script>
+
 <script setup lang="ts">
 import { computed, ref } from 'vue'
-import { ElMessageBox } from 'element-plus'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import type { UploadUserFile } from 'element-plus'
 import { Check, Monitor, UploadFilled } from '@element-plus/icons-vue'
 import { useRouter } from 'vue-router'
 import { api } from '../api'
 import { messageOf } from '../api/client'
 import { importWithConfirmation } from '../utils/importConfirmation'
-import type { BrowserProfile, DiscoveredBrowser, ImportReport, ScanTarget, SourceInfo } from '../api/types'
+import type { BrowserProfile, DiscoveredBrowser, ScanTarget, SourceInfo } from '../api/types'
 import { formatSkipReason, formatTime, skippedTotal } from '../utils/format'
 import { reportError } from '../utils/ui'
 import { useBasket } from '../composables/basket'
@@ -21,16 +38,9 @@ interface ProfileRow extends BrowserProfile {
   selected: boolean
 }
 
-/** Outcome of one import step (browser scan or HTML upload). */
-interface StepOutcome {
-  name: string
-  reports: ImportReport[]
-  error: string
-  /** URL nodes the browser held before import; lets the result explain skipped/merged counts. */
-  expected?: number
-}
-
-const emit = defineEmits<{ imported: [] }>()
+const emit = defineEmits<{ imported: [newItems: number | null] }>()
+const mode = ref<'browser' | 'html' | 'report'>('browser')
+const hasReport = computed(() => lastBatch.value.length > 0)
 const router = useRouter()
 const basket = useBasket()
 
@@ -66,24 +76,32 @@ function toProfiles(browsers: DiscoveredBrowser[], sources: SourceInfo[]): Profi
   )
 }
 
-async function loadProfiles(): Promise<void> {
+let request = 0
+async function loadProfiles(id: number): Promise<void> {
   const [discovered, sources] = await Promise.all([api.sources.discover(), api.sources.list()])
-  profiles.value = toProfiles(discovered.browsers ?? [], sources)
+  if (id === request) profiles.value = toProfiles(discovered.browsers ?? [], sources)
 }
 
-async function open(): Promise<void> {
+async function open(
+  pick: 'browser' | 'html' | 'report' = 'browser',
+  initialFiles: UploadUserFile[] = [],
+): Promise<void> {
+  if (importing.value) return
+  const id = ++request
+  mode.value = pick
   visible.value = true
-  outcomes.value = []
-  fileList.value = []
+  outcomes.value = pick === 'report' ? lastBatch.value : []
+  fileList.value = [...initialFiles]
   profiles.value = []
   loadError.value = ''
-  loading.value = true
+  loading.value = pick === 'browser'
+  if (!loading.value) return
   try {
-    await loadProfiles()
+    await loadProfiles(id)
   } catch (error) {
-    loadError.value = messageOf(error)
+    if (id === request) loadError.value = messageOf(error)
   } finally {
-    loading.value = false
+    if (id === request) loading.value = false
   }
 }
 
@@ -127,7 +145,7 @@ async function runImport(): Promise<void> {
       const names = replaced.map((s) => s.name).join('」、「')
       try {
         await ElMessageBox.confirm(
-          `将替换已有来源「${names}」的镜像。工作区不受影响，替换前会自动备份，但之前的撤销历史会清空。`,
+          `将替换已有来源「${names}」的镜像。「我的文件夹」不受影响，替换前会自动备份，但之前的撤销历史会清空。`,
           '重新导入',
           { type: 'warning', confirmButtonText: '替换并导入', cancelButtonText: '取消' },
         )
@@ -143,6 +161,7 @@ async function runImport(): Promise<void> {
       results.push(await runStep('书签 HTML 文件', fileNames, (allow) => api.sources.importHtml(picked, allow)))
     }
     outcomes.value = results
+    lastBatch.value = results
     // A re-imported source's mirror is replaced, so any entries picked from it are stale (F02).
     for (const outcome of results) {
       for (const report of outcome.reports) {
@@ -157,8 +176,11 @@ async function runImport(): Promise<void> {
     })
     fileList.value = []
     if (results.some((step) => step.reports.some((report) => report.ok !== false))) {
-      emit('imported')
-      await loadProfiles().catch(reportError)
+      const reports = results.flatMap((step) => step.reports)
+      const complete = results.every((step) => !step.error && step.reports.length > 0)
+        && reports.every((r) => r.ok !== false && !r.replaced && !skippedTotal(r.skipped))
+      emit('imported', complete ? reports.reduce((total, r) => total + r.items, 0) : null)
+      if (mode.value === 'browser') await loadProfiles(request).catch(reportError)
     }
   } catch (error) {
     reportError(error)
@@ -207,15 +229,15 @@ function stepSummary(reports: ImportReport[]): string {
   return `部分成功：成功 ${reports.length - failed} 个，失败 ${failed} 个`
 }
 
-defineExpose({ open })
+defineExpose({ open, hasReport })
 </script>
 
 <template>
-  <el-dialog v-model="visible" title="导入书签" width="580px" :close-on-click-modal="false"
+  <el-dialog v-model="visible" :title="mode === 'report' ? '最近导入结果' : '导入书签'" width="min(580px, 94vw)" :close-on-click-modal="false"
     :show-close="!importing" :close-on-press-escape="!importing">
     <div class="import-body">
-      <div class="import-title">本机浏览器</div>
-      <div v-loading="loading" class="import-browser">
+      <div v-if="mode === 'browser'" class="import-title">本机浏览器</div>
+      <div v-if="mode === 'browser'" v-loading="loading" class="import-browser">
         <el-alert v-if="loadError" :title="loadError" type="error" :closable="false" show-icon />
         <div v-else-if="!loading && !profiles.length" class="import-muted">没有发现本机浏览器的书签</div>
         <div v-for="p in profiles" :key="`${p.kind}:${p.profile}`" class="import-profile">
@@ -244,8 +266,9 @@ defineExpose({ open })
         </div>
       </div>
 
-      <div class="import-title">书签 HTML 文件</div>
+      <div v-if="mode !== 'report'" class="import-title">书签 HTML 文件</div>
       <el-upload
+        v-if="mode !== 'report'"
         v-model:file-list="fileList"
         class="import-upload"
         drag
@@ -299,7 +322,7 @@ defineExpose({ open })
     </div>
     <template #footer>
       <el-button :disabled="importing" @click="visible = false">关闭</el-button>
-      <el-button type="primary" :disabled="!hasSelection || loading" :loading="importing" @click="runImport">导入</el-button>
+      <el-button v-if="mode !== 'report'" type="primary" :disabled="!hasSelection || loading" :loading="importing" @click="runImport">导入</el-button>
     </template>
   </el-dialog>
 </template>

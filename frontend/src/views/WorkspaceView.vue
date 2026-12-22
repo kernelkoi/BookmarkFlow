@@ -1,100 +1,69 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
-import { CopyDocument, FolderOpened, Upload } from '@element-plus/icons-vue'
+import { computed, ref, watch } from 'vue'
+import { useRoute, useRouter, type RouteLocationRaw } from 'vue-router'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
+import type { UploadUserFile } from 'element-plus'
+import { ArrowRight, Monitor, UploadFilled } from '@element-plus/icons-vue'
 import { api } from '../api'
-import type { AuditEntry, BackupInfo, SourceInfo, StatsOut } from '../api/types'
+import type { AuditEntry, DiscoveredBrowser, NotificationView, SourceInfo, StatsOut } from '../api/types'
 import { useHistory } from '../composables/history'
 import { useBasket } from '../composables/basket'
+import { useInsightsStatus } from '../composables/insights'
 import ImportDialog from '../components/ImportDialog.vue'
-import DesktopRuntimeCard from '../components/DesktopRuntimeCard.vue'
-import { desktopMcpUrl, isDesktopApp } from '../utils/desktop'
-import { formatReport, formatTime } from '../utils/format'
+import {
+  formatRelativeTime,
+  formatReport,
+  formatTime,
+  formatUnixExact,
+  formatUnixRelative,
+} from '../utils/format'
 import { importWithConfirmation } from '../utils/importConfirmation'
-import { copyText, reportError } from '../utils/ui'
+import { reportError } from '../utils/ui'
 
+const router = useRouter()
+const route = useRoute()
+const historyPage = computed(() => route.path === '/history')
+const dropped = ref<UploadUserFile[]>([])
 const { items: historyItems, undoTopId, undoing, undo, revision, invalidate } = useHistory()
 const basket = useBasket()
 
-// The packaged WebView serves static files. Its origin is never an MCP endpoint.
-const mcpUrl = computed(() => {
-  if (isDesktopApp()) return desktopMcpUrl.value
-  return import.meta.env.DEV ? 'http://127.0.0.1:8000/agent/mcp' : `${window.location.origin}/agent/mcp`
-})
-
-const CORE_MCP_TOOLS = [
-  'list_sources',
-  'list_folders',
-  'list_children',
-  'search_bookmarks',
-  'get_bookmark',
-]
-
-const INSIGHTS_MCP_TOOLS = [
-  'get_page_snapshot',
-  'get_knowledge_cards',
-  'search_page_content',
-  'list_monitor_updates',
-]
-
 const stats = ref<StatsOut | null>(null)
+const browsers = ref<DiscoveredBrowser[]>([])
 const loading = ref(false)
 const busySourceId = ref<number | null>(null)
-const insightsEnabled = ref<boolean | null>(null)
-const mcpExpanded = ref(false)
-const showMcpConfig = ref(false)
-const backupsOpen = ref(false)
-const backupsLoading = ref(false)
-const backupsFailed = ref(false)
-const backups = ref<BackupInfo[]>([])
+const { insightsEnabled, ensureInsightsStatus } = useInsightsStatus()
+const recentUpdates = ref<NotificationView[]>([])
+const unreadTotal = ref(0)
+const failingMonitors = ref<number>(0)
 const importRef = ref<InstanceType<typeof ImportDialog>>()
 
-function formatBytes(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
-  return `${(bytes / (1024 * 1024)).toFixed(2)} MB`
-}
-
-async function openBackups(): Promise<void> {
-  backupsOpen.value = true
-  if (backupsLoading.value) return
-  backupsFailed.value = false
-  backups.value = []
-  backupsLoading.value = true
-  try {
-    backups.value = await api.system.backups()
-  } catch (error) {
-    backupsFailed.value = true
-    reportError(error)
-  } finally {
-    backupsLoading.value = false
-  }
-}
-
 const cards = computed(() => [
-  { label: '资源总数', value: stats.value?.resources },
-  { label: '工作区条目', value: stats.value?.workspace_items },
-  { label: '来源数', value: stats.value?.sources.length },
-  { label: '跨来源重复', value: stats.value?.duplicates_cross_source },
+  {
+    label: '全部书签',
+    value: stats.value?.resources,
+    hint: '查看全部去重书签',
+    to: { path: '/resources', query: { view: 'all' } } as RouteLocationRaw | null,
+  },
+  {
+    label: '文件夹内条目',
+    value: stats.value?.workspace_items,
+    hint: '进入可整理目录',
+    to: '/resources?view=ws' as RouteLocationRaw | null,
+  },
+  {
+    label: '书签来源',
+    value: stats.value?.sources.length,
+    hint: '下方管理只读镜像',
+    to: null as RouteLocationRaw | null,
+  },
+  {
+    label: '跨来源重复',
+    value: stats.value?.duplicates_cross_source,
+    hint: '查看跨来源重复书签',
+    to: { path: '/resources', query: { view: 'all', filter: 'duplicates' } } as RouteLocationRaw | null,
+  },
 ])
-
-const exposedTools = computed(() =>
-  insightsEnabled.value ? [...CORE_MCP_TOOLS, ...INSIGHTS_MCP_TOOLS] : CORE_MCP_TOOLS,
-)
-
-const mcpConfigSnippet = computed(() =>
-  JSON.stringify(
-    {
-      mcpServers: {
-        bookmarkflow: {
-          url: mcpUrl.value,
-        },
-      },
-    },
-    null,
-    2,
-  ),
-)
 
 /** Browser sources carry a profile and can be read again; file sources need the file picked again. */
 const isBrowserSource = (source: SourceInfo): boolean => Boolean(source.profile)
@@ -104,12 +73,40 @@ async function loadStats(): Promise<void> {
   const seq = ++statsSeq
   loading.value = true
   try {
-    const result = await api.system.stats()
-    if (seq === statsSeq) stats.value = result
+    const [result, discovered] = await Promise.all([
+      api.system.stats(),
+      api.sources.discover().catch(() => ({ browsers: [] as DiscoveredBrowser[] })),
+    ])
+    if (seq === statsSeq) {
+      stats.value = result
+      browsers.value = (discovered.browsers ?? []).filter((b) => (b.profiles?.length ?? 0) > 0)
+    }
   } catch (error) {
     if (seq === statsSeq) reportError(error)
   } finally {
     if (seq === statsSeq) loading.value = false
+  }
+}
+
+async function loadUpdates(): Promise<void> {
+  try {
+    const enabled = await ensureInsightsStatus()
+    if (!enabled) {
+      recentUpdates.value = []
+      unreadTotal.value = 0
+      failingMonitors.value = 0
+      return
+    }
+    const [page, monitors] = await Promise.all([
+      api.insights.listNotifications({ limit: 5, offset: 0 }),
+      api.insights.listMonitors().catch(() => []),
+    ])
+    recentUpdates.value = page.items
+    unreadTotal.value = page.unread_count
+    failingMonitors.value = monitors.filter((m) => m.failures > 0).length
+  } catch {
+    recentUpdates.value = []
+    failingMonitors.value = 0
   }
 }
 
@@ -119,7 +116,7 @@ async function reimport(source: SourceInfo): Promise<void> {
     // Replacing a source keeps a backup but clears the undo stack (design §5.1, §5.4).
     try {
       await ElMessageBox.confirm(
-        `重新导入会用浏览器当前的书签替换「${source.name}」的镜像，工作区不受影响。替换不能撤销，之前的操作也不能再撤销；会先自动备份。`,
+        `重新导入会用浏览器当前的书签替换「${source.name}」的镜像，「我的文件夹」不受影响。替换不能撤销，之前的操作也不能再撤销；会先自动备份。`,
         '重新导入',
         { type: 'warning', confirmButtonText: '重新导入' },
       )
@@ -157,14 +154,14 @@ async function reimport(source: SourceInfo): Promise<void> {
   } catch {
     return
   }
-  importRef.value?.open()
+  void importRef.value?.open('html')
 }
 
 async function removeSource(source: SourceInfo): Promise<void> {
   // Removing a source keeps a backup but clears the undo stack (design §5.1, §5.4).
   try {
     await ElMessageBox.confirm(
-      `移除来源「${source.name}」？它的镜像会被删除，工作区不受影响。移除不能撤销，之前的操作也不能再撤销；会先自动备份。`,
+      `移除来源「${source.name}」？它的镜像会被删除，「我的文件夹」不受影响。移除不能撤销，之前的操作也不能再撤销；会先自动备份。`,
       '移除来源',
       { type: 'warning', confirmButtonText: '移除' },
     )
@@ -185,117 +182,229 @@ async function removeSource(source: SourceInfo): Promise<void> {
   }
 }
 
-async function copyMcpUrl(): Promise<void> {
-  if (await copyText(mcpUrl.value)) ElMessage.success('已复制接入地址')
-  else ElMessage.error('复制失败')
-}
-
-async function copyMcpConfig(): Promise<void> {
-  if (await copyText(mcpConfigSnippet.value)) ElMessage.success('已复制客户端配置 JSON')
-  else ElMessage.error('复制失败')
-}
-
 function historyRowClass({ row }: { row: AuditEntry }): string {
   return row.undone_at ? 'is-undone' : ''
 }
 
-onMounted(() => {
-  void loadStats()
-  api.insights
-    .status()
-    .then((s) => {
-      insightsEnabled.value = s.enabled
-    })
-    .catch(() => {
-      insightsEnabled.value = null
-    })
+function onCardClick(to: RouteLocationRaw | null): void {
+  if (to) void router.push(to)
+}
+
+function onImported(newItems: number | null): void {
+  void invalidate()
+  if (newItems && route.path === '/import') {
+    ElMessage.success(`已导入 ${newItems} 条书签，可在导入页查看最近结果`)
+    void router.push('/resources?view=all')
+  }
+}
+
+watch(dropped, (files) => {
+  if (!files.length) return
+  dropped.value = []
+  void importRef.value?.open('html', files)
 })
 
-watch(revision, () => {
-  void loadStats()
-})
+watch([revision, historyPage], () => {
+  if (!historyPage.value) void loadStats()
+}, { immediate: true })
+
+watch(historyPage, (active) => {
+  if (active) void loadUpdates()
+}, { immediate: true })
+
+watch([() => route.query.pick, importRef], ([pick, dialog]) => {
+  if (!dialog || historyPage.value || (pick !== 'browser' && pick !== 'html')) return
+  void dialog.open(pick)
+  const query = { ...route.query }
+  delete query.pick
+  void router.replace({ path: route.path, query })
+}, { flush: 'post' })
 </script>
 
 <template>
   <div class="ws-page">
-    <header class="ws-head">
-      <div>
-        <h1 class="ws-title">工作台</h1>
-        <p class="ws-sub">本地书签中枢 · 聚合多浏览器书签、整理工作区与自动监控网页变化</p>
+    <template v-if="historyPage">
+      <header>
+        <h1>操作记录</h1>
+        <p>最近 50 条操作。可从最新一条开始，依次撤销支持撤销的修改。</p>
+      </header>
+      <div v-if="insightsEnabled && (failingMonitors > 0 || unreadTotal > 0)" class="ws-attention">
+        <div class="ws-attention-items">
+          <router-link v-if="failingMonitors > 0" to="/monitors" class="ws-attention-pill is-err">
+            {{ failingMonitors }} 个监控任务连续失败，点击排查 →
+          </router-link>
+          <router-link
+            v-if="unreadTotal > 0"
+            :to="{ path: '/monitors', query: { tab: 'updates' } }"
+            class="ws-attention-pill is-brand"
+          >
+            {{ unreadTotal }} 条未读网页变化提醒，点击查看 →
+          </router-link>
+        </div>
       </div>
-      <div class="ws-head-actions">
-        <el-button :icon="FolderOpened" @click="openBackups">本地备份</el-button>
-        <router-link to="/resources" class="ws-link-btn">进入资源管理</router-link>
-        <el-button type="primary" :icon="Upload" @click="importRef?.open()">导入书签</el-button>
-      </div>
-    </header>
 
-    <section v-if="stats && stats.sources.length === 0" class="ws-onboard">
-      <div class="ws-onboard-head">
-        <strong>快速开始</strong>
-        <span>所有数据仅保存在本机，导入过程只读，不会修改你的浏览器书签。</span>
-      </div>
-      <div class="ws-onboard-steps">
-        <button type="button" class="ws-step" @click="importRef?.open()">
-          <span class="ws-step-num">1</span>
-          <div>
-            <div class="ws-step-title">导入书签来源</div>
-            <div class="ws-step-desc">一键扫描本机 Chrome / Edge 书签，或拖入导出的 HTML 文件</div>
+      <el-table
+        :data="historyItems"
+        :show-header="false"
+        empty-text="还没有操作记录"
+        :row-class-name="historyRowClass"
+      >
+        <el-table-column width="98">
+          <template #default="{ row }: { row: AuditEntry }">
+            <span class="ws-time" :title="formatTime(row.created_at)">
+              {{ formatRelativeTime(row.created_at) }}
+            </span>
+          </template>
+        </el-table-column>
+        <el-table-column min-width="140" show-overflow-tooltip>
+          <template #default="{ row }: { row: AuditEntry }">{{ row.label || row.action }}</template>
+        </el-table-column>
+        <el-table-column width="62" align="right">
+          <template #default="{ row }: { row: AuditEntry }">
+            <el-button
+              v-if="row.id === undoTopId"
+              link
+              type="primary"
+              :loading="undoing"
+              @click="undo"
+            >
+              撤销
+            </el-button>
+            <span v-else-if="row.undone_at" class="ws-undone">已撤销</span>
+          </template>
+        </el-table-column>
+      </el-table>
+      <section v-if="insightsEnabled" class="ws-block">
+        <div class="ws-block-head">
+          <div class="ws-block-title">
+            最新网页动态
+            <span v-if="unreadTotal > 0" class="bf-pill bf-pill--brand ws-unread-pill">
+              {{ unreadTotal }} 未读
+            </span>
           </div>
-        </button>
-        <router-link to="/resources" class="ws-step">
-          <span class="ws-step-num">2</span>
-          <div>
-            <div class="ws-step-title">整理工作区与去重</div>
-            <div class="ws-step-desc">跨来源统一检索、按目录归档，支持随时撤销</div>
-          </div>
-        </router-link>
-        <router-link :to="insightsEnabled ? '/monitors' : '/search'" class="ws-step">
-          <span class="ws-step-num">3</span>
-          <div>
-            <div class="ws-step-title">{{ insightsEnabled ? '开启网站变化监控' : '快速检索收藏' }}</div>
-            <div class="ws-step-desc">
-              {{
-                insightsEnabled
-                  ? '关注更新页、RSS 或关键词变化，自动推送桌面与消息提醒'
-                  : '按 Ctrl+K 随时检索全部已导入的书签标题与网址'
-              }}
+          <router-link :to="{ path: '/monitors', query: { tab: 'updates' } }" class="ws-more-link">
+            查看全部 →
+          </router-link>
+        </div>
+        <div v-if="recentUpdates.length === 0" class="ws-empty-note">
+          暂无监控更新动态。<router-link to="/monitors" class="ws-more-link">去配置网站监控</router-link>
+        </div>
+        <div v-else class="ws-updates">
+          <router-link
+            v-for="item in recentUpdates"
+            :key="item.id"
+            :to="{ path: '/monitors', query: { tab: 'updates' } }"
+            class="ws-update-row"
+            :class="{ 'is-unread': !item.is_read }"
+          >
+            <div class="ws-update-body">
+              <div class="ws-update-title">{{ item.title }}</div>
+              <div class="ws-update-meta">
+                <span>{{ item.task_name }}</span>
+                <span :title="formatUnixExact(item.created_at)">{{ formatUnixRelative(item.created_at) }}</span>
+              </div>
             </div>
-          </div>
-        </router-link>
-      </div>
-    </section>
+          </router-link>
+        </div>
+      </section>
 
-    <div class="ws-metrics">
-      <div v-for="card in cards" :key="card.label" class="ws-metric">
-        <div class="ws-metric-label">{{ card.label }}</div>
-        <div class="ws-metric-value">{{ card.value ?? '—' }}</div>
-      </div>
-    </div>
+    </template>
+    <template v-else>
+      <header>
+        <h1>导入书签</h1>
+        <p>将不同来源的书签保存在本机。导入不会修改浏览器中的原始书签。</p>
+      </header>
 
-    <div class="ws-columns">
+      <section class="ws-source-picker">
+        <div class="ws-picker-head">
+          <span class="ws-picker-title">选择书签来源</span>
+          <el-button v-if="importRef?.hasReport" link type="primary" @click="importRef.open('report')">
+            最近导入结果
+          </el-button>
+        </div>
+        <div class="ws-browser-list">
+          <button
+            v-for="browser in browsers"
+            :key="browser.kind"
+            type="button"
+            class="ws-browser-row"
+            @click="importRef?.open('browser')"
+          >
+            <el-icon class="ws-browser-icon"><Monitor /></el-icon>
+            <span class="ws-browser-name">{{ browser.label }}</span>
+            <span class="ws-browser-hint">
+              选择浏览器配置（{{ browser.profiles?.length ?? 0 }} 个）
+            </span>
+            <el-icon class="ws-browser-arrow"><ArrowRight /></el-icon>
+          </button>
+          <button
+            type="button"
+            class="ws-browser-row"
+            @click="importRef?.open('browser')"
+          >
+            <el-icon class="ws-browser-icon"><Monitor /></el-icon>
+            <span class="ws-browser-name">{{ browsers.length ? '其他支持的浏览器' : '从本机浏览器导入' }}</span>
+            <span class="ws-browser-hint">扫描并选择浏览器配置</span>
+            <el-icon class="ws-browser-arrow"><ArrowRight /></el-icon>
+          </button>
+        </div>
+      </section>
+
+      <div class="ws-or">或者</div>
+
+      <el-upload
+        v-model:file-list="dropped"
+        drag
+        multiple
+        accept=".html,.htm"
+        :show-file-list="false"
+        :auto-upload="false"
+      >
+        <el-icon><UploadFilled /></el-icon>
+        <span>拖入浏览器导出的 HTML 书签文件，或 <strong>选择文件</strong></span>
+      </el-upload>
+
+      <div class="ws-metrics">
+        <button
+          v-for="card in cards"
+          :key="card.label"
+          type="button"
+          class="ws-metric"
+          :disabled="!card.to"
+          :title="card.hint"
+          @click="onCardClick(card.to)"
+        >
+          <div class="ws-metric-label">{{ card.label }}</div>
+          <div class="ws-metric-value">{{ card.value ?? '—' }}</div>
+        </button>
+      </div>
+
       <section class="ws-block">
         <div class="ws-block-head">
-          <div class="ws-block-title">书签来源 ({{ stats?.sources.length ?? 0 }})</div>
+          <div class="ws-block-title">已导入的来源</div>
           <span class="bf-pill bf-pill--muted">只读镜像 · 不修改浏览器原文件</span>
         </div>
         <el-table
           v-loading="loading"
           :data="stats?.sources ?? []"
-          empty-text="还没有来源，点击右上角「导入书签」开始"
+          empty-text="还没有导入来源"
         >
           <el-table-column label="名称" min-width="160" show-overflow-tooltip>
             <template #default="{ row }: { row: SourceInfo }">
-              <span class="ws-source-name">{{ row.name }}</span>
+              <router-link :to="{ path: '/resources', query: { source: String(row.id) } }" class="ws-source-link">
+                {{ row.name }}
+              </router-link>
             </template>
           </el-table-column>
           <el-table-column label="条目数" width="84" prop="item_count" align="right" />
-          <el-table-column label="导入时间" width="146">
+          <el-table-column label="导入时间" width="120">
             <template #default="{ row }: { row: SourceInfo }">
-              <span class="ws-time">{{ formatTime(row.imported_at) }}</span>
+              <span class="ws-time" :title="formatTime(row.imported_at)">
+                {{ formatRelativeTime(row.imported_at) }}
+              </span>
             </template>
           </el-table-column>
-          <el-table-column label="操作" width="140" align="right">
+          <el-table-column label="操作" width="136" align="right">
             <template #default="{ row }: { row: SourceInfo }">
               <el-button
                 link
@@ -319,451 +428,180 @@ watch(revision, () => {
         </el-table>
       </section>
 
-      <div class="ws-side">
-        <section class="ws-block">
-          <div class="ws-block-head">
-            <div class="ws-block-title">最近操作</div>
-            <span class="ws-hint">支持按栈撤销</span>
-          </div>
-          <el-table
-            :data="historyItems"
-            :show-header="false"
-            empty-text="还没有操作记录"
-            :row-class-name="historyRowClass"
-          >
-            <el-table-column width="136">
-              <template #default="{ row }: { row: AuditEntry }">
-                <span class="ws-time">{{ formatTime(row.created_at) }}</span>
-              </template>
-            </el-table-column>
-            <el-table-column min-width="140" show-overflow-tooltip>
-              <template #default="{ row }: { row: AuditEntry }">{{ row.label || row.action }}</template>
-            </el-table-column>
-            <el-table-column width="68" align="right">
-              <template #default="{ row }: { row: AuditEntry }">
-                <el-button
-                  v-if="row.id === undoTopId"
-                  link
-                  type="primary"
-                  :loading="undoing"
-                  @click="undo"
-                >
-                  撤销
-                </el-button>
-                <span v-else-if="row.undone_at" class="ws-undone">已撤销</span>
-              </template>
-            </el-table-column>
-          </el-table>
-        </section>
-
-        <section class="ws-block">
-          <div class="ws-block-head">
-            <div class="ws-block-title">MCP 只读接入（开发者）</div>
-            <div class="ws-mcp-head-right">
-              <span class="bf-pill" :class="insightsEnabled ? 'bf-pill--brand' : 'bf-pill--muted'">
-                <template v-if="insightsEnabled === null">模式未确认</template>
-                <template v-else>{{ insightsEnabled ? '完整模式' : '基础模式' }} · {{ exposedTools.length }} 工具</template>
-              </span>
-              <el-button link type="primary" size="small" @click="mcpExpanded = !mcpExpanded">
-                {{ mcpExpanded ? '收起' : '展开配置' }}
-              </el-button>
-            </div>
-          </div>
-          <p v-if="!mcpExpanded" class="ws-mcp-desc ws-mcp-desc--compact">
-            支持 Claude Desktop / Cursor 只读连接本地书签库，点击「展开配置」获取地址与 JSON。
-          </p>
-          <template v-else>
-            <p class="ws-mcp-desc">
-              供 Claude Desktop / Cursor 等客户端通过 Streamable HTTP 只读查询本地书签，所有工具均不触发隐式外联抓取。
-            </p>
-            <div class="ws-mcp">
-              <el-input :model-value="mcpUrl" placeholder="等待桌面后端就绪" readonly class="ws-mcp-input" />
-              <el-button :icon="CopyDocument" :disabled="!mcpUrl" @click="copyMcpUrl">复制地址</el-button>
-            </div>
-            <div v-if="insightsEnabled !== null" class="ws-tools">
-              <span v-for="tool in exposedTools" :key="tool" class="ws-tool-chip">{{ tool }}</span>
-            </div>
-            <div v-if="mcpUrl" class="ws-mcp-footer">
-              <el-button link type="primary" size="small" @click="showMcpConfig = !showMcpConfig">
-                {{ showMcpConfig ? '收起客户端配置片段' : '查看客户端配置片段 (JSON)' }}
-              </el-button>
-              <el-button v-if="showMcpConfig" link size="small" @click="copyMcpConfig">
-                复制 JSON
-              </el-button>
-            </div>
-            <pre v-if="mcpUrl && showMcpConfig" class="ws-mcp-code">{{ mcpConfigSnippet }}</pre>
-          </template>
-        </section>
-
-        <DesktopRuntimeCard />
-      </div>
-    </div>
-
-    <el-dialog v-model="backupsOpen" title="本地自动备份" width="580px">
-      <p class="ws-backup-hint">
-        这里仅列出数据目录中 backups 文件夹的轮换备份。升级前的固定备份单独保存在 backups-migration 文件夹。
-      </p>
-      <el-table
-        v-loading="backupsLoading"
-        :data="backups"
-        size="small"
-        max-height="320"
-        :empty-text="backupsFailed ? '备份列表加载失败' : '还没有轮换备份记录'"
-      >
-        <el-table-column prop="filename" label="备份文件" min-width="220" show-overflow-tooltip />
-        <el-table-column label="大小" width="96" align="right">
-          <template #default="{ row }: { row: BackupInfo }">{{ formatBytes(row.size_bytes) }}</template>
-        </el-table-column>
-        <el-table-column label="创建时间" width="150">
-          <template #default="{ row }: { row: BackupInfo }">
-            <span class="ws-time">{{ formatTime(row.created_at) }}</span>
-          </template>
-        </el-table-column>
-      </el-table>
-      <details class="ws-restore">
-        <summary>如何安全恢复备份</summary>
-        <ol>
-          <li>核对文件名、时间和大小。列表仅显示文件信息，未校验备份完整性。</li>
-          <li>完全退出桌面端（含托盘），停止服务，关闭数据库工具，再另存当前数据目录。</li>
-          <li>按用户手册第六节，使用相同库版本和数据目录执行 --restore，传入备份绝对路径。请勿直接覆盖数据库文件。</li>
-          <li>恢复 v4 后，先核对授权网站和通知渠道，再手动恢复监控任务。</li>
-        </ol>
-      </details>
-      <template #footer>
-        <el-button v-if="backupsFailed" @click="openBackups">重试</el-button>
-        <el-button @click="backupsOpen = false">关闭</el-button>
-      </template>
-    </el-dialog>
-
-    <ImportDialog ref="importRef" @imported="invalidate" />
+      <ImportDialog ref="importRef" @imported="onImported" />
+    </template>
   </div>
 </template>
-
 <style scoped>
 .ws-page {
-  display: flex;
-  flex: 1;
-  flex-direction: column;
-  gap: var(--space-5);
-  min-height: 0;
-  max-width: 1320px;
   width: 100%;
+  max-width: 1120px;
+  min-width: 0;
   margin: 0 auto;
-  padding-bottom: var(--space-4);
-  overflow: auto;
-}
-
-.ws-head {
-  display: flex;
-  flex: none;
-  align-items: flex-end;
-  justify-content: space-between;
-  gap: var(--space-6);
-}
-
-.ws-head-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-3);
-}
-
-.ws-onboard {
-  padding: var(--space-5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-elev);
-}
-
-.ws-onboard-head {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  gap: var(--space-3);
-  margin-bottom: var(--space-4);
-  font-size: var(--text-13);
-  color: var(--text-2);
-}
-
-.ws-onboard-head strong {
+  padding: var(--space-8) clamp(var(--space-6), 3.6vw, var(--space-10)) var(--space-10);
+  color: var(--text);
   font-size: var(--text-14);
-  color: var(--text);
 }
-
-.ws-onboard-steps {
-  display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
-  gap: var(--space-4);
-}
-
-.ws-step {
-  display: flex;
-  align-items: flex-start;
-  gap: var(--space-3);
-  padding: var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-  color: inherit;
-  text-align: left;
-  text-decoration: none;
-  cursor: pointer;
-  transition: border-color 0.15s ease;
-}
-
-.ws-step:hover {
-  border-color: var(--brand);
-}
-
-.ws-step-num {
-  display: grid;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  place-items: center;
-  border-radius: 999px;
-  background: var(--brand);
-  color: #fff;
-  font-size: var(--text-12);
-  font-weight: 600;
-}
-
-.ws-step-title {
-  font-size: var(--text-13);
-  font-weight: 600;
-  color: var(--text);
-  margin-bottom: 2px;
-}
-
-.ws-step-desc {
-  font-size: var(--text-12);
-  color: var(--text-2);
-  line-height: 1.45;
-}
-
-.ws-mcp-head-right {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-}
-
-.ws-mcp-desc--compact {
-  margin-bottom: 0;
-}
-
-.ws-restore {
-  margin-top: var(--space-4);
-  color: var(--text-2);
-  font-size: var(--text-13);
-  line-height: 1.6;
-}
-
-.ws-restore summary {
-  cursor: pointer;
-  color: var(--brand);
-}
-
-.ws-backup-hint {
-  margin: 0 0 var(--space-4);
-  font-size: var(--text-13);
-  color: var(--text-2);
-  line-height: 1.5;
-}
-
-.ws-link-btn {
-  display: inline-flex;
-  align-items: center;
-  height: 32px;
-  padding: 0 var(--space-5);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
-  background: var(--bg-elev);
-  color: var(--text-2);
-  font-size: var(--text-13);
-  font-weight: 500;
-  text-decoration: none;
-  transition: all var(--motion-fast) var(--ease);
-}
-
-.ws-link-btn:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-subtle);
-  color: var(--text);
-}
-
-.ws-title {
-  font-family: var(--font-serif);
+.ws-page h1 {
+  margin: 0;
   font-size: var(--text-26);
   font-weight: 600;
-  line-height: 1.2;
 }
-
-.ws-sub {
-  margin-top: var(--space-1);
-  color: var(--text-3);
-  font-size: var(--text-12);
+.ws-page p {
+  color: var(--text-2);
+  margin: var(--space-3) 0 var(--space-8);
 }
-
-/* Compact horizontal metric strip instead of 4 bulky dashboard cards */
-.ws-metrics {
-  display: grid;
-  flex: none;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
+.ws-source-picker {
+  margin-bottom: var(--space-5);
+}
+.ws-picker-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-3);
+}
+.ws-picker-title {
+  font-size: var(--text-13);
+  font-weight: 500;
+  color: var(--text-2);
+}
+.ws-browser-list {
+  display: flex;
+  flex-direction: column;
   border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
+  border-radius: var(--radius-lg);
   background: var(--bg-elev);
   overflow: hidden;
 }
-
-.ws-metric {
-  padding: var(--space-4) var(--space-6);
-  border-right: 1px solid var(--border);
-}
-
-.ws-metric:last-child {
-  border-right: none;
-}
-
-.ws-metric-label {
-  color: var(--text-3);
-  font-size: var(--text-12);
-}
-
-.ws-metric-value {
-  margin-top: 2px;
-  font-size: 22px;
-  font-weight: 600;
-  line-height: 1.2;
-  font-variant-numeric: tabular-nums;
-  color: var(--text);
-}
-
-.ws-columns {
-  display: grid;
-  grid-template-columns: minmax(0, 3fr) minmax(0, 2fr);
-  gap: var(--space-5);
-  align-items: start;
-}
-
-.ws-side {
-  display: grid;
-  gap: var(--space-5);
-}
-
-.ws-block {
-  padding: var(--space-5) var(--space-6);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-xl);
-  background: var(--bg-elev);
-}
-
-.ws-block-head {
+.ws-browser-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--space-2);
-  margin-bottom: var(--space-3);
-}
-
-.ws-block-title {
-  font-size: var(--text-14);
-  font-weight: 600;
+  gap: var(--space-3);
+  width: 100%;
+  padding: 14px var(--space-5);
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: transparent;
   color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: background var(--motion-fast) var(--ease);
 }
-
-.ws-hint {
-  color: var(--text-3);
-  font-size: var(--text-11);
+.ws-browser-row:last-child {
+  border-bottom: 0;
 }
-
-.ws-source-name {
-  font-weight: 500;
-  color: var(--text);
+.ws-browser-row:hover {
+  background: var(--hover);
 }
-
-.ws-time {
-  color: var(--text-3);
-  font-size: var(--text-12);
-  font-variant-numeric: tabular-nums;
-}
-
-.ws-mcp-desc {
-  margin-bottom: var(--space-3);
+.ws-browser-icon {
+  font-size: 18px;
   color: var(--text-2);
+  flex: none;
+}
+.ws-browser-name {
+  font-weight: 500;
+}
+.ws-browser-hint {
+  margin-left: auto;
+  font-size: var(--text-13);
+  color: var(--text-3);
+}
+.ws-browser-arrow {
+  color: var(--text-3);
+  flex: none;
+}
+.ws-or {
+  margin: var(--space-4) 0;
   font-size: var(--text-12);
-  line-height: 1.55;
+  color: var(--text-3);
+  text-align: center;
 }
-
-.ws-mcp {
-  display: flex;
-  gap: var(--space-2);
-}
-
-.ws-mcp-input :deep(.el-input__inner) {
-  font-family: var(--font-mono);
-  font-size: var(--text-12);
-}
-
-.ws-tools {
+.ws-actions, .ws-attention-items, .ws-block-head, .ws-update-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 6px;
-  margin-top: var(--space-3);
-}
-
-.ws-tool-chip {
-  padding: 2px 7px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-subtle);
-  color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: var(--text-11);
-}
-
-.ws-mcp-footer {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin-top: var(--space-3);
+  gap: var(--space-4);
+  margin-bottom: var(--space-6);
 }
-
-.ws-mcp-code {
-  margin: var(--space-2) 0 0;
-  padding: var(--space-3) var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-md);
+.ws-page :deep(.el-upload) {
+  width: 100%;
+}
+.ws-page :deep(.el-upload-dragger) {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--space-4);
   background: var(--bg);
+  padding: var(--space-9) var(--space-6);
+  border-radius: var(--radius-lg);
   color: var(--text-2);
-  font-family: var(--font-mono);
-  font-size: var(--text-11);
-  line-height: 1.55;
-  overflow-x: auto;
 }
-
-.ws-block :deep(.is-undone) {
-  color: var(--text-4);
+.ws-page :deep(.el-upload-dragger .el-icon) {
+  font-size: var(--text-34);
 }
-
-.ws-undone {
-  color: var(--text-3);
-  font-size: var(--text-12);
+.ws-page strong, .ws-page a, .ws-metric:enabled:hover {
+  color: var(--brand);
+  text-decoration: none;
 }
-
-@media (max-width: 1100px) {
-  .ws-metrics {
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .ws-metric:nth-child(2) {
-    border-right: none;
-  }
-
-  .ws-metric:nth-child(1),
-  .ws-metric:nth-child(2) {
-    border-bottom: 1px solid var(--border);
-  }
-
-  .ws-columns {
-    grid-template-columns: minmax(0, 1fr);
-  }
+.ws-page a:hover {
+  text-decoration: underline;
+}
+.ws-metrics {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  margin-top: var(--space-8);
+  gap: var(--space-3);
+}
+.ws-metric {
+  padding: var(--space-3) 0;
+  border: none;
+  background: transparent;
+  text-align: left;
+  color: var(--text);
+  font: inherit;
+}
+.ws-metric:enabled {
+  cursor: pointer;
+}
+.ws-metric-value {
+  font-size: var(--text-18);
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.ws-metric-label, .ws-time, .ws-empty-note, .ws-undone,
+.ws-page :deep(.is-undone .cell), .ws-update-meta {
+  font-size: var(--text-13);
+  color: var(--text-2);
+}
+.ws-block {
+  margin-top: var(--space-9);
+}
+.ws-block-head {
+  justify-content: space-between;
+}
+.ws-block-title {
+  font-size: var(--text-16);
+  font-weight: 600;
+}
+.ws-attention-pill.is-err {
+  color: var(--err);
+}
+.ws-page .ws-update-row {
+  display: block;
+  padding: var(--space-5) 0;
+  border-bottom: 1px solid var(--border);
+  color: var(--text);
+  overflow-wrap: anywhere;
+}
+.ws-update-meta {
+  margin: var(--space-1) 0 0;
+}
+.ws-update-row.is-unread .ws-update-title {
+  font-weight: 600;
+  color: var(--brand);
+}
+@media (max-width: 720px) {
+  .ws-metrics { grid-template-columns: repeat(2, 1fr); }
 }
 </style>

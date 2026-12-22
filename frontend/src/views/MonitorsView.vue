@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
+import { ElMessageBox } from 'element-plus/es/components/message-box/index.mjs'
 import {
   Delete,
   Edit,
@@ -23,7 +24,16 @@ import type {
 } from '../api/types'
 import AllowlistDialog from '../components/AllowlistDialog.vue'
 import MonitorFormDialog from '../components/MonitorFormDialog.vue'
-import { isWebUrl } from '../utils/format'
+import MonitorUpdatesPanel from '../components/MonitorUpdatesPanel.vue'
+import { monitorCount } from '../composables/sidebar'
+import { useInsightsStatus } from '../composables/insights'
+import {
+  computeDiffLines,
+  formatShortUrl,
+  formatUnixExact,
+  formatUnixRelative,
+  isWebUrl,
+} from '../utils/format'
 import { reportError } from '../utils/ui'
 
 const MODE_LABELS: Record<MonitorMode, string> = {
@@ -46,11 +56,10 @@ const EVENT_KIND_LABELS: Record<string, string> = {
   status_changed: '状态变化',
 }
 
-const insightsEnabled = ref<boolean | null>(null)
+const { insightsEnabled, ensureInsightsStatus } = useInsightsStatus()
 const loading = ref(false)
 const scheduler = ref<SchedulerStatusView | null>(null)
 const tasks = ref<MonitorTaskView[]>([])
-const selectedTaskId = ref<number | null>(null)
 const detailTab = ref<'events' | 'runs'>('events')
 const detailLoading = ref(false)
 const taskEvents = ref<MonitorEventView[]>([])
@@ -63,14 +72,24 @@ const modeFilter = ref<string>('all')
 const statusFilter = ref<'all' | 'active' | 'paused' | 'failing'>('all')
 const sortBy = ref<'events' | 'next_run' | 'last_run' | 'name' | 'failures'>('events')
 
-// Dialogs
+// Dialogs & active panel
 const route = useRoute()
 const router = useRouter()
+const activePanel = computed(() => route.query.tab === 'updates' ? 'updates' : 'tasks')
+const selectedTaskId = computed(() => {
+  if (activePanel.value !== 'tasks' || typeof route.query.taskId !== 'string') return null
+  const id = Number(route.query.taskId)
+  return Number.isSafeInteger(id) && id > 0 ? id : null
+})
 const formOpen = ref(false)
 const editingTask = ref<MonitorTaskView | null>(null)
 const prefillTask = ref<{ url?: string; name?: string } | null>(null)
 const allowlistOpen = ref(false)
 const grantUrl = ref('')
+
+function onSelectTaskFromUpdate(taskId: number | null): void {
+  void router.push({ path: '/monitors', query: taskId ? { taskId } : {} })
+}
 
 function openAllowlist(url = ''): void {
   grantUrl.value = url
@@ -147,20 +166,20 @@ const selectedTask = computed(
 
 const summaryStats = computed(() => {
   const total = tasks.value.length
-  const active = tasks.value.filter((t) => !t.paused).length
+  const active = tasks.value.filter((t) => !t.paused && !t.failures).length
+  const paused = tasks.value.filter((t) => t.paused).length
   const failing = tasks.value.filter((t) => t.failures > 0).length
   const events = tasks.value.reduce((acc, t) => acc + t.event_count, 0)
-  return { total, active, failing, events }
+  return { total, active, paused, failing, events }
 })
 
 async function loadAll(silent = false): Promise<void> {
   const seq = ++listSeq
   if (!silent) loading.value = true
   try {
-    const st = await api.insights.status()
+    const enabled = await ensureInsightsStatus()
     if (seq !== listSeq) return
-    insightsEnabled.value = st.enabled
-    if (!st.enabled) {
+    if (!enabled) {
       tasks.value = []
       scheduler.value = null
       return
@@ -171,23 +190,19 @@ async function loadAll(silent = false): Promise<void> {
     ])
     if (seq !== listSeq) return
     tasks.value = monList
+    monitorCount.value = tasks.value.length
     scheduler.value = sched
 
-    if (selectedTaskId.value !== null && !monList.some((t) => t.id === selectedTaskId.value)) {
-      selectedTaskId.value = monList[0]?.id ?? null
-    } else if (selectedTaskId.value === null && monList.length > 0) {
-      selectedTaskId.value = monList[0].id
-    }
-    if (selectedTaskId.value !== null) {
-      await loadDetail(selectedTaskId.value, silent)
-    } else {
-      taskEvents.value = []
-      taskRuns.value = []
+    if (selectedTaskId.value !== null && !selectedTask.value) {
+      ElMessage.warning('监控任务已不存在')
+      void router.replace('/monitors')
+    } else if (selectedTask.value) {
+      await loadDetail(selectedTask.value.id, silent)
     }
   } catch (err) {
     if (seq === listSeq && !silent) reportError(err)
   } finally {
-    if (seq === listSeq && !silent) loading.value = false
+    if (seq === listSeq) loading.value = false
   }
 }
 
@@ -205,14 +220,22 @@ async function loadDetail(taskId: number, silent = false): Promise<void> {
   } catch (err) {
     if (seq === detailSeq && !silent) reportError(err)
   } finally {
-    if (seq === detailSeq && !silent) detailLoading.value = false
+    if (seq === detailSeq) detailLoading.value = false
   }
 }
 
+watch(selectedTaskId, (id) => {
+  detailSeq++
+  detailTab.value = 'events'
+  detailLoading.value = false
+  taskEvents.value = []
+  taskRuns.value = []
+  if (id !== null && selectedTask.value) void loadDetail(id)
+  else if (id !== null && !loading.value) void loadAll()
+})
+
 function selectTask(task: MonitorTaskView): void {
-  if (selectedTaskId.value === task.id) return
-  selectedTaskId.value = task.id
-  loadDetail(task.id)
+  void router.push({ path: '/monitors', query: { taskId: task.id } })
 }
 
 function openCreate(): void {
@@ -238,8 +261,13 @@ function openEdit(task: MonitorTaskView): void {
 }
 
 async function onSaved(task: MonitorTaskView): Promise<void> {
-  selectedTaskId.value = task.id
-  await loadAll()
+  if (selectedTaskId.value !== task.id) {
+    tasks.value = [task, ...tasks.value.filter((t) => t.id !== task.id)]
+    monitorCount.value = tasks.value.length
+    selectTask(task)
+  } else {
+    await loadAll()
+  }
 }
 
 async function runNow(task: MonitorTaskView): Promise<void> {
@@ -258,7 +286,6 @@ async function runNow(task: MonitorTaskView): Promise<void> {
     } else {
       ElMessage.success('检查完成，暂无新变化')
     }
-    selectedTaskId.value = task.id
     await loadAll(true)
   } catch (err) {
     reportError(err)
@@ -292,6 +319,7 @@ async function removeTask(task: MonitorTaskView): Promise<void> {
       { type: 'warning', confirmButtonText: '删除', cancelButtonText: '取消' },
     )
     await api.insights.deleteMonitor(task.id)
+    if (selectedTaskId.value === task.id) await router.replace('/monitors')
     ElMessage.success('监控任务已删除')
     await loadAll()
   } catch (err) {
@@ -304,7 +332,7 @@ onMounted(() => {
     if (insightsEnabled.value) consumePrefillQuery()
   })
   pollTimer = window.setInterval(() => {
-    if (insightsEnabled.value && !formOpen.value && !allowlistOpen.value) {
+    if (insightsEnabled.value && !formOpen.value && !allowlistOpen.value && !loading.value && !detailLoading.value) {
       loadAll(true)
     }
   }, 15_000)
@@ -320,163 +348,180 @@ onBeforeUnmount(() => {
     <!-- v3 disabled notice -->
     <div v-if="insightsEnabled === false" class="mc-disabled">
       <div class="mc-disabled-card">
-        <h2>网站监控需要启用 v4 智能模式</h2>
+        <h2>网站监控未开启</h2>
         <p>
-          当前服务运行在默认收藏管理模式（v3 独立库）。为确保现有书签库不受影响，网站监控与后台调度运行在隔离的
-          v4 数据目录中。
+          当前运行在轻量书签管理模式，默认不联网。如需定时监测网页更新并接收变化提醒，请在智能模式下启动应用（桌面客户端默认已启用）。
         </p>
-        <pre class="mc-code">$env:BOOKMARKFLOW_INSIGHTS_ENABLED = "true"
+        <details class="mc-disabled-details">
+          <summary>开发者启动方式</summary>
+          <pre class="mc-code">$env:BOOKMARKFLOW_INSIGHTS_ENABLED = "true"
 $env:BOOKMARKFLOW_DATA_DIR = ".\data-v4"
 powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
+        </details>
+        <div style="margin-top: var(--space-4)">
+          <el-button @click="router.push('/resources?view=all')">返回全部书签</el-button>
+        </div>
       </div>
     </div>
 
     <!-- Main Monitor Center workbench -->
     <template v-else-if="insightsEnabled === true">
-      <header class="mc-bar">
+      <header v-if="!selectedTask" class="mc-bar">
         <div class="mc-bar-left">
-          <h1 class="mc-title">网站监控</h1>
+          <h1 class="mc-title">{{ activePanel === 'updates' ? '更新消息' : '网站监控' }}</h1>
           <span
-            v-if="scheduler"
+            v-if="scheduler && activePanel === 'tasks'"
             class="bf-pill"
             :class="scheduler.running ? 'bf-pill--ok' : 'bf-pill--warn'"
             :title="`轮询间隔 ${scheduler.poll_interval_seconds}s · 累计巡检 ${scheduler.tick_count} 次`"
           >
             {{ scheduler.running ? '后台调度运行中' : '调度器未运行' }}
           </span>
-          <span class="mc-metrics">
-            共 {{ summaryStats.total }} 项 · 启用 {{ summaryStats.active }} · 变化
-            {{ summaryStats.events }}
-            <template v-if="summaryStats.failing > 0">
-              · <strong class="mc-err-num">异常 {{ summaryStats.failing }}</strong>
-            </template>
+          <span v-if="activePanel === 'tasks'" class="mc-metrics">
+            累计 {{ summaryStats.events }} 次变化
           </span>
         </div>
 
-        <div class="mc-bar-actions">
-          <el-button size="small" :icon="Key" @click="openAllowlist()">授权网站</el-button>
-          <el-button size="small" :icon="Refresh" :loading="loading" @click="loadAll()">
+        <div v-if="activePanel === 'tasks'" class="mc-bar-actions">
+          <el-button :icon="Key" @click="openAllowlist()">授权网站</el-button>
+          <el-button :icon="Refresh" :loading="loading" @click="loadAll()">
             刷新
           </el-button>
-          <el-button size="small" type="primary" :icon="Plus" @click="openCreate">
+          <el-button type="primary" :icon="Plus" @click="openCreate">
             新建监控
           </el-button>
         </div>
       </header>
 
-      <div class="mc-filters">
-        <el-input
-          v-model="searchQuery"
-          size="small"
-          clearable
-          placeholder="搜索网站名称、网址或关键词…"
-          :prefix-icon="Search"
-          class="mc-search"
-        />
-        <el-select v-model="modeFilter" size="small" class="mc-select">
-          <el-option label="全部模式" value="all" />
-          <el-option v-for="(label, key) in MODE_LABELS" :key="key" :label="label" :value="key" />
-        </el-select>
-        <el-select v-model="statusFilter" size="small" class="mc-select">
-          <el-option label="全部状态" value="all" />
-          <el-option label="运行中" value="active" />
-          <el-option label="已暂停" value="paused" />
-          <el-option label="失败重试中" value="failing" />
-        </el-select>
-        <el-select v-model="sortBy" size="small" class="mc-select">
-          <el-option label="按变化数排序" value="events" />
-          <el-option label="按下次检查" value="next_run" />
-          <el-option label="按上次检查" value="last_run" />
-          <el-option label="按失败次数" value="failures" />
-          <el-option label="按名称" value="name" />
-        </el-select>
-      </div>
+      <MonitorUpdatesPanel
+        v-if="activePanel === 'updates'"
+        @select-task="onSelectTaskFromUpdate"
+      />
 
-      <div class="mc-body">
-        <!-- Left: task list -->
-        <section class="mc-list" v-loading="loading">
-          <div v-if="filteredTasks.length === 0 && !loading" class="mc-empty">
-            <p class="mc-empty-title">暂无符合条件的监控任务</p>
-            <p class="mc-empty-sub">点击右上角「新建监控」添加目标网站，或从已有收藏夹创建。</p>
-          </div>
+      <template v-else>
+        <div v-if="!selectedTask" class="mc-filters">
+          <el-input
+            v-model="searchQuery"
+            size="large"
+            clearable
+            placeholder="搜索网站名称、网址或关键词…"
+            :prefix-icon="Search"
+            class="mc-search"
+          />
+          <el-select v-model="modeFilter" class="mc-select">
+            <el-option label="全部模式" value="all" />
+            <el-option v-for="(label, key) in MODE_LABELS" :key="key" :label="label" :value="key" />
+          </el-select>
+          <el-select v-model="sortBy" class="mc-select">
+            <el-option label="按变化数排序" value="events" />
+            <el-option label="按下次检查" value="next_run" />
+            <el-option label="按上次检查" value="last_run" />
+            <el-option label="按失败次数" value="failures" />
+            <el-option label="按名称" value="name" />
+          </el-select>
+        </div>
 
-          <div
-            v-for="task in filteredTasks"
-            :key="task.id"
-            class="mc-row"
-            :class="{ 'is-selected': task.id === selectedTaskId }"
-            @click="selectTask(task)"
+        <div v-if="!selectedTask" class="mc-tabs" aria-label="按状态筛选">
+          <button
+            v-for="(label, status) in { all: '全部', active: '运行中', paused: '已暂停', failing: '异常' }"
+            :key="status"
+            type="button"
+            class="mc-tab"
+            :class="{ 'is-active': statusFilter === status }"
+            :aria-pressed="statusFilter === status"
+            @click="statusFilter = status"
           >
-            <div class="mc-row-main">
-              <div class="mc-row-top">
-                <span class="mc-row-name">{{ displayName(task) }}</span>
-                <span class="bf-pill" :class="taskStatusInfo(task).cls">
-                  {{ taskStatusInfo(task).label }}
-                </span>
-                <span class="bf-pill bf-pill--muted">{{ modeLabel(task.mode) }}</span>
-                <span v-if="task.event_count > 0" class="bf-pill bf-pill--brand">
-                  {{ task.event_count }} 变化
-                </span>
-              </div>
-
-              <div class="mc-row-url">{{ task.url }}</div>
-
-              <div class="mc-row-meta">
-                <span>{{ formatInterval(task.interval_seconds) }}</span>
-                <span>上次：{{ formatUnix(task.last_run) }}</span>
-                <span>下次：{{ task.paused ? '已暂停' : formatUnix(task.next_run) }}</span>
-                <span v-if="task.http_status">HTTP {{ task.http_status }}</span>
-              </div>
-
-              <div v-if="task.last_error" class="mc-row-err">
-                最近错误：{{ task.last_error }}
-              </div>
+            {{ label }} {{ summaryStats[status === 'all' ? 'total' : status] }}
+          </button>
+        </div>
+        <div class="mc-body">
+          <section v-if="!selectedTask" class="mc-list" v-loading="loading">
+            <div v-if="filteredTasks.length === 0 && !loading" class="mc-empty">
+              <p class="mc-empty-title">暂无符合条件的监控任务</p>
+              <p class="mc-empty-sub">{{ tasks.length ? '试试其他关键词，或切换到全部模式与状态。' : '点击「新建监控」添加目标网站，或从书签详情创建。' }}</p>
             </div>
 
-            <div class="mc-row-actions" @click.stop>
-              <el-button
-                size="small"
-                :loading="runningIds.has(task.id)"
-                :disabled="task.paused"
-                @click="runNow(task)"
-              >
-                检查
-              </el-button>
-              <el-button
-                size="small"
-                circle
-                :icon="task.paused ? VideoPlay : VideoPause"
-                :title="task.paused ? '恢复' : '暂停'"
-                @click="togglePause(task)"
+            <div
+              v-for="task in filteredTasks"
+              :key="task.id"
+              class="mc-row"
+              @click="selectTask(task)"
+            >
+              <span
+                class="mc-status-dot"
+                :class="task.paused ? 'is-muted' : task.failures > 0 ? 'is-err' : task.last_run === null ? 'is-warn' : 'is-ok'"
+                :title="taskStatusInfo(task).label"
               />
-              <el-button
-                size="small"
-                circle
-                :icon="Edit"
-                title="编辑"
-                @click="openEdit(task)"
-              />
-              <el-button
-                size="small"
-                circle
-                type="danger"
-                plain
-                :icon="Delete"
-                title="删除"
-                @click="removeTask(task)"
-              />
+              <div class="mc-row-main">
+                <div class="mc-row-top">
+                  <button type="button" class="mc-row-name">{{ displayName(task) }}</button>
+                  <span class="bf-pill" :class="taskStatusInfo(task).cls">{{ taskStatusInfo(task).label }}</span>
+                  <span v-if="task.event_count > 0" class="bf-pill bf-pill--brand">
+                    {{ task.event_count }} 变化
+                  </span>
+                </div>
+
+                <div class="mc-row-url" :title="task.url">{{ formatShortUrl(task.url) }}</div>
+
+                <div class="mc-row-meta">
+                  <span>{{ modeLabel(task.mode) }}</span>
+                  <span>{{ formatInterval(task.interval_seconds) }}</span>
+                  <span :title="`上次检查：${formatUnixExact(task.last_run)}`">
+                    {{ task.last_run ? `检查于 ${formatUnixRelative(task.last_run)}` : '待首次检查' }}
+                  </span>
+                </div>
+
+                <div v-if="task.last_error" class="mc-row-err">
+                  最近错误：{{ task.last_error }}
+                </div>
+              </div>
+
+              <div class="mc-row-actions" @click.stop>
+                <el-button
+                  :loading="runningIds.has(task.id)"
+                  :disabled="task.paused"
+                  @click="runNow(task)"
+                >
+                  检查
+                </el-button>
+                <el-button
+                  circle
+                  :aria-label="task.paused ? '恢复' : '暂停'"
+                  :icon="task.paused ? VideoPlay : VideoPause"
+                  :title="task.paused ? '恢复' : '暂停'"
+                  @click="togglePause(task)"
+                />
+                <el-button
+                  circle
+                  :icon="Edit"
+                  aria-label="编辑"
+                  title="编辑"
+                  @click="openEdit(task)"
+                />
+                <el-button
+                  circle
+                  type="danger"
+                  plain
+                  :icon="Delete"
+                  aria-label="删除"
+                  title="删除"
+                  @click="removeTask(task)"
+                />
+              </div>
             </div>
-          </div>
-        </section>
+          </section>
 
-        <!-- Right: detail inspector -->
-        <aside class="mc-detail">
-          <div v-if="!selectedTask" class="mc-empty">
-            <p class="mc-empty-title">选择一个监控任务查看详情</p>
-            <p class="mc-empty-sub">这里将展示变化前后对比、运行日志与失败退避状态。</p>
-          </div>
-
-          <template v-else>
+          <section v-else class="mc-detail">
+            <header class="mc-bar">
+              <el-button text @click="router.push('/monitors')">‹ 返回网站监控</el-button>
+              <div class="mc-bar-actions">
+                <el-button type="primary" :loading="runningIds.has(selectedTask.id)" :disabled="selectedTask.paused" @click="runNow(selectedTask)">立即检查</el-button>
+                <el-button @click="openEdit(selectedTask)">编辑</el-button>
+                <el-button @click="togglePause(selectedTask)">{{ selectedTask.paused ? '恢复' : '暂停' }}</el-button>
+                <el-button @click="loadAll()" :loading="loading">刷新</el-button>
+                <el-button type="danger" plain @click="removeTask(selectedTask)">删除</el-button>
+              </div>
+            </header>
             <div class="mc-detail-head">
               <div class="mc-detail-title-row">
                 <h2 class="mc-detail-title">{{ displayName(selectedTask) }}</h2>
@@ -493,6 +538,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
               </div>
               <div class="mc-detail-url">{{ selectedTask.url }}</div>
               <div class="mc-detail-tags">
+                <span class="bf-pill" :class="taskStatusInfo(selectedTask).cls">{{ taskStatusInfo(selectedTask).label }}</span>
+                <span class="bf-pill bf-pill--muted">上次检查 {{ formatUnix(selectedTask.last_run) }}</span>
+                <span v-if="!selectedTask.paused" class="bf-pill bf-pill--muted">下次检查 {{ formatUnix(selectedTask.next_run) }}</span>
                 <span class="bf-pill bf-pill--muted">{{ modeLabel(selectedTask.mode) }}</span>
                 <span class="bf-pill bf-pill--muted">
                   {{ formatInterval(selectedTask.interval_seconds) }}
@@ -545,7 +593,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
                 <article v-for="ev in taskEvents" :key="ev.id" class="mc-event">
                   <div class="mc-event-head">
                     <span class="bf-pill bf-pill--brand">{{ eventKindLabel(ev.kind) }}</span>
-                    <span class="mc-event-time">{{ formatUnix(ev.created_at) }}</span>
+                    <span class="mc-event-time" :title="formatUnixExact(ev.created_at)">
+                      {{ formatUnixRelative(ev.created_at) }}
+                    </span>
                   </div>
                   <div class="mc-event-title">
                     <a
@@ -560,14 +610,15 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
                   </div>
                   <div v-if="ev.summary" class="mc-event-summary">{{ ev.summary }}</div>
 
-                  <div v-if="ev.before_text || ev.after_text" class="mc-diff">
-                    <div v-if="ev.before_text" class="mc-diff-box mc-diff-before">
-                      <div class="mc-diff-label">变化前</div>
-                      <pre class="mc-diff-pre">{{ ev.before_text }}</pre>
-                    </div>
-                    <div v-if="ev.after_text" class="mc-diff-box mc-diff-after">
-                      <div class="mc-diff-label">变化后</div>
-                      <pre class="mc-diff-pre">{{ ev.after_text }}</pre>
+                  <div v-if="ev.before_text || ev.after_text" class="mc-diff-unified">
+                    <div
+                      v-for="(line, idx) in computeDiffLines(ev.before_text, ev.after_text)"
+                      :key="idx"
+                      class="mc-diff-line"
+                      :class="`is-${line.kind}`"
+                    >
+                      <span class="mc-diff-sign">{{ line.kind === 'add' ? '+' : line.kind === 'del' ? '−' : ' ' }}</span>
+                      <span class="mc-diff-text">{{ line.text || ' ' }}</span>
                     </div>
                   </div>
                 </article>
@@ -601,9 +652,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
                 </div>
               </template>
             </div>
-          </template>
-        </aside>
-      </div>
+          </section>
+        </div>
+      </template>
     </template>
 
     <MonitorFormDialog
@@ -621,8 +672,10 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 .mc {
   display: flex;
   flex-direction: column;
-  height: 100%;
-  min-height: 0;
+  width: 100%;
+  min-height: 100%;
+  padding: var(--space-7) clamp(16px, 3vw, 48px);
+  overflow-wrap: anywhere;
   background: var(--bg);
 }
 
@@ -671,9 +724,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-4) var(--space-6);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
+  padding-bottom: var(--space-7);
 }
 
 .mc-bar-left {
@@ -685,8 +736,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 
 .mc-title {
   margin: 0;
-  font-family: var(--font-serif);
-  font-size: var(--text-18);
+  font-size: var(--text-26);
   font-weight: 600;
   color: var(--text);
 }
@@ -694,11 +744,6 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 .mc-metrics {
   color: var(--text-3);
   font-size: var(--text-12);
-}
-
-.mc-err-num {
-  color: var(--err);
-  font-weight: 600;
 }
 
 .mc-bar-actions {
@@ -713,31 +758,16 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   flex-wrap: wrap;
   align-items: center;
   gap: var(--space-3);
-  padding: var(--space-3) var(--space-6);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg-subtle);
+  margin-bottom: var(--space-5);
 }
 
 .mc-search {
-  width: 260px;
+  flex: 1 1 240px;
+  min-width: 0;
 }
 
 .mc-select {
-  width: 140px;
-}
-
-.mc-body {
-  display: flex;
-  flex: 1 1 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.mc-list {
-  flex: 1 1 56%;
-  min-width: 0;
-  overflow-y: auto;
-  border-right: 1px solid var(--border);
+  flex: 0 1 150px;
 }
 
 .mc-row {
@@ -745,7 +775,7 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   align-items: center;
   justify-content: space-between;
   gap: var(--space-4);
-  padding: var(--space-4) var(--space-6);
+  padding: var(--space-6) var(--space-3);
   border-bottom: 1px solid var(--border);
   cursor: pointer;
   transition: background var(--motion-fast) var(--ease);
@@ -753,10 +783,6 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 
 .mc-row:hover {
   background: var(--hover);
-}
-
-.mc-row.is-selected {
-  background: var(--selected);
 }
 
 .mc-row-main {
@@ -773,6 +799,12 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 }
 
 .mc-row-name {
+  font-family: inherit;
+  border: none;
+  background: none;
+  padding: 0;
+  cursor: pointer;
+  text-align: left;
   font-size: var(--text-14);
   font-weight: 600;
   color: var(--text);
@@ -809,18 +841,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   gap: var(--space-1);
 }
 
-.mc-detail {
-  display: flex;
-  flex: 0 0 44%;
-  flex-direction: column;
-  min-width: 340px;
-  min-height: 0;
-  background: var(--bg-elev);
-}
-
 .mc-detail-head {
   flex: none;
-  padding: var(--space-5) var(--space-6);
+  padding-block: var(--space-5);
   border-bottom: 1px solid var(--border);
 }
 
@@ -882,9 +905,9 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   display: flex;
   flex: none;
   gap: var(--space-2);
-  padding: var(--space-2) var(--space-6);
+  flex-wrap: wrap;
+  padding-bottom: var(--space-3);
   border-bottom: 1px solid var(--border);
-  background: var(--bg-subtle);
 }
 
 .mc-tab {
@@ -898,17 +921,13 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
 }
 
 .mc-tab.is-active {
-  background: var(--bg-elev);
-  color: var(--text);
+  background: var(--selected);
+  color: var(--brand);
   font-weight: 600;
-  box-shadow: 0 1px 2px rgba(0, 0, 0, 0.05);
 }
 
 .mc-detail-body {
-  flex: 1 1 0;
-  min-height: 0;
-  overflow-y: auto;
-  padding: var(--space-5) var(--space-6);
+  padding-block: var(--space-5);
 }
 
 .mc-event {
@@ -1056,20 +1075,130 @@ powershell -ExecutionPolicy Bypass -File scripts\dev.ps1</pre>
   color: var(--text-3);
 }
 
-@media (max-width: 1100px) {
-  .mc-body {
-    flex-direction: column;
-  }
+.mc-disabled-details {
+  margin-top: var(--space-4);
+  font-size: var(--text-12);
+  color: var(--text-2);
+}
 
-  .mc-list {
-    flex: 1 1 50%;
-    border-right: none;
-    border-bottom: 1px solid var(--border);
-  }
+.mc-disabled-details summary {
+  cursor: pointer;
+  color: var(--brand);
+  font-weight: 500;
+}
 
-  .mc-detail {
-    flex: 1 1 50%;
-    min-width: 0;
+.mc-status-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  margin-top: 7px;
+  border-radius: 50%;
+  background: var(--text-4);
+}
+
+.mc-status-dot.is-ok {
+  background: var(--ok);
+}
+
+.mc-status-dot.is-warn {
+  background: var(--warn);
+}
+
+.mc-status-dot.is-err {
+  background: var(--err);
+}
+
+.mc-status-dot.is-muted {
+  background: var(--text-4);
+}
+
+.mc-row .mc-row-actions {
+  opacity: 0;
+  transition: opacity var(--motion-fast) var(--ease);
+}
+
+.mc-row:hover .mc-row-actions,
+.mc-row.is-selected .mc-row-actions,
+.mc-row:focus-within .mc-row-actions {
+  opacity: 1;
+}
+
+.mc-diff-unified {
+  margin-top: var(--space-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+  max-height: 260px;
+  overflow-y: auto;
+  font-family: var(--font-mono);
+  font-size: var(--text-12);
+  line-height: 1.55;
+}
+
+.mc-diff-line {
+  display: flex;
+  gap: var(--space-2);
+  padding: 2px var(--space-3);
+  border-left: 3px solid transparent;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.mc-diff-line.is-add {
+  background: var(--diff-add);
+  border-left-color: var(--diff-add-line);
+}
+
+.mc-diff-line.is-del {
+  background: var(--diff-del);
+  border-left-color: var(--diff-del-line);
+}
+
+.mc-diff-sign {
+  flex: none;
+  width: 12px;
+  color: var(--text-3);
+  user-select: none;
+}
+
+.mc-diff-line.is-add .mc-diff-sign {
+  color: var(--diff-add-line);
+  font-weight: 600;
+}
+
+.mc-diff-line.is-del .mc-diff-sign {
+  color: var(--diff-del-line);
+  font-weight: 600;
+}
+
+.mc-diff-text {
+  min-width: 0;
+  color: var(--text);
+}
+
+.mc-bar, .mc-bar-left, .mc-bar-actions, .mc-detail-title-row, .mc-run-top {
+  flex-wrap: wrap;
+}
+.mc-bar-actions .el-button, .mc-row-actions .el-button {
+  margin-left: 0;
+}
+.mc-detail-tags .bf-pill {
+  white-space: normal;
+  max-width: 100%;
+}
+.mc-disabled-card {
+  min-width: 0;
+}
+@media (max-width: 720px) {
+  .mc-row {
+    flex-wrap: wrap;
+  }
+  .mc-row-actions {
+    width: 100%;
+    justify-content: flex-end;
+  }
+  .mc-select {
+    flex: 1 1 120px;
   }
 }
 </style>

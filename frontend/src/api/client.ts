@@ -30,11 +30,11 @@ async function waitForSidecar(): Promise<string> {
     const status = await getBackendStatus()
     if (status?.state === 'running') return status.api_base
     if (status?.state === 'stopped' || status?.state === 'crashed') {
-      throw new ApiError(0, 'desktop_unavailable', '桌面后端已停止，请在工作台重启后端服务')
+      throw new ApiError(0, 'desktop_unavailable', '桌面后端已停止，请前往「设置 → 桌面运行」重启后端服务')
     }
     await new Promise((resolve) => window.setTimeout(resolve, 250))
   } while (Date.now() < deadline)
-  throw new ApiError(0, 'desktop_timeout', '等待桌面后端启动超时，请检查工作台的后端状态后重试')
+  throw new ApiError(0, 'desktop_timeout', '等待桌面后端启动超时，请在「设置 → 桌面运行」检查后端状态后重试')
 }
 
 // Share a cold start across concurrent requests. Never reuse a completed probe after a restart.

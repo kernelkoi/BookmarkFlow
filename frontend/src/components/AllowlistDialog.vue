@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { AllowlistEntryView } from '../api/types'

@@ -358,12 +358,15 @@ def list_resources(
     in_workspace: bool | None = None,
     limit: int = 50,
     offset: int = 0,
+    *,
+    duplicates_only: bool = False,
 ) -> Page[ResourceRow]:
     """A page of resources, newest first.
 
     ``source_id`` keeps the resources that occur in that source (404
-    ``source_not_found`` for an unknown source) and ``in_workspace`` those that
-    are (not) in the workspace. With words in ``q`` the search ranks the result
+    ``source_not_found`` for an unknown source), ``in_workspace`` those that
+    are (not) in the workspace, and ``duplicates_only`` those occurring in two
+    or more distinct sources. With words in ``q`` the search ranks the result
     instead (see ``search_resources``).
     """
     limit, offset = clamp_page(limit, offset)
@@ -372,7 +375,9 @@ def list_resources(
 
     with db.read_snapshot() as conn:
         require_source(conn, source_id)
-        clauses, params = resource_filters(source_id, in_workspace)
+        clauses, params = resource_filters(
+            source_id, in_workspace, duplicates_only=duplicates_only
+        )
         if q.strip():
             return search_resource_page(conn, q, clauses, params, limit, offset)
         return resource_page(
@@ -490,9 +495,13 @@ def match_terms(terms: list[str]) -> tuple[list[str], list[str]]:
 
 
 def resource_filters(
-    source_id: int | None, in_workspace: bool | None
+    source_id: int | None,
+    in_workspace: bool | None,
+    *,
+    duplicates_only: bool = False,
 ) -> tuple[list[str], list[object]]:
-    """Clauses and parameters keeping the resources of one source and/or (not) in the workspace.
+    """Clauses and parameters keeping the resources of one source, (not) in the workspace,
+    and/or occurring across multiple distinct sources.
 
     The clauses are to be joined with AND after ``FROM resources r``.
     """
@@ -506,6 +515,11 @@ def resource_filters(
     if in_workspace is not None:
         clause = "EXISTS (SELECT 1 FROM ws_items w WHERE w.resource_id = r.id)"
         clauses.append(clause if in_workspace else f"NOT {clause}")
+    if duplicates_only:
+        clauses.append(
+            "r.id IN (SELECT i.resource_id FROM items i GROUP BY i.resource_id "
+            "HAVING MIN(i.source_id) <> MAX(i.source_id))"
+        )
     return clauses, params
 
 

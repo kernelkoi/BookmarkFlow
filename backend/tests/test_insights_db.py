@@ -76,6 +76,9 @@ def test_v4_creates_and_reopens_isolated_library(tmp_path: Path) -> None:
     assert db.schema_version == INSIGHTS_SCHEMA_VERSION
     with db.read_snapshot() as conn:
         assert conn.execute("PRAGMA user_version").fetchone()[0] == INSIGHTS_SCHEMA_VERSION
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_resource_source'"
+        ).fetchone() is not None
         tables = {
             row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")
         }
@@ -89,6 +92,17 @@ def test_v4_creates_and_reopens_isolated_library(tmp_path: Path) -> None:
         } <= tables
     # Reopening an intact v4 library must succeed idempotently.
     db.init_schema()
+
+
+def test_v4_reopen_repairs_missing_performance_index(tmp_path: Path) -> None:
+    db = _make_v4_db(tmp_path / "v4")
+    with db.transaction() as conn:
+        conn.execute("DROP INDEX items_resource_source")
+    db.init_schema()
+    with db.read_snapshot() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_resource_source'"
+        ).fetchone() is not None
 
 
 def test_bidirectional_cross_version_open_is_refused(tmp_path: Path) -> None:
@@ -313,6 +327,9 @@ def test_explicit_v3_to_v4_migration_preserves_data_and_supports_rollback(tmp_pa
         assert conn.execute("PRAGMA user_version").fetchone()[0] == INSIGHTS_SCHEMA_VERSION
         title = conn.execute("SELECT title FROM resources WHERE id = ?", (res_id,)).fetchone()[0]
         assert title == "Keep Me"
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_resource_source'"
+        ).fetchone() is not None
 
     # Re-running migration on v4 fails with already_migrated.
     with pytest.raises(ApiError) as exc_dup:
@@ -327,3 +344,6 @@ def test_explicit_v3_to_v4_migration_preserves_data_and_supports_rollback(tmp_pa
         assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         title = conn.execute("SELECT title FROM resources WHERE id = ?", (res_id,)).fetchone()[0]
         assert title == "Keep Me"
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_resource_source'"
+        ).fetchone() is not None

@@ -1,20 +1,23 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
-import { Moon, RefreshLeft, Search, Sunny } from '@element-plus/icons-vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { useRoute } from 'vue-router'
+import { Bell, Clock, Collection, Fold, Expand, Monitor, RefreshLeft, Search, Setting, Upload } from '@element-plus/icons-vue'
 import zhCn from 'element-plus/es/locale/lang/zh-cn'
-import { api } from './api'
 import brandMark from './assets/brand-mark.png'
+import CommandPalette from './components/CommandPalette.vue'
+import SettingsDialog from './components/SettingsDialog.vue'
 import { useHistory } from './composables/history'
+import { useInsightsStatus } from './composables/insights'
 import { useUnreadNotifications } from './composables/notifications'
-import { useTheme } from './composables/theme'
+import { api } from './api'
+import { activeResource, collapsed, compact, mobileOpen, monitorCount, resourceCount } from './composables/sidebar'
 import { reportError } from './utils/ui'
 
 const route = useRoute()
-const router = useRouter()
+
 const { canUndo, topEntry, undoing, undo, refresh } = useHistory()
 const { unreadCount, refreshUnread } = useUnreadNotifications()
-const { dark, toggle } = useTheme()
+
 
 type AppWindow = {
   minimize: () => Promise<void>
@@ -62,54 +65,50 @@ function closeWindow(): void {
   appWindow?.close().catch(() => {})
 }
 
-const insightsEnabled = ref(false)
+const { insightsEnabled, ensureInsightsStatus } = useInsightsStatus()
+const paletteOpen = ref(false)
+const settingsOpen = ref(false)
 let unreadTimer: number | null = null
 
-const nav = [
-  { path: '/workspace', label: '工作台' },
-  { path: '/resources', label: '资源管理' },
-  { path: '/monitors', label: '网站监控' },
-  { path: '/notifications', label: '消息中心' },
-  { path: '/search', label: '智能检索' },
-]
+const nav = computed(() => [
+  { path: '/resources?view=all', label: '全部书签', icon: Collection, count: resourceCount.value,
+    active: route.path === '/resources' && activeResource.value === 'all' },
+  { path: '/import', label: '导入书签', icon: Upload, active: route.path === '/import' },
+  ...(insightsEnabled.value ? [
+    { path: '/monitors', label: '网站监控', icon: Monitor, count: monitorCount.value,
+      active: route.path === '/monitors' && route.query.tab !== 'updates' },
+    { path: '/monitors?tab=updates', label: '更新消息', icon: Bell, count: unreadCount.value || undefined,
+      active: route.path === '/monitors' && route.query.tab === 'updates' },
+  ] : []),
+])
 
-const isFullBleed = computed(
-  () =>
-    route.path === '/resources' ||
-    route.path === '/monitors' ||
-    route.path === '/notifications',
-)
+function toggleRail() {
+  if (matchMedia('(max-width: 719px)').matches) mobileOpen.value = !mobileOpen.value
+  else collapsed.value = !collapsed.value
+}
 
-const hasInlineFilter = computed(
-  () => route.path === '/resources' || route.path === '/monitors',
-)
+watch(() => route.fullPath, () => { mobileOpen.value = false })
 
 watch(
   () => route.path,
   () => {
-    void refreshUnread(insightsEnabled.value)
+    void refreshUnread(insightsEnabled.value === true)
   },
 )
 
-async function focusSearch(): Promise<void> {
-  let input = document.querySelector<HTMLInputElement>(
-    '.search-bar input, .res-filter input, .mc-search input',
-  )
-  if (!input) {
-    await router.push('/search')
-    await nextTick()
-    input = document.querySelector<HTMLInputElement>('.search-bar input')
-  }
-  input?.focus()
+function openPalette(): void {
+  paletteOpen.value = true
 }
 
-/** ⌘/Ctrl+K: focus the current search box, or go to the search page first. */
-async function onGlobalKey(event: KeyboardEvent): Promise<void> {
+/** ⌘/Ctrl+K: toggle global command & search palette. */
+function onGlobalKey(event: KeyboardEvent): void {
+  if (event.key === 'Escape' && mobileOpen.value) { mobileOpen.value = false; return }
   if (!(event.metaKey || event.ctrlKey) || event.altKey || event.shiftKey) return
   if (event.key.toLowerCase() !== 'k') return
   event.preventDefault()
-  if (event.isComposing || (event.target as HTMLElement | null)?.closest('.el-overlay')) return
-  await focusSearch()
+  if (event.isComposing) return
+  if (!paletteOpen.value && (event.target as HTMLElement | null)?.closest('.el-overlay')) return
+  paletteOpen.value = !paletteOpen.value
 }
 
 onMounted(() => {
@@ -124,20 +123,19 @@ onMounted(() => {
       .catch(() => {})
   }
   refresh().catch(reportError)
-  api.insights
-    .status()
-    .then((s) => {
-      insightsEnabled.value = s.enabled
-      if (s.enabled) {
-        void refreshUnread(true)
-        unreadTimer = window.setInterval(() => {
-          void refreshUnread(insightsEnabled.value)
-        }, 30000)
+  void ensureInsightsStatus().then((enabled) => {
+    if (enabled) {
+      if (route.path !== '/monitors') {
+        void api.insights.listMonitors().then(tasks => {
+          if (monitorCount.value === undefined) monitorCount.value = tasks.length
+        }).catch(() => { /* A failed count must not block navigation. */ })
       }
-    })
-    .catch(() => {
-      insightsEnabled.value = false
-    })
+      void refreshUnread(true)
+      unreadTimer = window.setInterval(() => {
+        void refreshUnread(insightsEnabled.value === true)
+      }, 30000)
+    }
+  })
 })
 
 onBeforeUnmount(() => {
@@ -150,47 +148,46 @@ onBeforeUnmount(() => {
 
 <template>
   <el-config-provider :locale="zhCn">
-    <div class="app">
-      <header class="app-header" data-tauri-drag-region="deep">
-        <div class="app-brand-wrap">
-          <router-link to="/workspace" class="app-brand">
-            <img class="app-mark" :src="brandMark" alt="" aria-hidden="true" />
-            <span class="app-title">BookmarkFlow</span>
-          </router-link>
+    <div class="app" :class="{ 'is-collapsed': collapsed, 'is-compact': compact, 'mobile-open': mobileOpen }">
+      <button v-if="mobileOpen" class="scrim" aria-label="关闭导航" @click="mobileOpen = false" />
+      <aside class="rail" aria-label="工具栏">
+        <div class="brand" data-tauri-drag-region="deep">
+          <img :src="brandMark" alt="" width="26" height="26" />
+          <span>BookmarkFlow</span>
+          <button type="button" class="icon fold" aria-label="折叠侧边栏" @click="toggleRail">
+            <el-icon><Fold /></el-icon>
+          </button>
         </div>
-
-        <nav class="app-nav" aria-label="主导航">
-          <router-link
-            v-for="item in nav"
-            :key="item.path"
-            :to="item.path"
-            class="app-nav-item"
-            :class="{ 'is-active': route.path === item.path }"
-          >
-            {{ item.label }}
-            <span
-              v-if="item.path === '/notifications' && unreadCount > 0"
-              class="app-nav-badge"
-            >
-              {{ unreadCount > 99 ? '99+' : unreadCount }}
-            </span>
+        <nav aria-label="主导航">
+          <router-link v-for="item in nav" :key="item.path" :to="item.path"
+            class="tool" :class="{ current: item.active }" :title="item.label"
+            :aria-label="item.label" :aria-current="item.active ? 'page' : undefined"
+            @click="mobileOpen = false">
+            <el-icon><component :is="item.icon" /></el-icon>
+            <span>{{ item.label }}</span>
+            <small v-if="item.count !== undefined" :class="{ badge: item.icon === Bell }">{{ item.count }}</small>
           </router-link>
         </nav>
-
-        <div class="app-actions">
-          <button
-            type="button"
-            class="app-cmd"
-            title="快速聚焦搜索框（Ctrl+K）"
-            @click="focusSearch"
-          >
-            <el-icon class="app-cmd-icon"><Search /></el-icon>
-            <span class="app-cmd-text">{{ hasInlineFilter ? '筛选当前列表…' : insightsEnabled ? '搜索书签或正文…' : '搜索书签…' }}</span>
-            <kbd class="app-kbd">Ctrl K</kbd>
+        <div id="directory-rail" />
+        <footer>
+          <router-link to="/history" class="tool" :class="{ current: route.path === '/history' }"
+            aria-label="操作记录" title="操作记录" @click="mobileOpen = false">
+            <el-icon><Clock /></el-icon><span>操作记录</span>
+          </router-link>
+          <button class="tool" title="设置" aria-label="应用设置" @click="mobileOpen = false; settingsOpen = true">
+            <el-icon><Setting /></el-icon><span>设置</span>
           </button>
-
+        </footer>
+      </aside>
+      <div class="scene">
+        <header class="app-header" data-tauri-drag-region="deep">
+          <button class="icon expand" aria-label="展开侧边栏" @click="toggleRail"><el-icon><Expand /></el-icon></button>
+          <div class="drag-space" data-tauri-drag-region></div>
+          <button class="quick" aria-label="快速搜索或跳转" title="快速搜索或跳转（Ctrl+K）" @click="openPalette">
+            <el-icon><Search /></el-icon> <span>快速搜索</span> <kbd>Ctrl K</kbd>
+          </button>
           <el-tooltip
-            :disabled="!canUndo"
+            v-if="canUndo"
             :content="`撤销：${topEntry?.label ?? ''}`"
             :enterable="false"
             :popper-style="{ pointerEvents: 'none' }"
@@ -199,30 +196,12 @@ onBeforeUnmount(() => {
             <el-button
               size="small"
               :icon="RefreshLeft"
-              :disabled="!canUndo"
               :loading="undoing"
               @click="undo"
             >
               撤销
             </el-button>
           </el-tooltip>
-
-          <el-tooltip
-            :content="dark ? '切换到浅色' : '切换到深色'"
-            :enterable="false"
-            :popper-style="{ pointerEvents: 'none' }"
-            placement="bottom"
-          >
-            <el-button
-              size="small"
-              class="app-theme"
-              circle
-              :icon="dark ? Sunny : Moon"
-              :aria-label="dark ? '切换到浅色' : '切换到深色'"
-              @click="toggle"
-            />
-          </el-tooltip>
-        </div>
 
         <div v-if="isDesktop" class="app-win-controls">
           <button
@@ -275,177 +254,69 @@ onBeforeUnmount(() => {
             </svg>
           </button>
         </div>
-      </header>
+        </header>
+        <main class="app-main"><router-view /></main>
+      </div>
 
-      <main class="app-main" :class="{ 'is-fullbleed': isFullBleed }">
-        <router-view />
-      </main>
+      <CommandPalette
+        v-model="paletteOpen"
+        :insights-enabled="insightsEnabled === true"
+        @open-settings="settingsOpen = true"
+      />
+      <SettingsDialog v-model="settingsOpen" />
     </div>
   </el-config-provider>
 </template>
 
 <style scoped>
-.app {
-  display: flex;
-  flex-direction: column;
-  height: 100%;
-  background: var(--bg);
-  color: var(--text);
+.app, .scene, .rail, .brand, .tool, .app-header, .icon, .quick { display: flex; }
+.app { height: 100%; background: var(--bg-elev); color: var(--text); }
+.scene, .rail { flex-direction: column; min-height: 0; }
+.scene, .app-main, #directory-rail { min-width: 0; min-height: 0; flex: 1; }
+.app-main { display: flex; flex-direction: column; overflow: auto; }
+.rail {
+  width: 232px; flex: none; padding: 0 12px 12px; background: var(--bg);
+  border-right: 1px solid var(--border); transition: width var(--motion-slow) var(--ease);
+  overflow: hidden;
 }
-
-.app-header {
-  position: relative;
-  z-index: 10;
-  display: flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-5);
-  height: 44px;
-  padding: 0 var(--space-6);
-  border-bottom: 1px solid var(--border);
-  background: var(--bg);
-  user-select: none;
+.brand { align-items: center; gap: 9px; height: 64px; flex: none; padding-left: 8px;
+  font: 650 17px var(--font-sans); letter-spacing: -.55px; user-select: none; }
+.icon, .quick, .tool { align-items: center; color: inherit; border: 0; background: transparent;
+  font: inherit; cursor: pointer; border-radius: var(--radius-md); }
+.icon { padding: 6px; color: var(--text-2); font-size: 18px; }
+.fold { margin-left: auto; }
+.expand, .scrim { display: none; }
+.tool { gap: 11px; width: 100%; padding: 0 11px; height: 40px; margin: 2px 0;
+  font-size: 14px; font-weight: 500; text-decoration: none; white-space: nowrap;
+  transition: background var(--motion-base) var(--ease); }
+.tool .el-icon { font-size: 18px; }
+.tool:hover, .icon:hover, .quick:hover { background: var(--hover); }
+.tool.current { background: var(--selected); color: var(--brand); font-weight: 600; }
+.tool small { margin-left: auto; color: var(--text-3); font-size: 12px; font-variant-numeric: tabular-nums; }
+.tool .badge { background: var(--selected); color: var(--brand); padding: 0 6px; border-radius: 10px; }
+#directory-rail { overflow: auto; margin: 12px -4px; }
+footer { padding-top: 8px; border-top: 1px solid var(--border); }
+.app-header { height: 40px; flex: none; align-items: center; gap: 12px; padding: 0 16px; user-select: none; }
+.drag-space { flex: 1; align-self: stretch; }
+.quick { font-size: 12px; gap: 6px; padding: 4px 7px; color: var(--text-2); }
+.quick kbd { border: 1px solid var(--border); border-radius: 4px; padding: 0 4px; font: inherit; }
+@media (min-width:720px) {
+  .is-collapsed .rail { width: 60px; padding-inline: 9px; }
+  .is-collapsed :is(.brand span,.fold,.tool span,.tool small,#directory-rail) { display: none; }
+  .is-collapsed footer { margin-top: auto; }
+  .is-collapsed .expand { display: flex; }
 }
-
-.app-brand-wrap {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-2);
+@media (max-width:719px) {
+  .rail { display: none; position: absolute; inset: 0 auto 0 0; z-index: 101; }
+  .expand, .mobile-open .rail { display: flex; }
+  .scrim { display: block; position: absolute; inset: 0; border: 0; background: var(--scrim); z-index: 100; }
+  .quick kbd { display: none; }
 }
-
-.app-brand {
-  display: inline-flex;
-  flex: none;
-  align-items: center;
-  gap: var(--space-2);
-  color: var(--text);
-  text-decoration: none;
-}
-
-.app-mark {
-  display: block;
-  flex: none;
-  width: 22px;
-  height: 22px;
-  object-fit: contain;
-}
-
-.app-title {
-  font-family: var(--font-serif);
-  font-size: var(--text-15);
-  font-weight: 600;
-  letter-spacing: 0.01em;
-}
-
-.app-mode-badge {
-  flex: none;
-}
-
-.app-nav {
-  display: flex;
-  align-items: center;
-  gap: 2px;
-}
-
-.app-nav-item {
-  display: inline-flex;
-  align-items: center;
-  height: 30px;
-  padding: 0 var(--space-5);
-  border-radius: var(--radius-sm);
-  color: var(--text-2);
-  font-size: var(--text-13);
-  text-decoration: none;
-  transition:
-    color var(--motion-fast) var(--ease),
-    background var(--motion-fast) var(--ease);
-}
-
-.app-nav-item:hover {
-  background: var(--hover);
-  color: var(--text);
-}
-
-.app-nav-item.is-active {
-  background: var(--selected);
-  color: var(--text);
-  font-weight: 500;
-}
-
-.app-nav-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  min-width: 16px;
-  height: 16px;
-  margin-left: 6px;
-  padding: 0 5px;
-  border-radius: var(--radius-pill);
-  background: var(--brand);
-  color: #fff;
-  font-size: 10px;
-  font-weight: 600;
-  line-height: 1;
-}
-
-.app-actions {
-  display: flex;
-  align-items: center;
-  gap: var(--space-2);
-  margin-left: auto;
-}
-
-.app-cmd {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--space-2);
-  height: 28px;
-  padding: 0 var(--space-3) 0 var(--space-4);
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--bg-elev);
-  color: var(--text-3);
-  font-family: var(--font-sans);
-  font-size: var(--text-12);
-  cursor: pointer;
-  transition:
-    border-color var(--motion-fast) var(--ease),
-    color var(--motion-fast) var(--ease);
-}
-
-.app-cmd:hover {
-  border-color: var(--border-strong);
-  color: var(--text-2);
-}
-
-.app-cmd-icon {
-  font-size: 13px;
-}
-
-.app-cmd-text {
-  white-space: nowrap;
-}
-
-.app-kbd {
-  padding: 0 5px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-subtle);
-  color: var(--text-3);
-  font-family: var(--font-mono);
-  font-size: var(--text-11);
-  line-height: 1.5;
-}
-
-.app-theme {
-  color: var(--text-2);
-}
-
 .app-win-controls {
   display: flex;
   align-self: stretch;
   margin-right: calc(var(--space-6) * -1);
-  margin-left: calc(var(--space-2) - var(--space-5));
+  margin-left: 0;
 }
 
 .app-win-btn {
@@ -482,26 +353,4 @@ onBeforeUnmount(() => {
   color: #fff;
 }
 
-.app-main {
-  display: flex;
-  flex: 1 1 0;
-  flex-direction: column;
-  min-height: 0;
-  padding: var(--space-6) var(--space-8);
-  overflow: hidden;
-}
-
-.app-main.is-fullbleed {
-  padding: 0;
-}
-
-@media (max-width: 1100px) {
-  .app-main:not(.is-fullbleed) {
-    padding: var(--space-5);
-  }
-
-  .app-cmd-text {
-    display: none;
-  }
-}
 </style>

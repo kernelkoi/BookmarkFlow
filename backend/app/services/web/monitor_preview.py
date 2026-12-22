@@ -7,6 +7,7 @@ from typing import Any
 
 from app.db import Database
 from app.errors import ApiError
+from app.services.web.browser import BrowserRenderer
 from app.services.web.content import ContentError, extract_page, normalize_public_https_url
 from app.services.web.extractors import (
     extract_json_value,
@@ -14,7 +15,7 @@ from app.services.web.extractors import (
     extract_selector_text,
     parse_json_path,
 )
-from app.services.web.fetcher import FetchResult, SafeFetcher
+from app.services.web.fetcher import FetchError, FetchResult, SafeFetcher
 from app.services.web.monitor_models import (
     _ACCEPT,
     MonitorPreview,
@@ -78,6 +79,7 @@ def preview_monitor(
     mode: str,
     keyword: str,
     config: Mapping[str, Any],
+    renderer: BrowserRenderer | None = None,
 ) -> MonitorPreview:
     """One explicit read using existing grants. Never claim a task or persist a snapshot."""
     _require_v4(db)
@@ -100,7 +102,18 @@ def preview_monitor(
     if not normalized:
         raise ApiError(400, "invalid_url", "请输入无凭据与查询参数的公开 HTTPS 地址（443）")
 
-    result, failure = _fetch_raw_outside_tx(fetcher, normalized, accept=_ACCEPT[mode], manual=True)
+    browser_config = dict(cfg) if cfg.get("render_mode") == "browser" else None
+    if browser_config is not None:
+        if renderer is None:
+            raise ApiError(503, "browser_unavailable", "浏览器渲染服务不可用")
+        try:
+            result, failure = renderer.render(normalized, browser_config), None
+        except FetchError as exc:
+            result, failure = None, exc
+    else:
+        result, failure = _fetch_raw_outside_tx(
+            fetcher, normalized, accept=_ACCEPT[mode], manual=True
+        )
     if mode == "availability":
         status = result.status_code if result else failure.status_code if failure else None
         if status is not None:

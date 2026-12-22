@@ -10,6 +10,7 @@ from typing import Any
 
 from app.db import INSIGHTS_SCHEMA_VERSION, Database
 from app.errors import ApiError
+from app.services.web.browser import ALLOWED_WAIT_UNTIL, MAX_BROWSER_WAIT_MS
 from app.services.web.content import ContentError, PageLink
 from app.services.web.extractors import RssEntry, parse_css_selector_list
 from app.services.web.fetcher import FetchError, FetchResult, SafeFetcher
@@ -133,6 +134,42 @@ def _validate_mode_and_config(
 
     raw_cfg = dict(config or {})
     clean_cfg: dict[str, Any] = {}
+
+    render_mode = str(raw_cfg.get("render_mode", "raw")).strip().lower()
+    if render_mode not in {"raw", "browser"}:
+        raise ApiError(400, "invalid_render_mode", "不支持的网页渲染模式")
+    if render_mode == "browser":
+        if clean_mode not in {"links", "keyword", "page_text", "selector"}:
+            raise ApiError(400, "invalid_render_mode", "浏览器渲染模式只支持网页内容监控")
+        wait_until = str(raw_cfg.get("wait_until", "domcontentloaded")).strip().lower()
+        if wait_until not in ALLOWED_WAIT_UNTIL:
+            raise ApiError(400, "invalid_browser_config", "浏览器等待策略不受支持")
+        try:
+            wait_ms = int(raw_cfg.get("wait_ms", 0))
+        except (TypeError, ValueError):
+            raise ApiError(400, "invalid_browser_config", "浏览器等待时间必须是整数") from None
+        if wait_ms < 0 or wait_ms > MAX_BROWSER_WAIT_MS:
+            raise ApiError(
+                400,
+                "invalid_browser_config",
+                f"浏览器等待时间必须在 0 到 {MAX_BROWSER_WAIT_MS} 毫秒之间",
+            )
+        wait_for_selector = str(raw_cfg.get("wait_for_selector", "")).strip()
+        if len(wait_for_selector) > 200:
+            raise ApiError(400, "invalid_browser_config", "等待选择器不能超过 200 个字符")
+        if wait_for_selector:
+            try:
+                parse_css_selector_list(wait_for_selector)
+            except ContentError as exc:
+                raise ApiError(400, exc.code, exc.message) from None
+        clean_cfg.update(
+            {
+                "render_mode": "browser",
+                "wait_until": wait_until,
+                "wait_ms": wait_ms,
+                "wait_for_selector": wait_for_selector,
+            }
+        )
 
     if clean_mode == "selector":
         selector = str(raw_cfg.get("selector", "")).strip()

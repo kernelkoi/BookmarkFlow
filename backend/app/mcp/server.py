@@ -1,7 +1,8 @@
-"""MCP server: read-only tools over the service layer, the same one the REST API uses.
+"""MCP server: read-only tools by default, plus opt-in audited workspace tools.
 
-Three tools browse the library (``list_sources``, ``list_folders``, ``list_children``) and two
-look bookmarks up (``search_bookmarks``, ``get_bookmark``). Nothing here writes.
+By default, three tools browse the library (``list_sources``, ``list_folders``, ``list_children``)
+and two look bookmarks up (``search_bookmarks``, ``get_bookmark``). Opt-in workspace organizing
+tools are registered only when ``Settings.mcp_write_enabled`` is ``True``.
 """
 
 import logging
@@ -16,6 +17,7 @@ from starlette.concurrency import run_in_threadpool
 
 from app.db import Database
 from app.errors import ApiError
+from app.mcp.workspace_tools import WORKSPACE_WRITE_INSTRUCTIONS, register_workspace_tools
 from app.services import search
 from app.services.library import folder_pages, ordered_nodes, resources, sources
 from app.services.library.resources import ResourceDetail
@@ -191,7 +193,12 @@ def build_mcp_server(db: Database) -> FastMCP:
     every other request for as long as the database is read.
     """
     quiet_session_end()
-    mcp = FastMCP("BookmarkFlow", instructions=INSTRUCTIONS)
+    instructions = (
+        INSTRUCTIONS + WORKSPACE_WRITE_INSTRUCTIONS
+        if db.settings.mcp_write_enabled
+        else INSTRUCTIONS
+    )
+    mcp = FastMCP("BookmarkFlow", instructions=instructions)
 
     @mcp.tool(
         description=LIST_SOURCES_DESCRIPTION,
@@ -273,6 +280,8 @@ def build_mcp_server(db: Database) -> FastMCP:
 
     if db.settings.insights_enabled:
         _register_insights_tools(mcp, db)
+    if db.settings.mcp_write_enabled:
+        register_workspace_tools(mcp, db)
 
     return mcp
 

@@ -10,6 +10,7 @@ from pathlib import Path
 
 from app.db import Database
 from app.errors import ApiError
+from app.services.web.browser import BrowserRenderer
 from app.services.web.fetcher import SafeFetcher
 from app.services.web.monitor_models import (
     MonitorRunOutcome,
@@ -39,6 +40,7 @@ def run_due_monitors(
     *,
     now_fn: Callable[[], int] | None = None,
     max_tasks: int = 20,
+    renderer: BrowserRenderer | None = None,
 ) -> list[MonitorRunOutcome]:
     """Run all currently due, unpaused, active monitor tasks once (coalescing missed ticks)."""
     from app.services.web.monitors import run_monitor_task
@@ -68,7 +70,7 @@ def run_due_monitors(
             due_task_id = int(row["id"])
             try:
                 outcome = run_monitor_task(
-                    db, due_task_id, fetcher, manual=False, now_fn=clock
+                    db, due_task_id, fetcher, manual=False, now_fn=clock, renderer=renderer
                 )
                 outcomes.append(outcome)
             except ApiError:
@@ -89,11 +91,13 @@ class MonitorScheduler:
         db: Database,
         fetcher: SafeFetcher | Callable[[], SafeFetcher],
         *,
+        renderer: BrowserRenderer | Callable[[], BrowserRenderer] | None = None,
         poll_interval_seconds: float = 5.0,
         now_fn: Callable[[], int] | None = None,
     ) -> None:
         self._db = db
         self._fetcher_source = fetcher
+        self._renderer_source = renderer
         self._poll_interval = max(0.1, float(poll_interval_seconds))
         self._now_fn = now_fn
         self._stop_event = threading.Event()
@@ -109,6 +113,13 @@ class MonitorScheduler:
         if callable(self._fetcher_source):
             return self._fetcher_source()
         return self._fetcher_source
+
+    def _resolve_renderer(self) -> BrowserRenderer | None:
+        if self._renderer_source is None:
+            return None
+        if callable(self._renderer_source):
+            return self._renderer_source()
+        return self._renderer_source
 
     def status(self) -> SchedulerStatusView:
         with self._state_lock:
@@ -149,7 +160,12 @@ class MonitorScheduler:
         clock = self._now_fn or (lambda: int(time.time()))
         while not self._stop_event.is_set():
             try:
-                run_due_monitors(self._db, self._resolve_fetcher(), now_fn=self._now_fn)
+                run_due_monitors(
+                    self._db,
+                    self._resolve_fetcher(),
+                    now_fn=self._now_fn,
+                    renderer=self._resolve_renderer(),
+                )
                 with self._state_lock:
                     self._last_tick_at = int(clock())
                     self._tick_count += 1

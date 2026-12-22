@@ -1,15 +1,14 @@
 /*
  * BookmarkFlow design tokens — the single source of truth for the interface.
- * Warm-paper personal knowledge workbench (Claude Desktop / Linear / Raindrop inspired).
+ * Clean modern desktop knowledge workbench (crisp sans-serif, neutral surfaces, restrained cobalt accent).
  * Components must not hard-code colours, radii, sizes or durations.
  */
 
 :root {
   /* Typography */
-  --font-sans: "PingFang SC", "Microsoft YaHei", "Noto Sans SC", system-ui, -apple-system,
-    "Segoe UI", sans-serif;
-  --font-serif: "Source Han Serif SC", "Noto Serif SC", "Songti SC", STSong, SimSun, Georgia,
-    serif;
+  --font-sans: "Inter", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC",
+    system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-serif: var(--font-sans);
   --font-mono: "Cascadia Code", "JetBrains Mono", Consolas, "SF Mono", monospace;
 
   --text-11: 11px;
@@ -44,7 +43,7 @@
   --radius-pill: 999px;
 
   /* Motion */
-  --motion-fast: 110ms;
+  --motion-fast: 120ms;
   --motion-base: 150ms;
   --motion-slow: 200ms;
   --ease: cubic-bezier(0.33, 1, 0.68, 1);
@@ -54,28 +53,28 @@
 :root[data-theme="light"] {
   color-scheme: light;
 
-  --bg: #f8f7f4;
+  --bg: #f6f7fa;
   --bg-elev: #ffffff;
-  --bg-subtle: #f2f1ec;
-  --bg-muted: #e8e6df;
+  --bg-subtle: #eceef2;
+  --bg-muted: #e2e5eb;
 
-  --hover: rgba(28, 27, 25, 0.045);
-  --press: rgba(28, 27, 25, 0.085);
-  --selected: #efede7;
+  --hover: rgba(20, 22, 26, 0.045);
+  --press: rgba(20, 22, 26, 0.08);
+  --selected: #e5ecff;
 
-  --border: rgba(28, 27, 25, 0.09);
-  --border-strong: rgba(28, 27, 25, 0.16);
-  --border-focus: rgba(28, 27, 25, 0.34);
+  --border: #e6e9ef;
+  --border-strong: rgba(20, 22, 26, 0.15);
+  --border-focus: rgba(37, 99, 235, 0.45);
 
-  --text: #1c1b19;
-  --text-2: #57554e;
-  --text-3: #828077;
-  --text-4: #aba9a0;
+  --text: #202737;
+  --text-2: #525866;
+  --text-3: #687182;
+  --text-4: #a3a9b6;
 
-  --brand: #c46646;
-  --brand-strong: #b05638;
-  --tint-brand: rgba(196, 102, 70, 0.1);
-  --tint-brand-strong: rgba(196, 102, 70, 0.18);
+  --brand: #345ed5;
+  --brand-strong: #1d4ed8;
+  --tint-brand: rgba(37, 99, 235, 0.1);
+  --tint-brand-strong: rgba(37, 99, 235, 0.18);
 
   --ok: #337541;
   --ok-bg: rgba(51, 117, 65, 0.1);
@@ -99,38 +98,38 @@
   --diff-mod: rgba(49, 100, 156, 0.12);
   --diff-mod-line: #31649c;
 
-  --focus-ring: rgba(196, 102, 70, 0.45);
-  --scrim: rgba(20, 19, 18, 0.28);
+  --focus-ring: rgba(37, 99, 235, 0.38);
+  --scrim: rgba(15, 18, 24, 0.32);
 
-  --shadow-1: 0 6px 20px rgba(28, 27, 25, 0.08), 0 1px 3px rgba(28, 27, 25, 0.05);
-  --shadow-2: 0 18px 48px rgba(28, 27, 25, 0.14), 0 4px 10px rgba(28, 27, 25, 0.06);
+  --shadow-1: 0 4px 16px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-2: 0 16px 40px rgba(15, 23, 42, 0.12), 0 4px 10px rgba(15, 23, 42, 0.05);
 }
 
 html.dark {
   color-scheme: dark;
 
-  --bg: #171716;
-  --bg-elev: #1e1e1c;
-  --bg-subtle: #262624;
-  --bg-muted: #302f2c;
+  --bg: #16181d;
+  --bg-elev: #1c1e24;
+  --bg-subtle: #202329;
+  --bg-muted: #2a2e36;
 
-  --hover: rgba(255, 255, 255, 0.055);
-  --press: rgba(255, 255, 255, 0.1);
-  --selected: #2d2c29;
+  --hover: rgba(255, 255, 255, 0.05);
+  --press: rgba(255, 255, 255, 0.09);
+  --selected: #273656;
 
-  --border: rgba(255, 255, 255, 0.09);
-  --border-strong: rgba(255, 255, 255, 0.16);
-  --border-focus: rgba(255, 255, 255, 0.3);
+  --border: #333844;
+  --border-strong: rgba(255, 255, 255, 0.15);
+  --border-focus: rgba(79, 134, 247, 0.5);
 
-  --text: #ecebe6;
-  --text-2: #b5b3aa;
-  --text-3: #85837b;
-  --text-4: #5e5d57;
+  --text: #eceef4;
+  --text-2: #a9b0bc;
+  --text-3: #a8b1c2;
+  --text-4: #565d6a;
 
-  --brand: #d97a5a;
-  --brand-strong: #e38c6e;
-  --tint-brand: rgba(217, 122, 90, 0.18);
-  --tint-brand-strong: rgba(217, 122, 90, 0.28);
+  --brand: #a8beff;
+  --brand-strong: #6b9bff;
+  --tint-brand: rgba(79, 134, 247, 0.18);
+  --tint-brand-strong: rgba(79, 134, 247, 0.28);
 
   --ok: #6db37b;
   --ok-bg: rgba(109, 179, 123, 0.15);
@@ -154,7 +153,7 @@ html.dark {
   --diff-mod: rgba(115, 166, 224, 0.2);
   --diff-mod-line: #73a6e0;
 
-  --focus-ring: rgba(217, 122, 90, 0.55);
+  --focus-ring: rgba(79, 134, 247, 0.42);
   --scrim: rgba(0, 0, 0, 0.52);
 
   --shadow-1: 0 8px 24px rgba(0, 0, 0, 0.42), 0 2px 6px rgba(0, 0, 0, 0.28);

@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, reactive, ref } from 'vue'
-import { ElMessage, type InputInstance } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
+import type { InputInstance } from 'element-plus'
 import { api } from '../api'
 import { ApiError } from '../api/client'
 import type { WsFolderNode } from '../api/types'

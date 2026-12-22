@@ -75,11 +75,13 @@ class UndoResult:
 
 def list_history(db: Database, limit: int = 50) -> list[AuditEntry]:
     """The newest ``limit`` entries first; ``undoable`` marks those still on the undo stack."""
-    conn = db.connect()
-    try:
-        rows = conn.execute(f"{_ENTRY_SQL} ORDER BY id DESC LIMIT ?", (max(0, limit),)).fetchall()
-    finally:
-        conn.close()
+    with db.read_snapshot() as conn:
+        return read_history(conn, limit)
+
+
+def read_history(conn: sqlite3.Connection, limit: int = 50) -> list[AuditEntry]:
+    """Read history on an existing snapshot."""
+    rows = conn.execute(f"{_ENTRY_SQL} ORDER BY id DESC LIMIT ?", (max(0, limit),)).fetchall()
     return [_entry(row) for row in rows]
 
 

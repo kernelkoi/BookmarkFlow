@@ -13,6 +13,7 @@ from app.db import Database
 from app.errors import ApiError
 from app.services.library.resources import get_or_create_resource
 from app.services.web.allowlist import upsert_allowlist_url
+from app.services.web.browser import BrowserFetcher, BrowserRenderer
 from app.services.web.content import ContentError, normalize_public_https_url
 from app.services.web.extractors import (
     build_text_diff,
@@ -591,6 +592,7 @@ def run_monitor_task(
     *,
     manual: bool = False,
     now_fn: Callable[[], int] | None = None,
+    renderer: BrowserRenderer | None = None,
 ) -> MonitorRunOutcome:
     """Single execution function used by both immediate checks and scheduled runs.
 
@@ -599,7 +601,7 @@ def run_monitor_task(
     events, preserves baselines on empty results, and applies exponential backoff on failures.
     """
     outcome, created_notifications = _run_monitor_task_core(
-        db, task_id, fetcher, manual=manual, now_fn=now_fn
+        db, task_id, fetcher, manual=manual, now_fn=now_fn, renderer=renderer
     )
     if created_notifications:
         DEFAULT_DISPATCHER.dispatch_external(db, created_notifications)
@@ -613,6 +615,7 @@ def _run_monitor_task_core(
     *,
     manual: bool = False,
     now_fn: Callable[[], int] | None = None,
+    renderer: BrowserRenderer | None = None,
 ) -> tuple[MonitorRunOutcome, list[NotificationView]]:
     _require_v4(db)
     clock = now_fn or (lambda: int(time.time()))
@@ -661,11 +664,21 @@ def _run_monitor_task_core(
     extracted_digest: str | None = None
     rss_entries = None
     parse_error_code: str | None = None
+    browser_config = config if str(config.get("render_mode", "raw")) == "browser" else None
+    if browser_config is not None and renderer is None:
+        fetch_api_error = ApiError(503, "browser_unavailable", "浏览器渲染服务不可用")
+    page_fetcher = (
+        BrowserFetcher(fetcher, renderer, browser_config)
+        if browser_config is not None and renderer is not None
+        else fetcher
+    )
 
-    if mode in ("links", "keyword", "page_text"):
+    if fetch_api_error is not None:
+        pass
+    elif mode in ("links", "keyword", "page_text"):
         try:
             fetch_outcome = fetch_resource_page(
-                db, resource_id, fetcher, force=True, now_fn=clock
+                db, resource_id, page_fetcher, force=True, now_fn=clock
             )
         except ApiError as exc:
             if manual and exc.code in (
@@ -680,9 +693,18 @@ def _run_monitor_task_core(
             fetcher, url, accept=_ACCEPT[mode], manual=manual
         )
     elif mode == "selector":
-        raw_result, raw_fetch_error = _fetch_raw_outside_tx(
-            fetcher, url, accept=_ACCEPT[mode], manual=manual
-        )
+        if browser_config is not None:
+            if renderer is None:
+                raw_fetch_error = FetchError("browser_unavailable", "浏览器渲染服务不可用")
+            else:
+                try:
+                    raw_result = renderer.render(url, browser_config)
+                except FetchError as exc:
+                    raw_fetch_error = exc
+        else:
+            raw_result, raw_fetch_error = _fetch_raw_outside_tx(
+                fetcher, url, accept=_ACCEPT[mode], manual=manual
+            )
         if raw_result is not None:
             if raw_result.not_modified:
                 parse_error_code = "unexpected_not_modified"

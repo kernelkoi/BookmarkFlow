@@ -26,7 +26,7 @@ async function drawer() {
     vue, '../api': { api }, '../utils/ui': { reportError },
     '../composables/history': { useHistory: () => ({ invalidate }) },
     '../utils/format': { formatCopyResult: () => 'copied' },
-    'element-plus': { ElMessage: { success() {} } },
+    'element-plus/es/components/message/index.mjs': { ElMessage: { success() {} } },
   }
   const exports = {}
   load((name) => modules[name] ?? {}, exports)

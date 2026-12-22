@@ -1,5 +1,5 @@
 import { computed, ref } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { api } from '../api'
 import type { AuditEntry } from '../api/types'
 import { reportError } from '../utils/ui'

@@ -21,6 +21,12 @@ export interface DesktopConfig {
   autostart: boolean
   native_notifications: boolean
   fetch_proxy_url: string
+  export_dir: string
+}
+
+export interface SavedExportFile {
+  filename: string
+  path: string
 }
 
 interface TauriInternals {
@@ -100,4 +106,27 @@ export async function sendTestNativeNotification(): Promise<void> {
   const tauri = getTauri()
   if (!tauri) return
   await tauri.invoke<void>('send_test_notification')
+}
+
+export async function getDefaultExportDir(): Promise<string> {
+  const tauri = getTauri()
+  if (!tauri) return ''
+  return tauri.invoke<string>('get_default_export_dir')
+}
+
+/** Open the native folder picker; resolves to null when the user cancels. */
+export async function pickExportDir(): Promise<string | null> {
+  const tauri = getTauri()
+  if (!tauri) return null
+  return tauri.invoke<string | null>('pick_export_dir')
+}
+
+/** Write an exported file into the configured desktop export folder (Downloads by default). */
+export async function saveDesktopExportFile(
+  filename: string,
+  contentsBase64: string,
+): Promise<SavedExportFile> {
+  const tauri = getTauri()
+  if (!tauri) throw new Error('桌面端文件保存不可用')
+  return tauri.invoke<SavedExportFile>('save_export_file', { filename, contentsBase64 })
 }

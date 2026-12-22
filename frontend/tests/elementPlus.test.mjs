@@ -59,3 +59,14 @@ test('loading and message services register global methods and styles', () => {
   }
   for (const style of ['loading', 'message', 'message-box']) assert.ok(styles.has(style), style)
 })
+
+test('source files avoid runtime barrel imports from element-plus root', () => {
+  const files = globSync('**/*.{ts,vue}', { cwd: src })
+  assert.ok(files.length)
+  const runtimeRootImport =
+    /^\s*import\s+(?!type\b)(?:\{[^}]*\}|\*\s+as\s+\w+|\w+(?:\s*,\s*\{[^}]*\})?)\s+from\s+['"]element-plus['"]/m
+  for (const filename of files) {
+    const content = readFileSync(src + filename, 'utf8')
+    assert.doesNotMatch(content, runtimeRootImport, `${filename}: use element-plus subpath import`)
+  }
+})

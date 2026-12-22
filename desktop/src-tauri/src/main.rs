@@ -2,14 +2,19 @@
 
 mod backend;
 mod config;
+mod export;
 
 use backend::{BackendManager, BackendStatus};
-use config::{load_config, save_config, validate_local_proxy_url, DesktopConfig};
+use base64::Engine as _;
+use config::{load_config, save_config, validate_export_dir, validate_local_proxy_url, DesktopConfig};
+use export::SavedExport;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, RunEvent, State, WindowEvent};
 use tauri_plugin_autostart::{MacosLauncher, ManagerExt};
+use tauri_plugin_dialog::DialogExt;
 use tauri_plugin_notification::NotificationExt;
 
 struct AppState {
@@ -40,6 +45,7 @@ fn set_desktop_config(
     mut next: DesktopConfig,
 ) -> Result<DesktopConfig, String> {
     next.fetch_proxy_url = validate_local_proxy_url(&next.fetch_proxy_url)?;
+    next.export_dir = validate_export_dir(&next.export_dir)?;
     let autostart_mgr = app.autolaunch();
     if next.autostart {
         let _ = autostart_mgr.enable();
@@ -51,6 +57,61 @@ fn set_desktop_config(
         *guard = next.clone();
     }
     Ok(next)
+}
+
+fn system_download_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().download_dir() {
+        return dir;
+    }
+    if let Ok(home) = app.path().home_dir() {
+        return home.join("Downloads");
+    }
+    std::env::temp_dir()
+}
+
+#[tauri::command]
+fn get_default_export_dir(app: AppHandle) -> String {
+    system_download_dir(&app).to_string_lossy().to_string()
+}
+
+#[tauri::command]
+async fn pick_export_dir(app: AppHandle, state: State<'_, AppState>) -> Result<Option<String>, String> {
+    let current = state
+        .config
+        .lock()
+        .map(|c| c.export_dir.clone())
+        .unwrap_or_default();
+    let mut dialog = app.dialog().file().set_title("选择导出默认文件夹");
+    if !current.is_empty() {
+        dialog = dialog.set_directory(&current);
+    }
+    let picked = dialog.blocking_pick_folder();
+    Ok(picked
+        .and_then(|folder| folder.into_path().ok())
+        .map(|path| path.to_string_lossy().to_string()))
+}
+
+#[tauri::command]
+fn save_export_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    filename: String,
+    contents_base64: String,
+) -> Result<SavedExport, String> {
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(contents_base64.as_bytes())
+        .map_err(|_| "导出内容编码无效，请重试".to_string())?;
+    let configured = state
+        .config
+        .lock()
+        .map(|c| c.export_dir.clone())
+        .unwrap_or_default();
+    let dir = if configured.trim().is_empty() {
+        system_download_dir(&app)
+    } else {
+        PathBuf::from(configured.trim())
+    };
+    export::save_file(&dir, &filename, &bytes)
 }
 
 #[tauri::command]
@@ -88,12 +149,16 @@ fn main() {
             None,
         ))
         .plugin(tauri_plugin_notification::init())
+        .plugin(tauri_plugin_dialog::init())
         .manage(app_state)
         .invoke_handler(tauri::generate_handler![
             get_backend_status,
             restart_backend,
             get_desktop_config,
             set_desktop_config,
+            get_default_export_dir,
+            pick_export_dir,
+            save_export_file,
             send_test_notification,
         ])
         .setup(|app| {

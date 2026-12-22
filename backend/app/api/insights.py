@@ -11,10 +11,11 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Query, Response
 from pydantic import BaseModel, Field
 
-from app.api.deps import get_db, get_fetcher, get_scheduler
+from app.api.deps import get_browser_renderer, get_db, get_fetcher, get_scheduler
 from app.db import INSIGHTS_SCHEMA_VERSION, Database
 from app.errors import ApiError
 from app.services.web import allowlist, cards, content_search, monitors, notifications, pages
+from app.services.web.browser import BrowserRenderer
 from app.services.web.fetcher import SafeFetcher
 from app.services.web.monitors import MonitorScheduler
 
@@ -22,6 +23,7 @@ router = APIRouter(prefix="/insights", tags=["insights"])
 
 DbDep = Annotated[Database, Depends(get_db)]
 FetcherDep = Annotated[SafeFetcher, Depends(get_fetcher)]
+BrowserRendererDep = Annotated[BrowserRenderer, Depends(get_browser_renderer)]
 SchedulerDep = Annotated[object | None, Depends(get_scheduler)]
 
 
@@ -37,6 +39,10 @@ class PreviewConfig(BaseModel, extra="forbid"):
     selector: str = Field(default="", max_length=200)
     json_path: str = Field(default="", max_length=200)
     expected_status: int = Field(default=200, ge=100, le=599, strict=True)
+    render_mode: str = Field(default="raw", max_length=16)
+    wait_until: str = Field(default="domcontentloaded", max_length=32)
+    wait_ms: int = Field(default=0, ge=0, le=10_000, strict=True)
+    wait_for_selector: str = Field(default="", max_length=200)
 
 
 class PreviewMonitorRequest(BaseModel, extra="forbid"):
@@ -228,12 +234,19 @@ def get_monitors(
 
 @router.post("/monitors/preview")
 def preview_monitor(
-    body: PreviewMonitorRequest, db: DbDep, fetcher: FetcherDep, response: Response
+    body: PreviewMonitorRequest,
+    db: DbDep,
+    fetcher: FetcherDep,
+    renderer: BrowserRendererDep,
+    response: Response,
 ) -> monitors.MonitorPreview:
     response.headers["Cache-Control"] = "no-store"
     return monitors.preview_monitor(
         db, fetcher, resource_id=body.resource_id, url=body.url,
-        mode=body.mode, keyword=body.keyword, config=body.config.model_dump(),
+        mode=body.mode,
+        keyword=body.keyword,
+        config=body.config.model_dump(),
+        renderer=renderer,
     )
 
 
@@ -307,8 +320,10 @@ def get_monitor_events(
 
 
 @router.post("/monitors/{task_id}/run")
-def run_monitor(task_id: int, db: DbDep, fetcher: FetcherDep) -> dict[str, Any]:
-    outcome = monitors.run_monitor_task(db, task_id, fetcher, manual=True)
+def run_monitor(
+    task_id: int, db: DbDep, fetcher: FetcherDep, renderer: BrowserRendererDep
+) -> dict[str, Any]:
+    outcome = monitors.run_monitor_task(db, task_id, fetcher, manual=True, renderer=renderer)
     return asdict(outcome)
 
 

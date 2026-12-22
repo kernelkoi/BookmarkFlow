@@ -236,6 +236,17 @@ def test_init_schema_is_idempotent_and_keeps_data(make_db) -> None:
         conn.close()
 
 
+def test_init_schema_repairs_missing_performance_index(make_db) -> None:
+    db = make_db()
+    with db.transaction() as conn:
+        conn.execute("DROP INDEX items_resource_source")
+    db.init_schema()
+    with db.read_snapshot() as conn:
+        assert conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'items_resource_source'"
+        ).fetchone() is not None
+
+
 def test_transaction_commits_on_success_and_rolls_back_on_error(make_db) -> None:
     db = make_db()
     with pytest.raises(RuntimeError, match="boom"):

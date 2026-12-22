@@ -446,6 +446,27 @@ class SafeFetcher:
                 deadline=deadline,
             )
 
+    def validate_url(self, url: str) -> str:
+        """Validate an explicitly authorized document URL before browser rendering."""
+        return self._validate_target(url)
+
+    def validate_browser_request(self, raw_url: str, root_origin: tuple[str, str, int]) -> None:
+        """Apply public-network and same-origin policy to a browser subresource request."""
+        try:
+            parsed = urlsplit(raw_url)
+        except ValueError:
+            raise FetchError("invalid_url", "浏览器子资源地址格式无效") from None
+        host = (parsed.hostname or "").lower()
+        port = parsed.port or (443 if parsed.scheme.lower() == "https" else 0)
+        origin = (parsed.scheme.lower(), host, port)
+        if parsed.scheme.lower() != "https" or parsed.username or parsed.password or port != 443:
+            raise FetchError("blocked_address", "浏览器子资源必须使用公开 HTTPS 443 地址")
+        _validate_proxy_target_host(host)
+        if origin != root_origin:
+            self._validate_target(raw_url)
+        if self._proxy_url is None:
+            _resolve_public_ip(host, self._resolver)
+
     def _validate_target(
         self, raw_url: str, effective_allowed: frozenset[str] | None = None
     ) -> str:

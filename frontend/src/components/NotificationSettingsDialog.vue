@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { Delete, Plus } from '@element-plus/icons-vue'
 import { api } from '../api'
 import type { NotificationChannelView } from '../api/types'
@@ -252,83 +252,88 @@ async function deleteChannel(id: number): Promise<void> {
         </div>
 
         <p class="ns-intro">
-          应用内消息中心默认启用并始终可用。以下 Webhook 与飞书机器人渠道目前仅保存配置（即将支持自动外发），
-          敏感凭据在展示时自动打码，且从备份恢复时自动禁用外部渠道。
+          应用内消息中心默认启用并始终可用。
         </p>
 
-        <div class="ns-ch-form">
-          <div class="ns-ch-row">
-            <el-select v-model="newChannel.channel_type" size="small" style="width: 190px">
-              <el-option v-if="!desktopMode" label="Windows 原生通知（仅桌面端）" value="windows_toast" />
-              <el-option label="Webhook（即将支持）" value="webhook" />
-              <el-option label="飞书机器人（即将支持）" value="feishu" />
-            </el-select>
-            <el-input
-              v-model="newChannel.name"
-              size="small"
-              placeholder="渠道名称（如：飞书技术群）"
-              style="flex: 1"
-            />
-            <el-button
-              size="small"
-              type="primary"
-              :icon="Plus"
-              :loading="savingChannel"
-              @click="addChannel"
-            >
-              保存配置
-            </el-button>
-          </div>
-          <div
-            v-if="newChannel.channel_type === 'webhook' || newChannel.channel_type === 'feishu'"
-            class="ns-ch-row"
-          >
-            <el-input
-              v-model="newChannel.webhook_url"
-              size="small"
-              :placeholder="
-                newChannel.channel_type === 'feishu'
-                  ? 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
-                  : 'https://hooks.example.com/...'
-              "
-              style="flex: 1"
-            />
-            <el-input
-              v-model="newChannel.secret"
-              size="small"
-              type="password"
-              show-password
-              placeholder="签名密钥（可选）"
-              style="width: 180px"
-            />
-          </div>
-        </div>
-
-        <el-table :data="channels" size="small" max-height="240">
-          <el-table-column prop="name" label="名称" min-width="140" />
-          <el-table-column label="渠道类型" width="170">
-            <template #default="{ row }">
-              {{ CHANNEL_TYPE_LABELS[row.channel_type] ?? row.channel_type }}
-            </template>
-          </el-table-column>
-          <el-table-column label="状态" width="110">
-            <template #default="{ row }">
-              <span class="bf-pill" :class="row.implemented ? 'bf-pill--ok' : 'bf-pill--muted'">
-                {{ row.implemented ? '已接入' : '接口已预留' }}
-              </span>
-            </template>
-          </el-table-column>
-          <el-table-column label="操作" width="68" align="center">
-            <template #default="{ row }">
-              <el-button
-                link
-                type="danger"
-                :icon="Delete"
-                @click="deleteChannel(row.id)"
+        <details class="ns-reserved" :open="channels.length > 0">
+          <summary>预留外部渠道（Webhook / 飞书机器人 · 暂未启用自动外发）</summary>
+          <p class="ns-reserved-note">
+            当前仅支持预先保存配置，敏感凭据展示时自动打码，且从备份恢复时自动禁用外部渠道。
+          </p>
+          <div class="ns-ch-form">
+            <div class="ns-ch-row">
+              <el-select v-model="newChannel.channel_type" size="small" style="width: 190px">
+                <el-option v-if="!desktopMode" label="Windows 原生通知（仅桌面端）" value="windows_toast" />
+                <el-option label="Webhook（预留）" value="webhook" />
+                <el-option label="飞书机器人（预留）" value="feishu" />
+              </el-select>
+              <el-input
+                v-model="newChannel.name"
+                size="small"
+                placeholder="渠道名称（如：飞书技术群）"
+                style="flex: 1"
               />
-            </template>
-          </el-table-column>
-        </el-table>
+              <el-button
+                size="small"
+                type="primary"
+                :icon="Plus"
+                :loading="savingChannel"
+                @click="addChannel"
+              >
+                保存配置
+              </el-button>
+            </div>
+            <div
+              v-if="newChannel.channel_type === 'webhook' || newChannel.channel_type === 'feishu'"
+              class="ns-ch-row"
+            >
+              <el-input
+                v-model="newChannel.webhook_url"
+                size="small"
+                :placeholder="
+                  newChannel.channel_type === 'feishu'
+                    ? 'https://open.feishu.cn/open-apis/bot/v2/hook/...'
+                    : 'https://hooks.example.com/...'
+                "
+                style="flex: 1"
+              />
+              <el-input
+                v-model="newChannel.secret"
+                size="small"
+                type="password"
+                show-password
+                placeholder="签名密钥（可选）"
+                style="width: 180px"
+              />
+            </div>
+          </div>
+
+          <el-table v-if="channels.length > 0" :data="channels" size="small" max-height="220">
+            <el-table-column prop="name" label="名称" min-width="140" />
+            <el-table-column label="渠道类型" width="170">
+              <template #default="{ row }">
+                {{ CHANNEL_TYPE_LABELS[row.channel_type] ?? row.channel_type }}
+              </template>
+            </el-table-column>
+            <el-table-column label="状态" width="110">
+              <template #default="{ row }">
+                <span class="bf-pill" :class="row.implemented ? 'bf-pill--ok' : 'bf-pill--muted'">
+                  {{ row.implemented ? '已接入' : '接口已预留' }}
+                </span>
+              </template>
+            </el-table-column>
+            <el-table-column label="操作" width="68" align="center">
+              <template #default="{ row }">
+                <el-button
+                  link
+                  type="danger"
+                  :icon="Delete"
+                  @click="deleteChannel(row.id)"
+                />
+              </template>
+            </el-table-column>
+          </el-table>
+        </details>
       </el-tab-pane>
     </el-tabs>
 
@@ -348,9 +353,31 @@ async function deleteChannel(id: number): Promise<void> {
 }
 
 .ns-intro {
-  margin: 0 0 var(--space-4);
+  margin: 0 0 var(--space-3);
   font-size: var(--text-12);
   color: var(--text-2);
+  line-height: 1.5;
+}
+
+.ns-reserved {
+  margin-top: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.ns-reserved summary {
+  cursor: pointer;
+  color: var(--text-2);
+  font-size: var(--text-12);
+  font-weight: 500;
+}
+
+.ns-reserved-note {
+  margin: var(--space-2) 0 var(--space-3);
+  font-size: var(--text-12);
+  color: var(--text-3);
   line-height: 1.5;
 }
 

@@ -16,6 +16,10 @@ INSIGHTS_SCHEMA_VERSION = 4
 LEGACY_MIGRATABLE_VERSION = 2
 DATABASE_FILENAME = "bookmarkflow.db"
 
+PERFORMANCE_INDEX_STATEMENTS: tuple[str, ...] = (
+    "CREATE INDEX IF NOT EXISTS items_resource_source ON items(resource_id, source_id)",
+)
+
 # Same SQL as design section 3 (with IF NOT EXISTS added); change both together.
 SCHEMA_STATEMENTS: tuple[str, ...] = (
     """CREATE TABLE IF NOT EXISTS sources (
@@ -66,6 +70,7 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "CREATE INDEX IF NOT EXISTS items_source   ON items(source_id)",
     "CREATE INDEX IF NOT EXISTS items_folder   ON items(folder_id)",
     "CREATE INDEX IF NOT EXISTS items_resource ON items(resource_id)",
+    *PERFORMANCE_INDEX_STATEMENTS,
     "CREATE INDEX IF NOT EXISTS items_source_folder_position "
     "ON items(source_id, folder_id, position)",
     "CREATE INDEX IF NOT EXISTS folders_source_parent_position "
@@ -118,6 +123,7 @@ MIGRATION_V2_STATEMENTS: tuple[str, ...] = (
     # One resource may now sit in a folder more than once (a faithful copy); the ordinary
     # add and merge paths check for it inside their transaction instead.
     "DROP INDEX IF EXISTS ws_items_unique",
+    *PERFORMANCE_INDEX_STATEMENTS,
     "CREATE INDEX IF NOT EXISTS ws_items_folder_resource ON ws_items(folder_id, resource_id)",
     "CREATE INDEX IF NOT EXISTS items_source_folder_position "
     "ON items(source_id, folder_id, position)",
@@ -226,6 +232,10 @@ def check_compatible(conn: sqlite3.Connection, *, expected_version: int = SCHEMA
             f"不能自动升级；可从第 {LEGACY_MIGRATABLE_VERSION} 版显式升级",
         )
     if version == INSIGHTS_SCHEMA_VERSION and expected_version == INSIGHTS_SCHEMA_VERSION:
+        # Older v4 libraries predate the optional performance index. Repair it before
+        # strict catalog validation so reopening remains compatible and idempotent.
+        for statement in PERFORMANCE_INDEX_STATEMENTS:
+            conn.execute(statement)
         mismatch = _verify_catalog(conn, INSIGHTS_SCHEMA_VERSION)
         if mismatch is not None:
             raise ApiError(
@@ -619,6 +629,8 @@ class Database:
             try:
                 check_compatible_for_v4_migration(conn)
                 backup = create_fixed_backup(self.path, self.fixed_backups_dir, tag="v3")
+                for statement in PERFORMANCE_INDEX_STATEMENTS:
+                    conn.execute(statement)
                 for statement in INSIGHTS_STATEMENTS:
                     conn.execute(statement)
                 _set_user_version(conn, INSIGHTS_SCHEMA_VERSION)

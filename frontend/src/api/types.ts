@@ -382,6 +382,7 @@ export interface ResourcesParams {
   q?: string
   source_id?: number
   in_workspace?: boolean
+  duplicates_only?: boolean
   limit?: number
   offset?: number
 }

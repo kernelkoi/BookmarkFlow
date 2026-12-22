@@ -39,12 +39,19 @@ def list_resources(
     q: str = "",
     source_id: int | None = None,
     in_workspace: bool | None = None,
+    duplicates_only: bool = False,
     limit: LimitQuery = DEFAULT_PAGE_SIZE,
     offset: OffsetQuery = 0,
 ) -> Page[ResourceRowOut]:
-    """The library: keyword filter, optionally only one source's resources or only filed ones."""
+    """The library: keyword filter, optionally narrowed by source, workspace, or duplicates."""
     page = resources.list_resources(
-        db, q=q, source_id=source_id, in_workspace=in_workspace, limit=limit, offset=offset
+        db,
+        q=q,
+        source_id=source_id,
+        in_workspace=in_workspace,
+        duplicates_only=duplicates_only,
+        limit=limit,
+        offset=offset,
     )
     return Page[ResourceRowOut](
         total=page.total,

@@ -1,15 +1,15 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
-import { Close, CopyDocument, Link, Plus } from '@element-plus/icons-vue'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
+import { Close } from '@element-plus/icons-vue'
 import { api } from '../api'
 import { ApiError } from '../api/client'
 import type { ResourceDetail, UpdateResourceIn, WsFolderNode } from '../api/types'
 import { useHistory } from '../composables/history'
-import { formatCopyResult, formatTime, isWebUrl } from '../utils/format'
+import { formatCopyResult, isWebUrl } from '../utils/format'
 import { copyText, reportError } from '../utils/ui'
 import FolderPicker from './FolderPicker.vue'
-import InsightsPanel from './InsightsPanel.vue'
+import ResourceDrawerContent from './ResourceDrawerContent.vue'
 
 const props = withDefaults(defineProps<{ inline?: boolean }>(), { inline: false })
 
@@ -172,10 +172,10 @@ defineExpose({ open, close, visible, detail })
 </script>
 
 <template>
-  <!-- Inline 3rd-pane inspector mode (used inside ResourcesView 3-column workbench) -->
-  <aside v-if="inline && visible" class="el-drawer bf-inspector" aria-label="资源详情">
+  <!-- Keep the list mounted while inspecting a bookmark. -->
+  <aside v-if="inline && visible" class="el-drawer bf-inspector" aria-label="书签详情">
     <div class="inspector-head">
-      <span class="inspector-head-title">资源详情</span>
+      <span class="inspector-head-title">书签详情</span>
       <el-button
         link
         size="small"
@@ -187,139 +187,41 @@ defineExpose({ open, close, visible, detail })
       />
     </div>
     <div v-loading="loading" class="drawer-body inspector-scroll">
-      <template v-if="detail">
-        <el-form label-position="top" class="drawer-form" @submit.prevent="save">
-          <el-form-item label="标题">
-            <el-input v-model="form.title" @keyup.enter="onEnter" />
-          </el-form-item>
-          <el-form-item label="地址">
-            <el-input v-model="form.url" class="drawer-url-input" @keyup.enter="onEnter" />
-          </el-form-item>
-          <div v-if="dirty" class="drawer-save">
-            <el-button
-              type="primary"
-              size="small"
-              :loading="pending === 'save'"
-              :disabled="pending === 'copy'"
-              @click="save"
-            >
-              保存修改
-            </el-button>
-          </div>
-        </el-form>
-
-        <div class="drawer-actions">
-          <el-button type="primary" size="small" :icon="Plus" :disabled="pending !== null" @click="addToWorkspace">
-            加入工作区
-          </el-button>
-          <el-button size="small" :icon="Link" :disabled="!webUrl" @click="openPage">打开网页</el-button>
-          <el-button size="small" :icon="CopyDocument" @click="copyLink">复制链接</el-button>
-          <router-link
-            v-if="detail.url.startsWith('https://')"
-            :to="{ path: '/monitors', query: { new: '1', url: detail.url, title: detail.title } }"
-            class="el-button el-button--small drawer-monitor-link"
-          >
-            监控此网页
-          </router-link>
-        </div>
-
-        <div class="drawer-block">
-          <div class="drawer-section">来源目录 ({{ detail.occurrences.length }})</div>
-          <div v-if="!detail.occurrences.length" class="drawer-muted">不在任何来源里</div>
-          <div v-for="(occ, index) in detail.occurrences" :key="index" class="occ">
-            <div class="occ-head">
-              <span class="occ-source" :title="occ.source_name">{{ occ.source_name }}</span>
-              <span class="occ-path" :title="occ.folder_path">{{ occ.folder_path || '—' }}</span>
-              <span class="occ-time">{{ formatTime(occ.added_at) }}</span>
-            </div>
-            <div
-              v-if="occ.original_title && occ.original_title !== detail.title"
-              class="occ-original"
-              :title="occ.original_title"
-            >
-              原始标题：{{ occ.original_title }}
-            </div>
-          </div>
-
-          <div class="drawer-section">工作区目录</div>
-          <div class="drawer-paths">
-            <span v-for="path in folderPaths" :key="path" class="drawer-path-chip">{{ path }}</span>
-            <span v-if="!folderPaths.length" class="drawer-muted">未加入工作区</span>
-          </div>
-        </div>
-
-        <InsightsPanel :key="detail.url" :resource-id="detail.id" />
-      </template>
+      <ResourceDrawerContent
+        v-model:title="form.title"
+        v-model:url="form.url"
+        :detail="detail"
+        :dirty="dirty"
+        :pending="pending"
+        :web-url="webUrl"
+        :folder-paths="folderPaths"
+        @save="save"
+        @enter="onEnter"
+        @add-to-workspace="addToWorkspace"
+        @open-page="openPage"
+        @copy-link="copyLink"
+      />
     </div>
     <FolderPicker ref="pickerRef" />
   </aside>
 
-  <!-- Classic slide-over drawer mode (used in SearchView) -->
-  <el-drawer v-else-if="!inline" v-model="visible" title="资源详情" size="460px">
+  <!-- Standalone drawer -->
+  <el-drawer v-else-if="!inline" v-model="visible" title="书签详情" size="min(460px, 100vw)">
     <div v-loading="loading" class="drawer-body">
-      <template v-if="detail">
-        <el-form label-position="top" class="drawer-form" @submit.prevent="save">
-          <el-form-item label="标题">
-            <el-input v-model="form.title" @keyup.enter="onEnter" />
-          </el-form-item>
-          <el-form-item label="地址">
-            <el-input v-model="form.url" class="drawer-url-input" @keyup.enter="onEnter" />
-          </el-form-item>
-          <div v-if="dirty" class="drawer-save">
-            <el-button
-              type="primary"
-              size="small"
-              :loading="pending === 'save'"
-              :disabled="pending === 'copy'"
-              @click="save"
-            >
-              保存修改
-            </el-button>
-          </div>
-        </el-form>
-
-        <div class="drawer-actions">
-          <el-button type="primary" size="small" :icon="Plus" :disabled="pending !== null" @click="addToWorkspace">
-            加入工作区
-          </el-button>
-          <el-button size="small" :icon="Link" :disabled="!webUrl" @click="openPage">打开网页</el-button>
-          <el-button size="small" :icon="CopyDocument" @click="copyLink">复制链接</el-button>
-          <router-link
-            v-if="detail.url.startsWith('https://')"
-            :to="{ path: '/monitors', query: { new: '1', url: detail.url, title: detail.title } }"
-            class="el-button el-button--small drawer-monitor-link"
-          >
-            监控此网页
-          </router-link>
-        </div>
-
-        <div class="drawer-block">
-          <div class="drawer-section">来源目录 ({{ detail.occurrences.length }})</div>
-          <div v-if="!detail.occurrences.length" class="drawer-muted">不在任何来源里</div>
-          <div v-for="(occ, index) in detail.occurrences" :key="index" class="occ">
-            <div class="occ-head">
-              <span class="occ-source" :title="occ.source_name">{{ occ.source_name }}</span>
-              <span class="occ-path" :title="occ.folder_path">{{ occ.folder_path || '—' }}</span>
-              <span class="occ-time">{{ formatTime(occ.added_at) }}</span>
-            </div>
-            <div
-              v-if="occ.original_title && occ.original_title !== detail.title"
-              class="occ-original"
-              :title="occ.original_title"
-            >
-              原始标题：{{ occ.original_title }}
-            </div>
-          </div>
-
-          <div class="drawer-section">工作区目录</div>
-          <div class="drawer-paths">
-            <span v-for="path in folderPaths" :key="path" class="drawer-path-chip">{{ path }}</span>
-            <span v-if="!folderPaths.length" class="drawer-muted">未加入工作区</span>
-          </div>
-        </div>
-
-        <InsightsPanel :key="detail.url" :resource-id="detail.id" />
-      </template>
+      <ResourceDrawerContent
+        v-model:title="form.title"
+        v-model:url="form.url"
+        :detail="detail"
+        :dirty="dirty"
+        :pending="pending"
+        :web-url="webUrl"
+        :folder-paths="folderPaths"
+        @save="save"
+        @enter="onEnter"
+        @add-to-workspace="addToWorkspace"
+        @open-page="openPage"
+        @copy-link="copyLink"
+      />
     </div>
     <FolderPicker ref="pickerRef" />
   </el-drawer>
@@ -327,15 +229,17 @@ defineExpose({ open, close, visible, detail })
 
 <style scoped>
 .bf-inspector {
-  position: relative;
+  position: absolute;
+  inset: 0 0 0 auto;
+  z-index: 30;
   display: flex;
   flex: none;
   flex-direction: column;
-  width: 396px;
+  width: min(100%, clamp(400px, 35vw, 480px));
   min-height: 0;
   border-left: 1px solid var(--border);
   background: var(--bg-elev);
-  box-shadow: none;
+  box-shadow: var(--shadow-2);
 }
 
 .inspector-head {
@@ -343,14 +247,14 @@ defineExpose({ open, close, visible, detail })
   flex: none;
   align-items: center;
   justify-content: space-between;
-  height: 44px;
+  height: 56px;
   padding: 0 var(--space-5);
   border-bottom: 1px solid var(--border);
 }
 
 .inspector-head-title {
-  color: var(--text-3);
-  font-size: var(--text-12);
+  color: var(--text);
+  font-size: var(--text-15);
   font-weight: 600;
 }
 
@@ -373,127 +277,4 @@ defineExpose({ open, close, visible, detail })
   min-height: 200px;
 }
 
-.drawer-form :deep(.el-form-item) {
-  margin-bottom: var(--space-3);
-}
-
-.drawer-form :deep(.el-form-item__label) {
-  padding-bottom: 4px;
-  font-size: var(--text-12);
-  line-height: 1.3;
-}
-
-.drawer-url-input :deep(.el-input__inner) {
-  font-family: var(--font-mono);
-  font-size: var(--text-12);
-}
-
-.drawer-save {
-  display: flex;
-  justify-content: flex-end;
-  margin-bottom: var(--space-3);
-}
-
-.drawer-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-2);
-  margin-top: var(--space-2);
-  padding-bottom: var(--space-4);
-  border-bottom: 1px solid var(--border);
-}
-
-.drawer-monitor-link {
-  text-decoration: none;
-}
-
-.drawer-block {
-  padding-top: var(--space-1);
-}
-
-.drawer-section {
-  margin: var(--space-4) 0 var(--space-2);
-  color: var(--text-2);
-  font-size: var(--text-12);
-  font-weight: 600;
-}
-
-.drawer-muted {
-  color: var(--text-3);
-  font-size: var(--text-12);
-}
-
-.drawer-paths {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--space-1);
-}
-
-.drawer-path-chip {
-  overflow-wrap: anywhere;
-  padding: 2px 8px;
-  border-radius: var(--radius-xs);
-  background: var(--bg-subtle);
-  color: var(--text-2);
-  font-size: var(--text-12);
-}
-
-.occ {
-  padding: var(--space-2) var(--space-3);
-  margin-bottom: var(--space-1);
-  border-radius: var(--radius-sm);
-  background: var(--bg);
-}
-
-.occ-head {
-  display: flex;
-  align-items: baseline;
-  gap: var(--space-2);
-  font-size: var(--text-12);
-}
-
-.occ-source {
-  max-width: 48%;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--text);
-  font-weight: 500;
-}
-
-.occ-path {
-  flex: 1;
-  min-width: 0;
-  overflow: hidden;
-  color: var(--text-2);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-.occ-time {
-  flex: none;
-  color: var(--text-3);
-  font-size: var(--text-11);
-  font-variant-numeric: tabular-nums;
-}
-
-.occ-original {
-  margin-top: 2px;
-  overflow: hidden;
-  color: var(--text-3);
-  font-size: var(--text-11);
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-@media (max-width: 1200px) {
-  .bf-inspector {
-    position: absolute;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    z-index: 30;
-    box-shadow: var(--shadow-2);
-  }
-}
 </style>

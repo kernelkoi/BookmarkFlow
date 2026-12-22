@@ -220,7 +220,9 @@ def get_folder(db: Database, folder_id: int) -> WsFolder:
         conn.close()
 
 
-def create_folder(db: Database, name: str, parent_id: int = 0) -> tuple[WsFolder, int]:
+def create_folder(
+    db: Database, name: str, parent_id: int = 0, *, actor: str = "user"
+) -> tuple[WsFolder, int]:
     """Create a folder at the end of ``parent_id`` (0 is the root); ``(folder, audit_id)``.
 
     A name that is empty or longer than 200 characters raises 422 ``invalid_name``,
@@ -237,12 +239,15 @@ def create_folder(db: Database, name: str, parent_id: int = 0) -> tuple[WsFolder
             conn,
             action="ws_folder.create",
             label=f"新建目录 {name}",
+            actor=actor,
             undo={"version": UNDO_VERSION, "folder_id": row["id"]},
         )
     return folder, audit_id
 
 
-def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, int | None]:
+def rename_folder(
+    db: Database, folder_id: int, name: str, *, actor: str = "user"
+) -> tuple[WsFolder, int | None]:
     """Change the name of a folder; returns ``(folder, audit_id)``.
 
     Renaming to the name it already has changes nothing and records nothing
@@ -259,6 +264,7 @@ def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, in
                 conn,
                 action="ws_folder.rename",
                 label=f"目录改名 {row['name']} → {name}",
+                actor=actor,
                 undo={"version": UNDO_VERSION, "folder_id": folder_id, "prev_name": row["name"]},
             )
         folder = _folder_with_rank(conn, row)
@@ -267,7 +273,12 @@ def rename_folder(db: Database, folder_id: int, name: str) -> tuple[WsFolder, in
 
 
 def move_folder(
-    db: Database, folder_id: int, new_parent_id: int, position: int | None = None
+    db: Database,
+    folder_id: int,
+    new_parent_id: int,
+    position: int | None = None,
+    *,
+    actor: str = "user",
 ) -> tuple[WsFolder, int | None]:
     """Move and/or reorder a folder; returns ``(folder, audit_id)``.
 
@@ -300,6 +311,7 @@ def move_folder(
                 conn,
                 action="ws_folder.move",
                 label=f"移动目录 {row['name']}",
+                actor=actor,
                 undo={
                     "version": UNDO_VERSION,
                     "folder_id": folder_id,
@@ -388,7 +400,9 @@ def update_folder(
     return result, audit_id
 
 
-def delete_folder(db: Database, folder_id: int) -> tuple[int, int]:
+def delete_folder(
+    db: Database, folder_id: int, *, actor: str = "user"
+) -> tuple[int, int]:
     """Delete a folder with every folder below it and the items inside them.
 
     Resources left without any item are collected. Returns ``(items removed,
@@ -426,6 +440,7 @@ def delete_folder(db: Database, folder_id: int) -> tuple[int, int]:
             conn,
             action="ws_folder.delete",
             label=f"删除目录 {folder['name']}（{len(items)} 条）",
+            actor=actor,
             undo={
                 "version": UNDO_VERSION,
                 "folders": folders,
@@ -477,7 +492,11 @@ def add_item(db: Database, resource_id: int, folder_id: int = 0) -> tuple[WsItem
 
 
 def copy_resources(
-    db: Database, resource_ids: list[int], target_folder_id: int = 0
+    db: Database,
+    resource_ids: list[int],
+    target_folder_id: int = 0,
+    *,
+    actor: str = "user",
 ) -> CopyResult:
     """Copy resources into a workspace folder; ``resource_ids`` is deduplicated in order.
 
@@ -507,6 +526,7 @@ def copy_resources(
                 conn,
                 action="ws_item.copy",
                 label=f"复制 {len(run.item_ids)} 条到{_folder_path(conn, target_folder_id)}",
+                actor=actor,
                 undo={"version": UNDO_VERSION, "item_ids": run.item_ids, "folder_ids": []},
             )
         added = _item_rows(conn, _select_items(conn, run.item_ids))
@@ -518,6 +538,8 @@ def copy_source_folder(
     source_id: int,
     folder_id: int | None = None,
     target_folder_id: int = 0,
+    *,
+    actor: str = "user",
 ) -> CopyResult:
     """Copy what a source folder holds into a workspace folder, structure included.
 
@@ -546,6 +568,7 @@ def copy_source_folder(
                     f"从来源 {source['name']} 复制 {len(run.item_ids)} 条"
                     f"到{_folder_path(conn, target_folder_id)}"
                 ),
+                actor=actor,
                 undo={
                     "version": UNDO_VERSION,
                     "item_ids": run.item_ids,
@@ -720,7 +743,13 @@ def move_node(
         )
 
 
-def move_items(db: Database, item_ids: list[int], target_folder_id: int = 0) -> MoveResult:
+def move_items(
+    db: Database,
+    item_ids: list[int],
+    target_folder_id: int = 0,
+    *,
+    actor: str = "user",
+) -> MoveResult:
     """Move workspace items to the end of a workspace folder; ``item_ids`` is deduplicated.
 
     An unknown item id fails the whole request with 404 ``item_not_found``. When
@@ -778,13 +807,16 @@ def move_items(db: Database, item_ids: list[int], target_folder_id: int = 0) -> 
                 conn,
                 action="ws_item.move",
                 label=label,
+                actor=actor,
                 undo={"version": UNDO_VERSION, "moves": moves, "merged": merged},
             )
         moved = _item_rows(conn, _select_items(conn, moved_ids))
     return MoveResult(moved=moved, merged=len(merged))
 
 
-def remove_items(db: Database, item_ids: list[int]) -> RemoveResult:
+def remove_items(
+    db: Database, item_ids: list[int], *, actor: str = "user"
+) -> RemoveResult:
     """Take workspace items out of the workspace; unknown ids are ignored.
 
     Resources left without any item are collected. The database is backed up first
@@ -805,6 +837,7 @@ def remove_items(db: Database, item_ids: list[int]) -> RemoveResult:
             conn,
             action="ws_item.remove",
             label=f"移出工作区 {len(items)} 条",
+            actor=actor,
             undo={
                 "version": UNDO_VERSION,
                 "items": items,

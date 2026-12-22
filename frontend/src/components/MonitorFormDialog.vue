@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, reactive, ref, watch } from 'vue'
-import { ElMessage } from 'element-plus'
+import { ElMessage } from 'element-plus/es/components/message/index.mjs'
 import { api } from '../api'
 import { ApiError } from '../api/client'
 import type { MonitorMode, MonitorPreview, MonitorTaskView, ResourceRow } from '../api/types'
@@ -102,15 +102,19 @@ const currentModeDesc = computed(
   () => MODE_OPTIONS.find((m) => m.value === form.mode)?.desc ?? '',
 )
 
+let searchSeq = 0
+
 async function searchBookmarks(q = ''): Promise<void> {
+  const seq = ++searchSeq
   loadingResources.value = true
   try {
     const page = await api.resources.list({ q: q.trim() || undefined, limit: 40, offset: 0 })
+    if (seq !== searchSeq) return
     resourceOptions.value = page.items.filter((item) => item.url.startsWith('https://'))
   } catch (err) {
-    reportError(err)
+    if (seq === searchSeq) reportError(err)
   } finally {
-    loadingResources.value = false
+    if (seq === searchSeq) loadingResources.value = false
   }
 }
 
@@ -213,6 +217,12 @@ function validateDraft(): boolean {
   return true
 }
 
+const selectorNeedsPreview = computed(() => {
+  if (form.mode !== 'selector') return false
+  if (!isEdit.value || !props.editingTask) return true
+  return form.selector.trim() !== String(props.editingTask.config?.selector ?? '')
+})
+
 async function runPreview(): Promise<void> {
   if (previewing.value || saving.value || !validateDraft()) return
   clearPreview()
@@ -240,6 +250,10 @@ async function runPreview(): Promise<void> {
 
 async function submit(): Promise<void> {
   if (saving.value || previewing.value || !validateDraft()) return
+  if (selectorNeedsPreview.value && (!preview.value || !preview.value.matched)) {
+    ElMessage.warning('请先试抓并确认 CSS 区域能匹配到内容')
+    return
+  }
 
   saving.value = true
   try {
@@ -392,6 +406,7 @@ async function submit(): Promise<void> {
           clearable
         />
         <div class="mf-hint">支持标签、#id、.class、[attr=val]、后代空格、子代 &gt; 与逗号组合</div>
+        <div class="mf-hint">只解析网站返回的 HTML，不执行 JavaScript。动态渲染区域可能无法监控。</div>
       </el-form-item>
 
       <el-form-item v-if="form.mode === 'json_api'" label="JSON 字段路径（可选）">
@@ -412,21 +427,31 @@ async function submit(): Promise<void> {
           创建时将该网址加入本机授权白名单（允许后台定时抓取）
         </el-checkbox>
       </el-form-item>
+
+      <div class="mf-preview-card" role="status" aria-live="polite">
+        <div class="mf-preview-head">
+          <span class="mf-preview-title">试抓预览</span>
+          <el-button size="small" :loading="previewing" :disabled="saving" @click="runPreview">
+            立即试抓
+          </el-button>
+        </div>
+        <div class="mf-preview">
+          <template v-if="preview">
+            <strong :class="{ 'mf-warning': !preview.matched }">HTTP {{ preview.http_status }} · {{ preview.summary }}</strong>
+            <pre v-if="preview.sample">{{ preview.sample }}</pre>
+          </template>
+          <template v-else-if="previewError">
+            <span class="mf-warning">{{ previewError }}</span>
+            <el-button v-if="needsGrant" link type="primary" @click="authorize">授权网站</el-button>
+          </template>
+          <span v-else class="mf-preview-muted">
+            {{ previewing ? '正在抓取并解析…' : '试抓仅访问已授权网址，不保存结果。' }}
+          </span>
+        </div>
+      </div>
     </el-form>
 
     <template #footer>
-      <div class="mf-preview" role="status" aria-live="polite">
-        <template v-if="preview">
-          <strong :class="{ 'mf-warning': !preview.matched }">HTTP {{ preview.http_status }} · {{ preview.summary }}</strong>
-          <pre v-if="preview.sample">{{ preview.sample }}</pre>
-        </template>
-        <template v-else-if="previewError">
-          <span class="mf-warning">{{ previewError }}</span>
-          <el-button v-if="needsGrant" link type="primary" @click="authorize">授权网站</el-button>
-        </template>
-        <span v-else>{{ previewing ? '正在抓取并解析…' : '试抓仅访问已授权网址，不保存结果。' }}</span>
-      </div>
-      <el-button :loading="previewing" :disabled="saving" @click="runPreview">试抓预览</el-button>
       <el-button @click="emit('update:modelValue', false)">取消</el-button>
       <el-button type="primary" :loading="saving" :disabled="previewing" @click="submit">
         {{ isEdit ? '保存修改' : '创建监控' }}
@@ -447,12 +472,36 @@ async function submit(): Promise<void> {
   overflow-y: auto;
 }
 
+.mf-preview-card {
+  margin-top: var(--space-2);
+  padding: var(--space-3) var(--space-4);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg);
+}
+
+.mf-preview-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: var(--space-2);
+}
+
+.mf-preview-title {
+  font-size: var(--text-12);
+  font-weight: 600;
+  color: var(--text-2);
+}
+
 .mf-preview {
-  margin-bottom: var(--space-3);
   text-align: left;
-  font-size: var(--text-13);
+  font-size: var(--text-12);
   color: var(--text-2);
   overflow-wrap: anywhere;
+}
+
+.mf-preview-muted {
+  color: var(--text-3);
 }
 
 .mf-warning {

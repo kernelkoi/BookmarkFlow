@@ -19,7 +19,7 @@ async function dialog(previewMonitor, editingTask = null) {
   const modules = {
     vue, '../api/client': { ApiError },
     '../api': { api: { resources: { list: async () => ({ items: [] }) }, insights } },
-    'element-plus': { ElMessage: { warning() {}, success() {} } },
+    'element-plus/es/components/message/index.mjs': { ElMessage: { warning() {}, success() {} } },
     '../utils/ui': { reportError(error) { throw error } },
   }
   const exports = {}

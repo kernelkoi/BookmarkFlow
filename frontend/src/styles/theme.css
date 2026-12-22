@@ -181,9 +181,9 @@ p {
 /* ---- shared helpers ------------------------------------------------------ */
 
 .bf-serif {
-  font-family: var(--font-serif);
+  font-family: var(--font-sans);
   font-weight: 600;
-  letter-spacing: 0.01em;
+  letter-spacing: -0.01em;
 }
 
 .bf-num {
@@ -547,4 +547,19 @@ p {
 
 .el-overlay {
   background-color: var(--scrim);
+}
+
+/* Dark links use a lighter tone than solid controls. */
+html.dark .el-button--primary:not(.is-link):not(.is-text) {
+  --el-button-bg-color: #345ed5;
+  --el-button-border-color: #345ed5;
+  --el-button-hover-bg-color: #294fbd;
+  --el-button-hover-border-color: #294fbd;
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    transition-duration: 0.01ms !important;
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
 }

@@ -4,6 +4,7 @@ from fastapi import Request
 
 from app.db import Database
 from app.errors import ApiError
+from app.services.web.browser import BrowserRenderer
 from app.services.web.fetcher import SafeFetcher
 from app.settings import Settings
 
@@ -26,6 +27,11 @@ def get_fetcher(request: Request) -> SafeFetcher:
     """The controlled outbound HTTPS fetcher bound to ``app.state.fetcher``."""
     fetcher: SafeFetcher = request.app.state.fetcher
     return fetcher
+
+
+def get_browser_renderer(request: Request) -> BrowserRenderer:
+    """The optional Playwright renderer bound to the application lifecycle."""
+    return request.app.state.browser_renderer
 
 
 def get_scheduler(request: Request) -> object | None:

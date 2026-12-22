@@ -9,6 +9,7 @@ pub struct DesktopConfig {
     pub autostart: bool,
     pub native_notifications: bool,
     pub fetch_proxy_url: String,
+    pub export_dir: String,
 }
 
 impl Default for DesktopConfig {
@@ -18,8 +19,32 @@ impl Default for DesktopConfig {
             autostart: false,
             native_notifications: true,
             fetch_proxy_url: String::new(),
+            export_dir: String::new(),
         }
     }
+}
+
+fn check_export_dir(raw: &str, create: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let path = Path::new(trimmed);
+    if !path.is_absolute() {
+        return Err("导出默认文件夹必须是绝对路径".to_string());
+    }
+    if create {
+        fs::create_dir_all(path).map_err(|e| format!("无法创建导出默认文件夹：{e}"))?;
+    }
+    let meta = fs::metadata(path).map_err(|e| format!("无法访问导出默认文件夹：{e}"))?;
+    if !meta.is_dir() {
+        return Err("导出默认路径不是文件夹".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn validate_export_dir(raw: &str) -> Result<String, String> {
+    check_export_dir(raw, true)
 }
 
 pub fn validate_local_proxy_url(raw: &str) -> Result<String, String> {
@@ -95,6 +120,8 @@ pub fn load_config() -> DesktopConfig {
     };
     let mut cfg = serde_json::from_str::<DesktopConfig>(&raw).unwrap_or_default();
     cfg.fetch_proxy_url = validate_local_proxy_url(&cfg.fetch_proxy_url).unwrap_or_default();
+    // A folder that was deleted or made inaccessible falls back to the system Downloads folder.
+    cfg.export_dir = check_export_dir(&cfg.export_dir, false).unwrap_or_default();
     cfg
 }
 
@@ -141,6 +168,7 @@ mod tests {
         assert!(!cfg.autostart);
         assert!(cfg.native_notifications);
         assert!(cfg.fetch_proxy_url.is_empty());
+        assert!(cfg.export_dir.is_empty());
     }
 
     #[test]
@@ -151,6 +179,24 @@ mod tests {
         assert!(cfg.autostart);
         assert!(cfg.native_notifications);
         assert!(cfg.fetch_proxy_url.is_empty());
+        assert!(cfg.export_dir.is_empty());
+    }
+
+    #[test]
+    fn export_dir_requires_absolute_existing_directory() {
+        assert_eq!(validate_export_dir("").unwrap(), "");
+        assert_eq!(validate_export_dir("   ").unwrap(), "");
+
+        let dir = unique_temp_dir("export");
+        let expected = dir.to_string_lossy().to_string();
+        assert_eq!(validate_export_dir(&expected).unwrap(), expected);
+        assert!(validate_export_dir("relative/folder").is_err());
+
+        let file = dir.join("not-a-dir.txt");
+        fs::write(&file, b"x").expect("write sentinel");
+        assert!(validate_export_dir(&file.to_string_lossy()).is_err());
+        assert!(check_export_dir(&dir.join("missing").to_string_lossy(), false).is_err());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

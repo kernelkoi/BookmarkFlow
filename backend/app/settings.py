@@ -24,6 +24,7 @@ class Settings:
     max_upload_mb: int = 50
     backup_keep: int = 20
     insights_enabled: bool = False
+    mcp_write_enabled: bool = False
     allowed_fetch_urls: tuple[str, ...] = ()
     fetch_proxy_url: str | None = None
     fetch_timeout_seconds: float = 10.0
@@ -97,6 +98,7 @@ def load_settings() -> Settings:
         max_upload_mb=_load_int(env, "MAX_UPLOAD_MB", 50),
         backup_keep=_load_int(env, "BACKUP_KEEP", 20),
         insights_enabled=_load_bool(env, "INSIGHTS_ENABLED", False),
+        mcp_write_enabled=_load_bool(env, "MCP_WRITE_ENABLED", False),
         allowed_fetch_urls=_load_url_list(env, "ALLOWED_FETCH_URLS"),
         fetch_proxy_url=_load_local_proxy(env, "FETCH_PROXY"),
         monitor_scheduler_enabled=_load_bool(env, "MONITOR_SCHEDULER_ENABLED", True),

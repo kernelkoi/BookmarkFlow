@@ -373,7 +373,7 @@ def workspace_stats(db) -> StatsOut
 
 | 方法 | 路径 | 出入参 |
 | --- | --- | --- |
-| GET | `/api/resources` | `?q=&source_id=&in_workspace=&limit=&offset=` → `Page[ResourceRow]` |
+| GET | `/api/resources` | `?q=&source_id=&in_workspace=&duplicates_only=&limit=&offset=` → `Page[ResourceRow]` |
 | POST | `/api/resources` | `{url, title?, folder_id?}` → `ResourceDetail`，201；地址已存在返回 409 `url_exists`，`detail` 带 `id` |
 | GET | `/api/resources/{id}` | `ResourceDetail` |
 | PATCH | `/api/resources/{id}` | `{title?, url?}` → `ResourceDetail` |
@@ -383,6 +383,8 @@ def workspace_stats(db) -> StatsOut
 `folder_id` 在 `POST /api/resources` 里省略或为 null 表示只建资源、不进工作区；`0` 表示工作区根。
 
 导出 `scope="source"` 时 `source_id` 必填；`folder_id` 可把范围缩到一个来源目录（`0` 为来源根）。快照里的书签按来源记录的原地址输出；缺失原地址的条目会用资源当前地址替代，响应头 `X-BookmarkFlow-Original-URL-Missing` 始终携带被替代的条数（`"0"` 表示全部是来源自己的地址）。未给 `allow_incomplete: true` 且条数大于 0 时返回 409 `source_fields_unknown`，`detail.missing_url_count` 给出条数；给定 `expected_revision` 与当前修订号不符返回 409 `source_snapshot_changed`（旧库来源没有修订号，任何期望值都视为过期，应省略）。工作区四种旧范围（`workspace`、`folder`、`items`、`resources`）不读取来源数据，因此同一请求里给出 `source_id` 会返回 400 `source_id_requires_source_scope`，而不是被静默忽略；不传 `source_id` 时行为与下载契约不变。`items` 按工作区条目 id 导出，`resources` 按资源 id 导出，均按给定 id 顺序输出平面书签，未知 id 忽略。
+
+前端在每次导出保存成功后统一提示保存位置与文件名（`workspace`/`folder`/`source` 即使没有计数响应头也给出成功提示）。桌面端经由 `save_export_file` 命令把导出内容写入 `desktop-config.json` 的 `export_dir`（「应用设置 → 桌面运行 → 默认导出文件夹」可选择或恢复默认；为空时使用系统下载文件夹）；保存前校验目录可写，文件名清理非法字符，遇到同名文件追加 ` (n)` 序号而不覆盖。
 
 ### 6.5 数据结构
 
@@ -436,16 +438,19 @@ BackupInfo      filename, size_bytes, created_at
 
 ## 8. 前端设计
 
-路由：`/workspace` 工作台、`/resources` 资源管理、`/search` 智能检索。`/` 跳转到 `/workspace`。
+首页与旧地址 `/workspace` 均跳转到 `/resources?view=all`。无书签且无导入来源时展示首次导入引导。统一侧栏提供全部书签、导入书签（`/import`）、网站监控（`/monitors`）、更新消息（`/monitors?tab=updates`）、操作记录（`/history`）和设置。监控与消息仅在网页洞察开启时显示。保留 `/search?q=...` 和 `/notifications` 兼容跳转。
+
+应用壳负责侧栏、窗口按钮、全局快捷搜索与撤销。资源视图长期挂载目录树，通过 Teleport 放入侧栏。切换工具时仅替换右侧操作区，书签快捷键仅在书签页面生效。保存主题、列表密度、侧栏折叠及目录展开偏好，不改变服务端存储。桌面窄窗口允许折叠侧栏，宽度低于 720px 时切换为抽屉导航。
+
 界面文字用中文。资源标题、地址等一律按纯文本渲染，不使用 `v-html`。
 
 ### 8.1 资源管理页
 
 左侧面板自上而下：
 
-1. 「全部资源 (N)」：伪节点，右侧列表保持按资源归并的平面视图。
-2. 「工作区」：可编辑目录树的根，直属条目即「未整理」。
-3. 「来源」：每个来源是一棵只读目录树的根。
+1. 「全部书签」：主导航入口，右侧列表按资源归并，可筛选未分类或跨来源重复书签。
+2. 「我的文件夹」：可编辑的工作区目录树，根节点加号创建顶层文件夹，右键目录可以新建子文件夹。
+3. 「导入来源」：每个来源是一棵只读目录树的根，管理入口打开导入页。
 
 节点标签带条目数。右侧是工具栏、面包屑、提示条、表格和分页/加载更多。
 
@@ -499,9 +504,11 @@ BackupInfo      filename, size_bytes, created_at
 - 「书签 HTML 文件」：可拖入的多文件选择区。
 - 点「导入」后按来源逐条显示结果：新建或替换、目录数、条目数、新资源数、跳过及原因。
 
-### 8.3 工作台
+普通新来源成功导入且无跳过项时，自动进入全部书签。重新导入、部分失败或跳过时保留结果供用户核对。本次运行期间可以在导入页查看最近一次导入报告。
 
-四张统计卡（资源总数、工作区条目、来源数、跨来源重复）、来源表（名称、条目数、导入时间、重新导入、移除）、最近操作（只有栈顶一条显示「撤销」）、MCP 服务卡（接入地址，可复制）。
+### 8.3 来源管理与操作记录
+
+导入页提供书签统计与来源管理，包括条目数、导入时间、重新导入和移除。操作记录页保留最近操作、可撤销栈顶及监控提醒。侧栏底部的设置包含外观与显示、桌面运行、备份与恢复、监控与安全、通知设置和开发者 MCP。根据运行环境和功能开关显示适用选项。
 
 ### 8.4 智能检索与资源详情
 

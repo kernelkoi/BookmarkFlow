@@ -512,11 +512,13 @@ def remove_source(db: Database, source_id: int) -> str | None:
 
 def list_sources(db: Database) -> list[SourceInfo]:
     """All sources in creation order."""
-    conn = db.connect()
-    try:
-        return [_source_info(row) for row in conn.execute(f"{_SOURCE_SQL} ORDER BY s.id")]
-    finally:
-        conn.close()
+    with db.read_snapshot() as conn:
+        return read_sources(conn)
+
+
+def read_sources(conn: sqlite3.Connection) -> list[SourceInfo]:
+    """Read all sources on an existing snapshot."""
+    return [_source_info(row) for row in conn.execute(f"{_SOURCE_SQL} ORDER BY s.id")]
 
 
 def get_source(db: Database, source_id: int) -> SourceInfo:

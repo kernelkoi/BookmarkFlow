@@ -292,6 +292,62 @@ def test_legacy_source_export_demands_explicit_degradation(
     assert sorted(_addresses(all_degraded.content)) == current
 
 
+def test_list_resources_duplicates_only_matches_stats_and_composes(client: TestClient) -> None:
+    source_a = (
+        b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>"
+        b'<DT><A HREF="https://example.com/shared">Shared Guide</A>'
+        b'<DT><A HREF="https://example.com/same-source-twice">Same Source First</A>'
+        b'<DT><A HREF="https://example.com/same-source-twice">Same Source Second</A>'
+        b'<DT><A HREF="https://example.com/unique-a">Unique A</A>'
+        b"</DL>"
+    )
+    source_b = (
+        b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>"
+        b'<DT><A HREF="https://example.com/shared">Shared Mirror</A>'
+        b'<DT><A HREF="https://example.com/shared-filed">Shared Filed</A>'
+        b"</DL>"
+    )
+    source_c = (
+        b"<!DOCTYPE NETSCAPE-Bookmark-file-1><DL>"
+        b'<DT><A HREF="https://example.com/shared-filed">Shared Filed Again</A>'
+        b"</DL>"
+    )
+    for name, payload in (("a.html", source_a), ("b.html", source_b), ("c.html", source_c)):
+        res = client.post(
+            "/api/sources/import-html", files=[("files", (name, payload, "text/html"))]
+        )
+        assert res.status_code == 200 and res.json()["reports"][0]["ok"] is True
+
+    all_dups = client.get("/api/resources", params={"duplicates_only": "true"}).json()
+    stats = client.get("/api/stats").json()
+    assert all_dups["total"] == stats["duplicates_cross_source"] == 2
+    dup_urls = {row["url"] for row in all_dups["items"]}
+    assert dup_urls == {"https://example.com/shared", "https://example.com/shared-filed"}
+
+    # Put one duplicate into workspace and verify composition with in_workspace, q, and pagination.
+    filed_id = next(
+        row["id"] for row in all_dups["items"] if row["url"] == "https://example.com/shared-filed"
+    )
+    assert (
+        client.post(
+            "/api/workspace/items", json={"resource_id": filed_id, "folder_id": 0}
+        ).status_code
+        == 201
+    )
+
+    unfiled_dups = client.get(
+        "/api/resources", params={"duplicates_only": "true", "in_workspace": "false"}
+    ).json()
+    assert unfiled_dups["total"] == 1
+    assert [row["url"] for row in unfiled_dups["items"]] == ["https://example.com/shared"]
+
+    searched_dups = client.get(
+        "/api/resources", params={"duplicates_only": "true", "q": "Filed", "limit": 1, "offset": 0}
+    ).json()
+    assert searched_dups["total"] == 1
+    assert [row["url"] for row in searched_dups["items"]] == ["https://example.com/shared-filed"]
+
+
 def _collect_titles(node: Any, out: list[str]) -> None:
     """Everything bookmark-like under ``node``, for comparing an export with its source."""
     if hasattr(node, "url"):
