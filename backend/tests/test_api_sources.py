@@ -329,6 +329,54 @@ def test_scan_imports_the_asked_profiles(
     assert [source["id"] for source in client.get("/api/sources").json()] == [1, 2]
 
 
+UNDCODED_BYTES = b"\x81\x30\x81\x30\x81\x30"
+
+
+def test_scan_reports_an_undecodable_file_without_500(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    root = client.app.state.settings.browser_base_dir / "Google/Chrome/User Data"
+    (root / "Bad" / "Bookmarks").parent.mkdir(parents=True)
+    (root / "Bad" / "Bookmarks").write_bytes(UNDCODED_BYTES)
+    targets = [{"kind": "chrome", "profile": "Bad"}, {"kind": "chrome", "profile": "Default"}]
+    response = client.post("/api/sources/scan", json={"targets": targets})
+    assert response.status_code == 200
+    reports = response.json()["reports"]
+    assert [report["ok"] for report in reports] == [False, True]
+    [bad, good] = reports
+    assert bad["source_id"] == 0
+    assert bad["error_code"] == "import_failed"
+    assert "编码无法识别" in bad["error"] and "Chrome · Bad" in bad["error"]
+    assert "写入来源失败" not in bad["error"]
+    assert good["items"] == 7
+    assert [source["id"] for source in client.get("/api/sources").json()] == [good["source_id"]]
+
+
+def test_discover_shows_the_encoding_failure_of_a_profile(
+    client: TestClient, make_browser: MakeBrowser, fixture_bytes: FixtureBytes
+) -> None:
+    install_browsers(client, make_browser, fixture_bytes)
+    root = client.app.state.settings.browser_base_dir / "Google/Chrome/User Data"
+    (root / "Bad" / "Bookmarks").parent.mkdir(parents=True)
+    (root / "Bad" / "Bookmarks").write_bytes(UNDCODED_BYTES)
+    response = client.get("/api/sources/discover")
+    assert response.status_code == 200
+    browsers = response.json()["browsers"]
+    assert [profile["profile"] for profile in browsers[0]["profiles"]] == [
+        "Bad",
+        "Default",
+        "Profile 1",
+    ]
+    assert browsers[0]["profiles"][0] == {
+        "profile": "Bad",
+        "profile_name": "Bad",
+        "bookmark_count": 0,
+        "skip_reason": "encoding_failed",
+    }
+    assert "skip_reason" not in browsers[0]["profiles"][1]
+
+
 def test_scan_without_targets_changes_nothing(client: TestClient) -> None:
     response = client.post("/api/sources/scan", json={"targets": []})
     assert response.status_code == 200

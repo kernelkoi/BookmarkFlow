@@ -21,6 +21,7 @@ from app.services.library.chrome_reader import (
     resolve_target,
     webkit_time_to_iso,
 )
+from app.services.library.sources import import_browser_targets
 from app.services.library.types import ParsedFolder, ParsedNode
 
 CHROME_DEFAULT = "chrome_default.json"
@@ -335,6 +336,73 @@ def test_unreadable_file_raises_browser_busy(
     assert (exc_info.value.status_code, exc_info.value.code) == (409, "browser_busy")
     assert "Chrome" in exc_info.value.message
     assert discover(db) == []  # discovery quietly leaves it out
+
+
+GB18030_DOC = {
+    "checksum": 12345,
+    "roots": {
+        "bookmark_bar": {
+            "type": "folder",
+            "name": "书签栏",
+            "children": [
+                {
+                    "type": "url",
+                    "url": "https://example.org/gbk/",
+                    "name": "GBK 书签",
+                    "date_added": "13344473600000000",
+                }
+            ],
+        }
+    },
+}
+# Neither valid UTF-8 nor a valid GB18030 sequence.
+UNDCODED_BYTES = b"\x81\x30\x81\x30\x81\x30"
+
+
+def test_gbk_bookmarks_file_is_decoded_and_imported(
+    make_db, make_browser, fixture_bytes
+) -> None:
+    db = make_db()
+    make_browser(
+        db.settings.browser_base_dir,
+        "chrome",
+        {"Default": json.dumps(GB18030_DOC, ensure_ascii=False).encode("gb18030")},
+        {"profile": {"info_cache": {"Default": {"name": "GBK 资料"}}}},
+    )
+    discovered = discover(db)
+    assert [profile.bookmark_count for profile in discovered] == [1]
+    assert discovered[0].skip_reason is None
+    assert discovered[0].profile_name == "GBK 资料"
+    parsed = read_browser_target(db, BrowserTarget("chrome", "Default"))
+    assert describe(parsed.roots[0].children)[0].endswith("GBK 书签")
+    [report] = import_browser_targets(db, [BrowserTarget("chrome", "Default")])
+    assert report.ok and report.items == 1 and report.folders == 1
+
+
+def test_undecodable_bookmarks_file_is_reported_not_silently_skipped(
+    make_db, make_browser, fixture_bytes
+) -> None:
+    db = make_db()
+    make_browser(
+        db.settings.browser_base_dir,
+        "chrome",
+        {"Default": UNDCODED_BYTES, "Profile 1": fixture_bytes(CHROME_DEFAULT)},
+        {
+            "profile": {
+                "info_cache": {
+                    "Default": {"name": "坏编码"},
+                    "Profile 1": {"name": "好资料"},
+                }
+            }
+        },
+    )
+    discovered = discover(db)
+    assert [profile.profile for profile in discovered] == ["Default", "Profile 1"]
+    assert discovered[0].skip_reason == "encoding_failed"
+    assert discovered[0].bookmark_count == 0
+    assert discovered[0].profile_name == "坏编码"
+    assert discovered[1].skip_reason is None
+    assert discovered[1].bookmark_count == 8
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="exclusive sharing is Windows specific")
