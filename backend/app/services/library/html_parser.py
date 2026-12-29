@@ -198,7 +198,11 @@ class _Parser:
                 self._finish_capture()
                 return
             if name not in _STRUCTURAL_TAGS:
-                return  # Nested markup inside a title; the text run goes on.
+                # Inline markup (bold/italic …) inside a title is flattened:
+                # its tag text joins the title instead of ending the capture.
+                if not name.startswith("/"):
+                    self.capture.parts.append(name)
+                return
             self._finish_capture()
         if name in _TITLE_TAGS or name == "dt":
             # A new entry starts, so a folder still waiting for its <DL> stays empty.
