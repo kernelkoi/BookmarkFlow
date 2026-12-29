@@ -1,12 +1,11 @@
 // Run only through tests/ui_smoke.py against the temporary app it creates.
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
+import { chromium } from 'playwright'
 
 const origin = process.env.BOOKMARKFLOW_UI_TEST_ORIGIN
 assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/)
-const { chromium } = createRequire(import.meta.url)('playwright')
-const browser = await chromium.launch({ channel: 'chrome', headless: true })
+const browser = await chromium.launch({ headless: true })
 const page = await browser.newPage({ viewport: { width: 1440, height: 920 }, serviceWorkers: 'block' })
 page.setDefaultTimeout(8000)
 const errors = []
