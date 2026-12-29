@@ -42,7 +42,7 @@ def list_sources(db: Annotated[Database, Depends(get_db)]) -> list[SourceInfoOut
     return [SourceInfoOut.model_validate(source) for source in sources.list_sources(db)]
 
 
-@router.get("/sources/discover")
+@router.get("/sources/discover", response_model_exclude_none=True)
 def discover(db: Annotated[Database, Depends(get_db)]) -> DiscoverOut:
     """Browser profiles that own bookmarks, grouped by browser.
 
@@ -58,6 +58,7 @@ def discover(db: Annotated[Database, Depends(get_db)]) -> DiscoverOut:
                 profile=profile.profile,
                 profile_name=profile.profile_name,
                 bookmark_count=profile.bookmark_count,
+                skip_reason=profile.skip_reason,
             )
         )
     return DiscoverOut(browsers=list(groups.values()))
@@ -162,7 +163,7 @@ def remove_source(db: Annotated[Database, Depends(get_db)], source_id: SourceId)
 def _reports(reports: list[ImportReport]) -> list[ImportReportOut]:
     results = [ImportReportOut.model_validate(report) for report in reports]
     for result in results:
-        if result.error_code == "import_failed":
+        if result.error_code == "import_failed" and "编码无法识别" not in (result.error or ""):
             # Unexpected filesystem/database exceptions can contain local paths.
             result.error = "写入来源失败，请检查本地存储后重试"
     return results

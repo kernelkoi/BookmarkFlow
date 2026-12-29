@@ -329,11 +329,16 @@ class HistoryOut(OutModel):
 
 
 class BrowserProfileOut(OutModel):
-    """A browser profile that owns bookmarks."""
+    """A browser profile that owns bookmarks.
+
+    ``skip_reason`` appears only for a profile whose file could not be decoded;
+    a healthy profile keeps the historical three-field shape.
+    """
 
     profile: str
     profile_name: str
     bookmark_count: int
+    skip_reason: str | None = None
 
 
 class DiscoveredBrowserOut(OutModel):

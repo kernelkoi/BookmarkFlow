@@ -18,7 +18,9 @@ from app.errors import ApiError, conflict, invalid, not_found
 from app.services.audit import UNDO_VERSION, clear_undo_stack, record
 from app.services.backup import create_backup
 from app.services.library.chrome_reader import (
+    ENCODING_FAILURE_TEXT,
     BrowserTarget,
+    EncodingNotDecodable,
     read_browser_target,
     resolve_target,
 )
@@ -157,31 +159,62 @@ def import_browser_targets(
                 f"一次导入里重复出现了同一个浏览器配置：{target.kind} / {target.profile}",
             )
         seen.add(key)
-    prepared = []
+    # One entry per target, in request order: ``parsed`` is None for a profile
+    # whose bookmarks file is neither UTF-8 nor GB18030, and ``message`` then
+    # carries the explicit failure report instead of a partial parse.
+    prepared: list[tuple[BrowserTarget, ParsedSource | None, str, str, str]] = []
     for target in targets:
-        parsed = read_browser_target(db, target)
+        try:
+            parsed = read_browser_target(db, target)
+        except EncodingNotDecodable:
+            name, location, _ = resolve_target(db, target)
+            prepared.append(
+                (
+                    target,
+                    None,
+                    name,
+                    location,
+                    f"{name}：{ENCODING_FAILURE_TEXT}",
+                )
+            )
+            continue
         name, location, _ = resolve_target(db, target)
-        prepared.append((target, parsed, name, location))
+        prepared.append((target, parsed, name, location, ""))
     _preflight_replacements(
         db,
         [
             (parsed, target.kind, location, target.profile)
-            for target, parsed, _, location in prepared
+            for target, parsed, _, location, _ in prepared
+            if parsed is not None
         ],
         allow_empty_replace=allow_empty_replace,
     )
-    return [
-        _import_or_report(
-            db,
-            parsed,
-            kind=target.kind,
-            name=name,
-            location=location,
-            profile=target.profile,
-            allow_empty_replace=allow_empty_replace,
+    reports = []
+    for target, parsed, name, location, message in prepared:
+        if parsed is None:
+            reports.append(
+                _failed_report(
+                    target.kind,
+                    name,
+                    location,
+                    target.profile,
+                    message,
+                    "import_failed",
+                )
+            )
+            continue
+        reports.append(
+            _import_or_report(
+                db,
+                parsed,
+                kind=target.kind,
+                name=name,
+                location=location,
+                profile=target.profile,
+                allow_empty_replace=allow_empty_replace,
+            )
         )
-        for target, parsed, name, location in prepared
-    ]
+    return reports
 
 
 def _import_or_report(
