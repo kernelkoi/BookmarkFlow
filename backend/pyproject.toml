@@ -8,7 +8,7 @@ dependencies = [
     "uvicorn[standard]>=0.30",
     "httpx>=0.27",
     "python-multipart>=0.0.10",
-    "mcp>=1.26,<2",
+    "mcp>=1.26,<3",
 ]
 
 # 按阶段注入的重依赖（技术选型 §1.4）：用到时 `uv sync --extra <name>`
