@@ -67,3 +67,70 @@ jobs:
       - name: Frontend checks
         run: ./scripts/quality.ps1 -Mode Full -Scope Frontend
 
+  desktop-artifacts:
+    name: Desktop artifacts (sidecar + NSIS resources)
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.8'
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - uses: actions/setup-node@v5
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: Install locked frontend dependencies
+        working-directory: frontend
+        run: npm ci --no-audit --no-fund
+      - name: Build frontend dist
+        working-directory: frontend
+        run: npm run build
+      - name: Build frozen sidecar (PyInstaller onefile)
+        run: >
+          uv run --project backend --with pyinstaller pyinstaller
+          --onefile --clean
+          --name bookmarkflow-backend
+          --distpath desktop/src-tauri/binaries
+          --workpath $env:TEMP\bookmarkflow-ci-pyinstaller-work
+          --specpath $env:TEMP\bookmarkflow-ci-pyinstaller-spec
+          --paths backend
+          --collect-submodules uvicorn
+          --collect-submodules fastapi
+          --collect-submodules starlette
+          --collect-submodules mcp.server
+          --collect-submodules mcp.shared
+          --collect-submodules mcp.types
+          --exclude-module mcp.cli
+          --collect-data certifi
+          --collect-submodules app
+          backend/app/__main__.py
+      - name: Verify frozen sidecar and NSIS resources
+        run: ./scripts/ci-desktop-artifacts.ps1
+
+  desktop:
+    name: Desktop Rust quality
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Ensure frontendDist placeholder for Tauri check
+        run: |
+          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
+          Set-Content -Path frontend/dist/index.html -Value '<!doctype html>' -Encoding Ascii
+      - name: Rust format check
+        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
+      - name: Cargo check (locked)
+        run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Cargo clippy (locked)
+        run: cargo clippy --locked --all-targets --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Cargo test (locked)
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
