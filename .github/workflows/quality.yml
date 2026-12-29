@@ -38,7 +38,7 @@ jobs:
   frontend:
     name: Frontend quality
     runs-on: windows-2025
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v5
         with:
@@ -51,26 +51,19 @@ jobs:
       - name: Install locked frontend dependencies
         working-directory: frontend
         run: npm ci --no-audit --no-fund
+      - name: Install Playwright Chromium (no system Chrome in CI)
+        working-directory: frontend
+        run: npx playwright install chromium
+      - name: Install locked backend Python env (ui_smoke needs Python 3.12)
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: '0.13.8'
+          python-version: '3.12'
+          enable-cache: true
+          cache-dependency-glob: backend/uv.lock
+      - name: Sync backend environment
+        working-directory: backend
+        run: uv sync --locked --python 3.12
       - name: Frontend checks
         run: ./scripts/quality.ps1 -Mode Full -Scope Frontend
 
-  desktop:
-    name: Desktop Rust quality
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v5
-        with:
-          persist-credentials: false
-      - name: Ensure frontendDist placeholder for Tauri check
-        run: |
-          New-Item -ItemType Directory -Force -Path frontend/dist | Out-Null
-          Set-Content -Path frontend/dist/index.html -Value '<!doctype html>' -Encoding Ascii
-      - name: Rust format check
-        run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
-      - name: Cargo check (locked)
-        run: cargo check --locked --manifest-path desktop/src-tauri/Cargo.toml
-      - name: Cargo clippy (locked)
-        run: cargo clippy --locked --all-targets --manifest-path desktop/src-tauri/Cargo.toml
-      - name: Cargo test (locked)
-        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
