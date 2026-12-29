@@ -53,7 +53,7 @@ claude mcp add --transport http bookmarkflow http://127.0.0.1:8000/agent/mcp
 
 ## 三、可用工具
 
-五个工具全部只读，实现见 `backend/app/mcp/server.py`。
+BookmarkFlow 默认注册 **5 个只读工具**（浏览来源与检索书签），实现见 `backend/app/mcp/server.py`：
 
 | 工具 | 参数 | 返回 |
 | --- | --- | --- |
@@ -63,7 +63,20 @@ claude mcp add --transport http bookmarkflow http://127.0.0.1:8000/agent/mcp
 | `search_bookmarks` | `query`（空格分隔的关键词，空串按最新优先）、`limit`（1–50，默认 10） | 每条书签：`id`（资源 id）、`title`（无标题时用地址）、`url`、`sources`（来源名）、`folders`（最多 3 条路径）、`in_workspace` |
 | `get_bookmark` | `url_or_id`（书签地址或 `search_bookmarks` 返回的数字 id） | 同上的单条完整字段，另加 `added_at`（UTC 或 null）；找不到返回 `{"error": "not found"}` |
 
-没有写工具：MCP 端不新增、移动、删除或导入书签。
+**Web 端默认（`insights_enabled=False`）就是上面这 5 个只读工具，没有任何写工具**：MCP 端不新增、移动、删除或导入书签。
+
+**开启网页洞察（`insights_enabled=True`）后额外注册 4 个只读工具**（均不触发外联抓取、不返回服务端配置）：
+
+| 工具 | 参数 | 返回 |
+| --- | --- | --- |
+| `get_page_snapshot` | `resource_id`（必填） | 该书签资源的缓存网页快照与访问健康状态；没有活跃快照返回 `{"error": "not found"}` |
+| `get_knowledge_cards` | `resource_id`（必填） | 该资源活跃快照的已验证知识卡片：方法（如 `offline_excerpt`）、摘要、标签与原文引用 |
+| `search_page_content` | `query`（关键词）、`limit`（1–50，默认 10） | 缓存的网页标题与正文关键词命中片段，并附每条书签的原始来源 |
+| `list_monitor_updates` | `task_id`（可选）、`limit`（1–50，默认 20） | 活跃监控任务与最近变更事件 |
+
+**桌面应用**：sidecar 固定注入 `BOOKMARKFLOW_INSIGHTS_ENABLED=true`（`desktop/src-tauri/src/backend.rs`），因此桌面版基础连接即注册上表全部 **9 个只读工具**；Web 端需自行开启网页洞察才有这 4 个。
+
+**写工具**：由 `mcp_write_enabled` 控制，**默认关闭**，默认状态下 Agent 不可写（注册工作区整理类写工具需显式开启）。
 
 `list_folders` 默认只返回前 50 个目录，`limit` 超过 500 时按 500 截断；`limit <= 0` 返回空列表，`offset` 为负按 0 处理，`offset` 超出 SQLite 整数范围返回空页。每次调用独立读取当前快照，多次翻页**不保证是同一修订**：翻页期间来源重新导入或目录变化可能使后续页的行移动或遗漏，需要稳定视图时请重新从 `offset=0` 读取，或改用带 `expected_revision` 的 `list_children`。
 
@@ -71,7 +84,9 @@ claude mcp add --transport http bookmarkflow http://127.0.0.1:8000/agent/mcp
 
 MCP 的自动化测试在 `backend/tests/test_mcp.py`，它会在临时目录里启动一个真实的 HTTP 服务，
 用官方 MCP 客户端的 Streamable HTTP 传输连接 `/agent/mcp`，检查 `initialize`、`tools/list`
-与五个工具的参数/返回结构。
+与默认五个只读工具（开启网页洞察后合计九个只读工具）的参数/返回结构。
+该测试只证明**服务端协议契约**；真实 Cursor、Claude Desktop 等 MCP 客户端的连接与使用
+**未验证**。
 
 ```bash
 cd E:\code_project\claude\BookmarkFlow\backend
@@ -87,7 +102,8 @@ curl http://127.0.0.1:8000/api/health
 ```
 
 返回 `{"status":"ok",...}` 后，把上面「二、AI Agent 接入配置」里的
-`http://127.0.0.1:8000/agent/mcp` 配给客户端即可；客户端刷新后应能看到五个只读工具。
+`http://127.0.0.1:8000/agent/mcp` 配给客户端即可；Web 默认连接后客户端应能看到五个只读工具，
+桌面应用（sidecar 固定开启网页洞察）应能看到全部九个只读工具；真实客户端的实际连接**未验证**。
 
 ## 五、比赛演示建议流程
 

@@ -5,6 +5,10 @@ Run BookmarkFlow quality checks without updating dependencies or touching runtim
 Use -Mode Quick, Full, Critical, Release, Risk, or Help. Full can be split with
 -Scope Backend or Frontend. Set UV_PROJECT_ENVIRONMENT in the calling shell if
 using an external Python 3.12 environment. This script does not source uv-local.ps1.
+In Full runs with a frontend scope, the gate also installs the Playwright managed
+Chromium and runs the opt-in UI smoke (tests/ui_smoke.py) against the temporary
+app; a missing Playwright package, missing browser, browser launch failure, a
+failing smoke or a missing Python 3.12 is a hard FAIL, never a silent skip.
 .PARAMETER BaseRef
 Risk only: also review committed paths since the merge base with this ref.
 #>
@@ -163,6 +167,17 @@ try {
     $built = Invoke-Check 'Vite build' $frontend $nodePath @(
         'node_modules/vite/bin/vite.js', 'build', '--outDir', $env:BOOKMARKFLOW_RELEASE_DIST, '--emptyOutDir'
     ) $buildSkip
+    # UI smoke gate: Full + frontend scope only. Every prerequisite is a hard
+    # failure, never a skip: the Playwright package must exist, its managed
+    # Chromium must be installed and launch, and the smoke must pass.
+    $browserSkip = if ($frontendSkip) { $frontendSkip } elseif ($Mode -ne 'Full') { 'mode' }
+    $null = Invoke-Check 'Playwright Chromium' $frontend $nodePath @(
+        'node_modules/playwright/cli.js', 'install', 'chromium'
+    ) $browserSkip
+    $uiSmokeSkip = if ($frontendSkip) { $frontendSkip } elseif ($Mode -ne 'Full') { 'mode' }
+    $null = Invoke-Check 'UI smoke' $backend $python ($pythonArgs + @(
+        '-m', 'pytest', 'tests/ui_smoke.py', '--basetemp', (Join-Path $temp 'ui-smoke')
+    )) $uiSmokeSkip
     $releaseSkip = if ($Mode -ne 'Release') { 'mode' } elseif ($pytestSkip) { $pytestSkip } `
         elseif (-not $built) { 'build failed' }
     $null = Invoke-Check 'Release smoke' $backend $python ($pytest + @(
