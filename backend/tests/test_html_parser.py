@@ -287,6 +287,54 @@ def test_firefox_export(fixture_bytes) -> None:
     assert source.skipped == {}
 
 
+def test_inline_markup_inside_a_title_keeps_its_text() -> None:
+    # A non-structural inline tag inside a title is flattened, not dropped:
+    # <A HREF="https://example.com/">a<b>c</A> keeps every character.
+    source = parse_bookmark_html(
+        '<DL><p><DT><A HREF="https://example.com/a" ADD_DATE="1700000000">a<b>c</A>'
+        '<DT><A HREF="https://example.com/b">a<b><i>x</i>y</b>c</A>'
+        "</DL>"
+    )
+    assert [(item.url, item.title) for item in source.roots] == [
+        ("https://example.com/a", "abc"),
+        ("https://example.com/b", "abixyc"),
+    ]
+    assert source.skipped == {}
+
+
+def test_structural_tags_inside_a_title_still_end_it() -> None:
+    # dt/dl/dd/hr/h3/a (and </a>) are Netscape structure, not inline decoration:
+    # they keep ending the current title exactly as before the flattening fix.
+    source = parse_bookmark_html(
+        '<DL><p><DT><A HREF="https://example.com/dt">a<dt>b</A>'
+        '<DT><A HREF="https://example.com/hr">a<hr>b</A>'
+        '<DT><A HREF="https://example.com/h3">a<h3>b</A>'
+        "<DL><p>"
+        '<DT><A HREF="https://example.com/close">kept</A>'
+        "</DL><p></DL>"
+    )
+    assert flatten(source.roots) == [
+        ("", "a", "https://example.com/dt", None),
+        ("", "a", "https://example.com/hr", None),
+        ("", "a", "https://example.com/h3", None),
+        ("b", "kept", "https://example.com/close", None),
+    ]
+    assert source.skipped == {}
+
+
+def test_bare_less_than_stays_literal_next_to_inline_markup() -> None:
+    source = parse_bookmark_html(
+        '<DL><p><DT><A HREF="https://example.com/lt">a < b</A>'
+        '<DT><A HREF="https://example.com/lt2">a << b<b>c</A>'
+        "</DL>"
+    )
+    assert [(item.url, item.title) for item in source.roots] == [
+        ("https://example.com/lt", "a < b"),
+        ("https://example.com/lt2", "a << bbc"),
+    ]
+    assert source.skipped == {}
+
+
 def test_markup_browsers_really_write_is_handled() -> None:
     # Header, comment and meta line as in every export; icon values are long base64
     # strings that end in "=" right before the closing quote; titles may wrap lines.
