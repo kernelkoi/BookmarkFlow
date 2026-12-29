@@ -169,12 +169,68 @@ if ($script:Failures.Count -eq 0) {
         # 其根路径在 frontend/dist 单处缺失时返回与真实产品布局不一致的
         # JSON（REPO_ROOT/_MEIPASS 定位），与桌面端实际行为无关，不作断言。
     } finally {
-        # 只停止自己启动的进程，按 PID 精确杀；不 taskkill 整名。
-        if ($null -ne $child -and -not $child.HasExited) {
-            try { Stop-Process -Id $child.Id -ErrorAction Stop } catch {}
+        # PyInstaller onefile 双进程结构：Start-Process 拉起的是 bootloader
+        # 父进程，真正提供服务的同名 bookmarkflow-backend.exe 是其拉起的子进程。
+        # 只 Stop 父 PID 会让服务子进程残留、占用 stdout/stderr 日志句柄，
+        # 导致下面删除 runRoot 静默失败（临时目录留在 %TEMP%）。
+        # 只杀本次脚本按 ParentProcessId 递归收集的 PID 树，绝不按进程名批量杀其他实例。
+        if ($null -ne $child) {
+            $treePids = New-Object System.Collections.Generic.List[int]
+            $treePids.Add([int]$child.Id)
+            $pending = New-Object System.Collections.Generic.List[int]
+            $pending.Add([int]$child.Id)
+            while ($pending.Count -gt 0) {
+                $cur = $pending[0]
+                $pending.RemoveAt(0)
+                try {
+                    Get-CimInstance -ClassName Win32_Process -Filter "ParentProcessId=$cur" -ErrorAction SilentlyContinue |
+                        ForEach-Object {
+                            $treePids.Add([int]$_.ProcessId)
+                            $pending.Add([int]$_.ProcessId)
+                        }
+                } catch {}
+            }
+            # 后代在前、父进程在后；倒序先停后代再停父进程。
+            for ($i = $treePids.Count - 1; $i -ge 0; $i--) {
+                $treePid = $treePids[$i]
+                if ($null -ne (Get-Process -Id $treePid -ErrorAction SilentlyContinue)) {
+                    try { Stop-Process -Id $treePid -ErrorAction Stop } catch {}
+                }
+            }
+            # 轮询确认整棵 PID 树都已退出（最多 10 秒），不依赖 Stop-Process 单次结果。
+            $killDeadline = [datetime]::UtcNow.AddSeconds(10)
+            while ([datetime]::UtcNow -lt $killDeadline) {
+                $alive = @($treePids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+                if ($alive.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 200
+            }
+            $stillAlive = @($treePids | Where-Object { $null -ne (Get-Process -Id $_ -ErrorAction SilentlyContinue) })
+            if ($stillAlive.Count -gt 0) {
+                Write-Host ("WARN: 本次脚本启动的进程树仍有 PID 未退出：{0}" -f ($stillAlive -join ', ')) -ForegroundColor Yellow
+                $script:Failures.Add("进程树未完全退出：$($stillAlive -join ', ')")
+            }
         }
-        # 清理本次门禁创建的临时目录（含 stdout/stderr 日志）。
-        Remove-Item -LiteralPath $runRoot -Recurse -Force -ErrorAction SilentlyContinue
+        # 进程树确认退出后再删临时目录；删除后检查是否仍存在，失败明确上报并重试一次。
+        $cleanupOk = $true
+        if (Test-Path -LiteralPath $runRoot) {
+            try {
+                Remove-Item -LiteralPath $runRoot -Recurse -Force -ErrorAction Stop
+            } catch {
+                $cleanupOk = $false
+            }
+            if (-not $cleanupOk -and (Test-Path -LiteralPath $runRoot)) {
+                try {
+                    Remove-Item -LiteralPath $runRoot -Recurse -Force -ErrorAction Stop
+                    $cleanupOk = $true
+                } catch {
+                    $cleanupOk = $false
+                }
+            }
+        }
+        if (-not $cleanupOk -and (Test-Path -LiteralPath $runRoot)) {
+            Write-Host ("FAIL: 临时目录删除失败：{0}（进程树可能仍有残留占用句柄）" -f $runRoot) -ForegroundColor Red
+            $script:Failures.Add("临时目录删除失败：$runRoot")
+        }
         Remove-Item Env:\BOOKMARKFLOW_HOST, Env:\BOOKMARKFLOW_PORT, Env:\BOOKMARKFLOW_DATA_DIR, `
             Env:\BOOKMARKFLOW_BROWSER_BASE_DIR, Env:\BOOKMARKFLOW_INSIGHTS_ENABLED, `
             Env:\BOOKMARKFLOW_MONITOR_SCHEDULER_ENABLED -ErrorAction SilentlyContinue
