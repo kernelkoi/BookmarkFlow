@@ -1,7 +1,12 @@
 ﻿<#
 .SYNOPSIS
-    CI 门禁：用冻结环境契约启动 PyInstaller sidecar，实测 /api/health 与首页行为，
-    并校验 NSIS 打包资源。只使用临时目录与合成数据，绝不触碰真实用户数据或运行目录。
+    CI 门禁：用冻结环境契约启动 PyInstaller sidecar，实测 /api/health，
+    校验 NSIS 打包资源与前端静态资源。只使用临时目录与合成数据，绝不触碰
+    真实用户数据或运行目录。
+
+    设计说明：桌面前端由 Tauri WebView 直接加载 tauri.conf.json 的
+    build.frontendDist（../../frontend/dist），sidecar 独立启动时只负责
+    API，因此本脚本不检测 sidecar 的根路径返回。
 
     可本地运行：./scripts/ci-desktop-artifacts.ps1（sidecar 需已构建）。
     非零退出即门禁失败。
@@ -10,8 +15,7 @@
 param(
     [string]$SidecarPath,
     [string]$RepoRoot,
-    [int]$HealthTimeoutSeconds = 90,
-    [switch]$SkipHomePageCheck
+    [int]$HealthTimeoutSeconds = 90
 )
 
 $ErrorActionPreference = 'Stop'
@@ -77,9 +81,41 @@ if ($null -ne $bundle) {
     }
 }
 
+# ---------------------------------------------------------------- 前端静态资源
+# 桌面前端由 Tauri WebView 直接加载 build.frontendDist，sidecar 只负责 API，
+# 故此处校验 Tauri 实际要加载的静态资源本身，而不是 sidecar 根路径内容。
+# （backend/main.py 在 REPO_ROOT/frontend/dist 缺失时返回 not_built JSON，
+#  那是 sidecar 单独启动的预期行为，不是门禁断言。）
+if ($null -ne $config -and $null -ne $config.build) {
+    $frontendDist = $config.build.frontendDist
+    if ($frontendDist) {
+        $frontendDistAbs = [IO.Path]::GetFullPath((Join-Path $tauriDir $frontendDist))
+        Write-Host "==> 前端静态资源（Tauri WebView 加载 frontendDist: $frontendDistAbs）" -ForegroundColor Cyan
+
+        Assert-Ci 'frontendDist 目录存在' (Test-Path -LiteralPath $frontendDistAbs -PathType Container) `
+            "缺失：$frontendDistAbs（CI job 需先 npm run build 产出 frontend/dist）"
+
+        if (Test-Path -LiteralPath $frontendDistAbs -PathType Container) {
+            $indexHtml = Join-Path $frontendDistAbs 'index.html'
+            Assert-Ci 'frontendDist 含 index.html' (Test-Path -LiteralPath $indexHtml -PathType Leaf) "缺失：$indexHtml"
+
+            # assets 目录至少含一个构建产物文件（vite 产物 hash 文件名）。
+            $assetsDir = Join-Path $frontendDistAbs 'assets'
+            $hasAssets = $false
+            if (Test-Path -LiteralPath $assetsDir -PathType Container) {
+                $assets = @(Get-ChildItem -LiteralPath $assetsDir -File -ErrorAction SilentlyContinue)
+                $hasAssets = ($assets.Count -gt 0)
+            }
+            Assert-Ci 'assets 目录含构建产物文件' $hasAssets "assets 目录缺失或为空：$assetsDir"
+        }
+    } else {
+        Assert-Ci 'build.frontendDist 配置存在' $false 'tauri.conf.json build.frontendDist 为空'
+    }
+}
+
 # ---------------------------------------------------------------- 冻结 sidecar 实跑
-if ($script:Failures.Count -eq 0 -or $PSBoundParameters.ContainsKey('SkipHomePageCheck')) {
-    Write-Host '==> 冻结 sidecar 启动与端点实测' -ForegroundColor Cyan
+if ($script:Failures.Count -eq 0) {
+    Write-Host '==> 冻结 sidecar 启动与端点实测（sidecar 只负责 API；桌面前端由 Tauri WebView 加载 frontendDist，不检测 sidecar 根路径）' -ForegroundColor Cyan
 
     $runRoot = Join-Path ([System.IO.Path]::GetTempPath()) ('bookmarkflow-ci-{0}' -f [guid]::NewGuid())
     $dataDir = Join-Path $runRoot 'data'
@@ -128,35 +164,10 @@ if ($script:Failures.Count -eq 0 -or $PSBoundParameters.ContainsKey('SkipHomePag
         }
         Assert-Ci '/api/health 返回 200' $healthOk `
             "sidecar 启动后 $HealthTimeoutSeconds 秒内未返回 200（可能已退出，见 stderr.log）"
-
-        if ($healthOk -and -not $SkipHomePageCheck) {
-            # 首页静态页：真实检测冻结 sidecar 是否能提供首页 HTML。
-            # 冻结产物 REPO_ROOT=Path(__file__).resolve().parents[2] 解析到 _MEIPASS 父目录，
-            # 通常找不到 frontend/dist；若基线如此，此断言如实失败并标注已知未决，不伪造通过。
-            $homeOk = $false
-            $homeDetail = ''
-            try {
-                $homeResp = Invoke-WebRequest -UseBasicParsing -TimeoutSec 10 -Uri "http://127.0.0.1:$port/"
-                $contentType = ''
-                if ($null -ne $homeResp.Headers['Content-Type']) {
-                    $contentType = "$($homeResp.Headers['Content-Type'])"
-                }
-                $body = [string]$homeResp.Content
-                $isHtml = $contentType -like 'text/html*' -or $body -match '(?is)<!doctype\s+html|<html[\s>]'
-                if ($homeResp.StatusCode -eq 200 -and $isHtml) {
-                    $homeOk = $true
-                } else {
-                    $homeDetail = "状态码=$($homeResp.StatusCode)，Content-Type=$contentType，返回非首页 HTML（疑似 {`"frontend`": `"`not_built`"} 占位 JSON）"
-                }
-            } catch {
-                $homeDetail = "请求首页失败：$($_.Exception.Message)"
-            }
-            if (-not $homeOk) {
-                Assert-Ci '首页 GET / 返回 200 且为 HTML（已知未决边界）' $false ('{0}；实测结论：冻结 sidecar 在基线无法提供首页 HTML（REPO_ROOT/_MEIPASS 找不到 frontend/dist），该项按已知未决断言失败边界处理，不伪造通过；需产品侧单独决策（冻结时打包前端资源）' -f $homeDetail)
-            } else {
-                Assert-Ci '首页 GET / 返回 200 且为 HTML' $true ''
-            }
-        }
+        # 不检测 sidecar 根路径：桌面前端由 Tauri WebView 直接加载
+        # build.frontendDist（../../frontend/dist），sidecar 只负责 API，
+        # 其根路径在 frontend/dist 单处缺失时返回与真实产品布局不一致的
+        # JSON（REPO_ROOT/_MEIPASS 定位），与桌面端实际行为无关，不作断言。
     } finally {
         # 只停止自己启动的进程，按 PID 精确杀；不 taskkill 整名。
         if ($null -ne $child -and -not $child.HasExited) {
