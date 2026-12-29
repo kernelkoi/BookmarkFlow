@@ -33,6 +33,12 @@ BROWSERS: dict[str, tuple[str, str]] = {
 BOOKMARKS_FILENAME = "Bookmarks"
 LOCAL_STATE_FILENAME = "Local State"
 UNKNOWN_TYPE = "unknown_type"
+ENCODING_SKIP_REASON = "encoding_failed"
+ENCODING_FAILURE_TEXT = "编码无法识别：文件既非 UTF-8 也非 GB18030"
+
+
+class EncodingNotDecodable(Exception):
+    """A bookmarks file that is neither UTF-8 nor GB18030; reported, never guessed."""
 
 # WebKit timestamps count microseconds since 1601-01-01, 11 644 473 600 s before Unix.
 _WEBKIT_EPOCH_US = 11644473600000000
@@ -55,6 +61,7 @@ class BrowserProfile:
     profile: str
     profile_name: str
     bookmark_count: int
+    skip_reason: str | None = None
 
 
 def webkit_time_to_iso(value: object) -> str | None:
@@ -111,11 +118,13 @@ def read_browser_target(db: Database, target: BrowserTarget) -> ParsedSource:
             f"未找到 {label} 配置「{profile}」的书签文件", code="profile_not_found"
         )
     try:
-        text = _read_text(bookmarks_path)
+        text, _ = _read_text(bookmarks_path)
     except OSError as exc:
         raise conflict(
             "browser_busy", f"{label} 的书签文件被占用或无法读取，请关闭浏览器后重试"
         ) from exc
+    if text is None:
+        raise EncodingNotDecodable(ENCODING_SKIP_REASON)
     return read_bookmarks_json(text)
 
 
@@ -129,10 +138,26 @@ def discover(db: Database) -> list[BrowserProfile]:
         info_cache = _read_info_cache(user_data_dir)
         for profile_dir in _profile_dirs(user_data_dir):
             try:
-                _, _, count, _, _ = _convert_shape(
-                    json.loads(_read_text(profile_dir / BOOKMARKS_FILENAME))
+                text, reason = _read_text(profile_dir / BOOKMARKS_FILENAME)
+            except (OSError, ValueError):
+                continue  # Missing, being rewritten or structurally broken.
+            if text is None:
+                # Encoding failure is reported explicitly instead of a silent skip.
+                profiles.append(
+                    BrowserProfile(
+                        kind=kind,
+                        label=label,
+                        user_data_dir=str(user_data_dir),
+                        profile=profile_dir.name,
+                        profile_name=_display_name(info_cache, profile_dir.name),
+                        bookmark_count=0,
+                        skip_reason=reason,
+                    )
                 )
-            except (OSError, ValueError, ApiError):
+                continue
+            try:
+                _, _, count, _, _ = _convert_shape(json.loads(text))
+            except (ValueError, ApiError):
                 continue  # Missing, being rewritten or structurally broken.
             if count == 0:
                 continue
@@ -269,13 +294,36 @@ def _display_name(info_cache: dict[str, Any], profile: str) -> str:
 
 def _read_info_cache(user_data_dir: Path) -> dict[str, Any]:
     try:
-        document = json.loads(_read_text(user_data_dir / LOCAL_STATE_FILENAME))
+        text, _ = _read_text(user_data_dir / LOCAL_STATE_FILENAME)
     except (OSError, ValueError):
+        return {}
+    if text is None:
+        return {}  # an unreadable Local State degrades to the directory names
+    try:
+        document = json.loads(text)
+    except ValueError:
         return {}
     profile = document.get("profile") if isinstance(document, dict) else None
     info_cache = profile.get("info_cache") if isinstance(profile, dict) else None
     return info_cache if isinstance(info_cache, dict) else {}
 
 
-def _read_text(path: Path) -> str:
-    return path.read_bytes().decode("utf-8-sig")
+def _decode_bookmark_json_bytes(data: bytes) -> tuple[str | None, str | None]:
+    """Decode bookmark JSON bytes: UTF-8 (with BOM) first, then GB18030.
+
+    Returns ``(text, None)`` on success, ``(None, "encoding_failed")`` when the
+    bytes are neither, so callers report the profile instead of guessing.
+    """
+    try:
+        return data.decode("utf-8-sig"), None
+    except UnicodeDecodeError:
+        pass
+    try:
+        return data.decode("gb18030"), None
+    except UnicodeDecodeError:
+        pass
+    return None, ENCODING_SKIP_REASON
+
+
+def _read_text(path: Path) -> tuple[str | None, str | None]:
+    return _decode_bookmark_json_bytes(path.read_bytes())
